@@ -204,6 +204,8 @@ def labels(job, trace):
         logged_model, logged_effort = dispatcher(job)
         model, effort = logged_model or model, logged_effort or effort
     result = {"dispatcher_model": model, "dispatcher_effort": effort}
+    if job["executor"] == "claude":
+        result["model"] = trace.get("model", "")
     if job["executor"] == "dsh":
         model, effort = trace.get("model", ""), trace.get("effort", "")
         display = trace.get("model_display", "")

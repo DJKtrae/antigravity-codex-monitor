@@ -11,6 +11,8 @@ export type CodexQuota = {
   primary: QuotaWindow | null;
   secondary: QuotaWindow | null;
   updated_ms: number;
+  stale?: boolean;
+  age_ms?: number;
 };
 
 function countdown(ms: number): string {
@@ -45,6 +47,7 @@ export function wireQuota() {
   const plan = card.querySelector<HTMLElement>('.quota-plan')!;
   const empty = card.querySelector<HTMLElement>('.quota-empty')!;
   const updated = card.querySelector<HTMLTimeElement>('.quota-updated')!;
+  const source = updated.parentElement!;
   const windows = Array.from(card.querySelectorAll<HTMLElement>('.quota-window'), row => ({
     row, value: row.querySelector<HTMLElement>('.quota-value')!,
     name: row.querySelector<HTMLElement>('strong')!,
@@ -106,17 +109,20 @@ export function wireQuota() {
       const type = quota.plan_type;
       plan.textContent = tr("套餐：{0}", typeof type === 'string' && type ? type[0].toUpperCase() + type.slice(1) : tr("未知"));
       updated.dateTime = new Date(quota.updated_ms).toISOString();
-      updated.textContent = tr("最近更新：{0}", date.format(quota.updated_ms));
+      const age = Math.max(quota.age_ms ?? 0, now - quota.updated_ms, 0);
+      updated.textContent = quota.stale ? tr("上次记录 · {0}前", countdown(age))
+        : tr("最近更新：{0}", date.format(quota.updated_ms));
+      updated.title = date.format(quota.updated_ms);
     }
-    updated.hidden = !quota;
+    source.hidden = !quota;
     windows.forEach(({ row, name, value, meter, reset, time }, i) => {
       const detail = details[i];
       row.hidden = !detail;
       if (!detail) return;
       const { window, stale, tone, value: formatted } = detail;
       name.textContent = windowName(window.window_minutes, i, true);
-      row.dataset.tone = tone;
-      value.textContent = stale ? tr("上次记录 {0}", formatted) : tr("剩余 {0}", formatted);
+      row.dataset.tone = quota?.stale ? 'muted' : tone;
+      value.textContent = stale || quota?.stale ? tr("上次记录 {0}", formatted) : tr("剩余 {0}", formatted);
       meter.value = window.remaining_percent;
       const resetAt = window.resets_at_ms;
       reset.textContent = resetAt == null ? tr("重置时间未知") : stale ? tr("已过重置时间 · 待刷新") : tr("距重置 {0}", countdown(resetAt - now));

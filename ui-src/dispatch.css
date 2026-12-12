@@ -3,23 +3,25 @@
 [data-route=dsh],[data-executor=dsh]{--action:var(--clay);--provider:var(--clay);--secondary:var(--ink-2);--history:var(--clay-soft);--neutral-tag:var(--surface-warm)}
 [data-theme=dark][data-route=dsh],[data-theme=dark] [data-executor=dsh]{--action:var(--clay);--secondary:var(--ink-2);--history:var(--clay-soft);--on-action:#0f1520}
 #route-options {
-  position: relative; isolation: isolate; display: inline-grid; grid-template-columns: repeat(2, 1fr);
+  position: relative; isolation: isolate; display: inline-grid; grid-template-columns: repeat(3, 1fr);
   justify-self: start; width: max-content;
 }
 #route-options::before {
   content: ''; position: absolute; z-index: -1; inset: 3px auto 3px 3px;
-  width: calc((100% - 8px) / 2); border-radius: inherit; pointer-events: none;
+  width: calc((100% - 10px) / 3); border-radius: inherit; pointer-events: none;
   background-color: #b5532f; box-shadow: 0 1px 4px #0002; opacity: 0;
 }
-#route-options[data-slide=codex]::before, #route-options[data-slide=dsh]::before { opacity: 1; }
+#route-options[data-slide=codex]::before, #route-options[data-slide=dsh]::before, #route-options[data-slide=claude]::before { opacity: 1; }
 #route-options[data-slide=dsh]::before { transform: translateX(calc(100% + 2px)); background-color: #2563eb; }
 [data-theme=dark] #route-options[data-slide=dsh]::before { background-color: #4d8bff; }
+#route-options[data-slide=claude]::before { transform: translateX(calc(200% + 4px)); background-color: #663e91; }
 #route-options button {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   color: var(--ink-2); background: transparent; box-shadow: none; font-weight: 550;
 }
 #route-options[data-slide=codex] [data-route-pick=codex],
-#route-options[data-slide=dsh] [data-route-pick=dsh] { color: white; }
+#route-options[data-slide=dsh] [data-route-pick=dsh],
+#route-options[data-slide=claude] [data-route-pick=claude] { color: white; }
 [data-theme=dark] #route-options[data-slide=dsh] [data-route-pick=dsh] { color: #0f1520; }
 #route-options button:disabled { opacity: 1; }
 #route-options button[data-unavailable=true] { opacity: .55; }
@@ -28,6 +30,11 @@
   #route-options { transition: background-color 270ms ease; }
   #route-options button { transition: color 180ms ease; }
 }
+.claude-icon { font-weight: 750; line-height: 1; }
+[data-route=claude], [data-executor=claude] { --provider: #663e91; }
+[data-theme=dark][data-route=claude], [data-theme=dark] [data-executor=claude] { --provider: #c7a4f3; }
+.choice-pick[data-pick=claude] { --tone: #663e91; --wash: #f2e9fc; --rim: #ddc9f2; }
+[data-theme=dark] .choice-pick[data-pick=claude] { --tone: #c7a4f3; --wash: #352945; --rim: #56446a; }
 .route-options button[aria-pressed=true] svg{color:inherit}
 .route-control{gap:12px}
 #route-fast .fast-switch{gap:7px}
@@ -854,4 +861,24 @@ html[lang="en"] #model-settings[data-executor="dsh"] {
 [data-offscreen] *, [data-offscreen] *::before { animation-play-state: paused !important; }
 @media (prefers-reduced-motion:reduce) {
   .pulse-dot, .header-run-dot, .status-dot.running, .typing-dots span, .spinner { animation:none; }
+}
+#route-wide { display: contents; }
+#dsh-dispatch-settings-btn { display: none; }
+#model-status { flex: none; max-height: 25%; overflow: auto; overflow-wrap: anywhere; }
+
+@media (max-width: 780px) {
+  #dsh-dispatch-settings-btn:not([hidden]) {
+    display: inline-flex; align-items: center; min-height: 34px; padding: 5px 9px;
+    border: 1px solid var(--border); border-radius: 8px; color: var(--ink);
+    background: var(--surface); font: 600 12px/1.35 var(--sans); cursor: pointer;
+  }
+  [data-dsh-panel] .choice { width: calc(100% - 16px); max-height: calc(100% - 16px); }
+  [data-dsh-panel] #model-settings { width: calc(100% - 16px); }
+  #route-narrow .route-control { display: flex; flex-direction: column; align-items: stretch; gap: 12px; white-space: normal; }
+  #route-narrow .route-label { padding: 0; font-size: 13px; }
+  #route-narrow .route-options button { min-height: 34px; }
+  #route-narrow #route-fast .speed-reset:not([hidden]) { display: inline-block !important; min-height: 32px; }
+  #route-narrow #model-settings-btn { max-width: 100%; min-height: 34px; justify-self: start; }
+  [data-dsh-panel] #model-options [role="option"],
+  [data-dsh-panel] #model-picker-value { white-space: normal; overflow-wrap: anywhere; }
 }

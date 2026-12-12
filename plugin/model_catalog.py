@@ -145,7 +145,10 @@ async def native_requests(command, launch_dir, env=None):
         await process.stdin.drain()
 
     async def request(number, method, params):
-        await send(dict(id=number, method=method, params=params))
+        message = dict(id=number, method=method)
+        if params is not None:
+            message["params"] = params
+        await send(message)
         while line := await process.stdout.readline():
             try:
                 reply = json.loads(line.decode('utf-8', 'replace'))

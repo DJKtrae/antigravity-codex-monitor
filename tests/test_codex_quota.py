@@ -1,6 +1,8 @@
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
+import asyncio
+from contextlib import ExitStack, asynccontextmanager, closing, contextmanager
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -9,7 +11,7 @@ import sys
 import tempfile
 from threading import Barrier, Event
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -36,10 +38,11 @@ class CodexQuotaTests(unittest.TestCase):
             dashboard, CODEX_HOME=self.home, SESSIONS_DIR=self.sessions,
             STATE_DB=self.home / "state_missing.sqlite", DISPATCH_LOG=self.home / "unused.json"))
         stack.enter_context(patch.object(dashboard, "_QUOTA_FILE_CACHE", OrderedDict()))
-        stack.enter_context(patch.object(dashboard, "_QUOTA_STATE", {
-            "root": None, "scanned_at": None, "scan": None,
-            "quota": None, "source_path": None, "source_stamp": None}))
+        stack.enter_context(patch.object(dashboard, "_QUOTA_STATE", {"root": None}))
         stack.enter_context(patch.object(dashboard.workspace_names, "apply_titles"))
+        self.now = stack.enter_context(patch.object(dashboard.routing, "now_ms",
+                                                  return_value=dashboard.to_epoch_ms(self.later) + 3600000))
+        self.rpc_submit = stack.enter_context(patch.object(dashboard._QUOTA_RPC_POOL, "submit"))
 
     def index_rollouts(self, *paths):
         db_path = self.home / "state_5#%.sqlite"
@@ -134,8 +137,9 @@ class CodexQuotaTests(unittest.TestCase):
             compact = mcp_server._compact_state(empty=True, context={})
         self.assertEqual(compact["codex_quota"], state["codex_quota"])
 
-        empty_without_quota = dict(history_version=3, sessions=[], server_time_ms=0)
-        self.assertNotIn("codex_quota", _fit_state(empty_without_quota, MAX_PAYLOAD_BYTES))
+        empty_without_quota = dict(history_version=3, sessions=[], server_time_ms=0, codex_quota=None)
+        compact = _fit_state(empty_without_quota, MAX_PAYLOAD_BYTES)
+        self.assertTrue({"codex_quota", "stale", "age_ms"}.isdisjoint(compact))
 
     def test_empty_scoped_payload_finds_newest_quota_and_reuses_fingerprint_scan(self):
         indexed = self.write_rollout("indexed", self.earlier, used=30, turn=False)
@@ -179,7 +183,8 @@ class CodexQuotaTests(unittest.TestCase):
         self.assertIsNotNone(state["codex_quota"])
         path.unlink()
         dashboard.add_conversation_tasks(state, "new-conversation", 25)
-        self.assertIsNone(state["codex_quota"])
+        self.assertTrue(state["codex_quota"]["stale"])
+        self.assertEqual(state["codex_quota"]["updated_ms"], dashboard.to_epoch_ms(self.later))
 
     def test_rollout_turns_without_source_do_not_publish_quota(self):
         path = self.write_rollout("sample", self.earlier)
@@ -258,7 +263,7 @@ class CodexQuotaTests(unittest.TestCase):
             latest = dashboard.conversation_fingerprint("A")
             self.assertEqual(latest[:-1], first[:-1])
             self.assertEqual(latest[-1]["primary"]["remaining_percent"], 53.0)
-            self.assertEqual(dashboard.build_state(conversation="A")["codex_quota"], latest[-1])
+            self.assertEqual(dashboard._quota_fingerprint(dashboard.build_state(conversation="A")["codex_quota"]), latest[-1])
 
     def test_fingerprints_cap_hot_paths_and_prioritize_running_jobs(self):
         paths = [self.write_rollout(f"job-{i}", self.earlier) for i in range(24)]
@@ -278,15 +283,15 @@ class CodexQuotaTests(unittest.TestCase):
         expected = [paths[0], *reversed(paths[-(dashboard._QUOTA_HOT_PATH_LIMIT - 1):])]
         self.assertEqual(hot, [expected, expected])
 
-    def test_source_reselects_on_loss_of_quota_and_clears_when_deleted(self):
+    def test_source_reselects_on_loss_of_quota_and_keeps_latest_record(self):
         old = self.write_rollout("old", self.earlier, used=15.0)
         winner = self.write_rollout("winner", self.later, used=25.0)
         self.assertEqual(dashboard.latest_codex_quota()["primary"]["remaining_percent"], 75.0)
         winner.write_text('{"type":"event_msg","payload":{"type":"task_complete"}}\n', encoding="utf-8")
-        self.assertEqual(dashboard.latest_codex_quota()["primary"]["remaining_percent"], 85.0)
+        self.assertEqual(dashboard.latest_codex_quota()["primary"]["remaining_percent"], 75.0)
         self.assertEqual(dashboard._QUOTA_STATE["source_path"], old)
         old.unlink()
-        self.assertIsNone(dashboard.latest_codex_quota())
+        self.assertTrue(dashboard.latest_codex_quota()["stale"])
         self.assertIsNone(dashboard._QUOTA_STATE["source_path"])
         self.assertIsNone(dashboard._QUOTA_STATE["source_stamp"])
         self.assertNotIn(dashboard.path_key(old), dashboard._QUOTA_FILE_CACHE)
@@ -331,7 +336,7 @@ class CodexQuotaTests(unittest.TestCase):
 
         # A longer in-place replacement may still have the same file identity.
         path.write_bytes(b'{"type":"event_msg"}\n' * 8192)
-        self.assertIsNone(dashboard.latest_codex_quota([path]))
+        self.assertEqual(dashboard.latest_codex_quota([path]), latest)
 
     @unittest.skipIf(dashboard.run_models.zstd is None, "requires Zstandard")
     def test_source_follows_in_place_compression_and_later_deletion(self):
@@ -346,7 +351,7 @@ class CodexQuotaTests(unittest.TestCase):
         self.assertEqual(dashboard._QUOTA_STATE["source_stamp"], dashboard.run_models.signature(compressed))
         self.assertNotIn(dashboard.path_key(path), dashboard._QUOTA_FILE_CACHE)
         compressed.unlink()
-        self.assertIsNone(dashboard.latest_codex_quota())
+        self.assertEqual(dashboard.latest_codex_quota(), initial)
         self.assertNotIn(dashboard.path_key(compressed), dashboard._QUOTA_FILE_CACHE)
 
     def test_concurrent_polls_share_one_discovery_window(self):
@@ -399,7 +404,8 @@ class CodexQuotaTests(unittest.TestCase):
             self.assertEqual(new["primary"]["remaining_percent"], 56.0)
             self.assertEqual(old.result(timeout=5), new)
             cached = dashboard._QUOTA_FILE_CACHE[dashboard.path_key(path)]
-            self.assertEqual((cached.stamp, cached.quota), (dashboard.run_models.signature(path), new))
+            self.assertEqual(cached.stamp, dashboard.run_models.signature(path))
+            self.assertEqual(cached.quota, {k: v for k, v in new.items() if k not in ("stale", "age_ms")})
 
     def test_scan_is_throttled_while_remembered_snapshot_updates_fingerprint(self):
         self.write_rollout("s1", self.earlier, used=10.0, turn=False)
@@ -422,6 +428,131 @@ class CodexQuotaTests(unittest.TestCase):
         with patch.object(dashboard.time, "monotonic", return_value=125.0):
             rescanned = dashboard.latest_codex_quota()
         self.assertEqual(rescanned["primary"]["remaining_percent"], 40.0)
+
+    def test_persisted_snapshot_is_restored_after_rollout_loss_and_restart(self):
+        path = self.write_rollout("last", self.later, used=35.0)
+        stamp = dashboard.run_models.signature(path)
+        self.now.return_value = dashboard.to_epoch_ms(self.later) + 1000
+        fresh = dashboard.latest_codex_quota()
+        saved_quota, saved_path, saved_stamp = dashboard.quota_store.read_codex_quota_snapshot()
+        self.assertEqual(saved_path, path)
+        self.assertEqual(saved_stamp, stamp)
+        self.assertEqual(saved_quota["updated_ms"], fresh["updated_ms"])
+        self.assertEqual(saved_quota, {k: v for k, v in fresh.items() if k not in ("stale", "age_ms")})
+        self.rpc_submit.assert_not_called()
+        with patch.object(dashboard, "_QUOTA_STATE", {"root": None}):
+            self.assertEqual(dashboard.latest_codex_quota(), fresh)
+            self.rpc_submit.assert_not_called()
+        path.unlink()
+        with patch.object(dashboard, "_QUOTA_STATE", {"root": None}), \
+                patch.object(dashboard, "_QUOTA_FILE_CACHE", OrderedDict()):
+            self.now.return_value += 1500
+            self.assertEqual(dashboard.latest_codex_quota(), dict(fresh, stale=True, age_ms=2500))
+            self.rpc_submit.assert_called_once()
+            self.write_rollout("new", "2026-12-09T04:00:03Z", used=25.0)
+            self.now.return_value += 1000
+            quota = dashboard.latest_codex_quota(force_scan=True)
+            self.assertEqual(quota["primary"]["remaining_percent"], 75.0)
+            self.assertFalse(quota["stale"])
+
+    def test_age_is_clamped_and_only_stale_transition_changes_fingerprint(self):
+        self.write_rollout("age", self.later)
+        updated = dashboard.to_epoch_ms(self.later)
+        self.now.return_value = updated - 1
+        first = dashboard.latest_codex_quota()
+        self.assertEqual(first["age_ms"], 0)
+        self.assertIs(first["stale"], False)
+        self.now.return_value = updated + 599_999
+        last_fresh = dashboard.latest_codex_quota()
+        self.assertEqual(last_fresh["age_ms"], 599_999)
+        self.assertEqual(dashboard._quota_fingerprint(first), dashboard._quota_fingerprint(last_fresh))
+        self.rpc_submit.assert_not_called()
+        self.now.return_value += 1
+        stale = dashboard.latest_codex_quota()
+        self.assertEqual(stale["age_ms"], 600_000)
+        self.assertIs(stale["stale"], True)
+        self.rpc_submit.assert_called_once()
+
+    def test_retries_snapshot_write_after_transient_database_failure(self):
+        path = self.write_rollout("busy", self.later)
+        with patch.object(dashboard.time, "monotonic", return_value=100) as clock:
+            with patch.object(dashboard.quota_store, "save_codex_quota_snapshot",
+                              side_effect=sqlite3.OperationalError("database locked")) as save:
+                with self.assertLogs(dashboard.__name__, level="WARNING"):
+                    quota = dashboard.latest_codex_quota()
+                path.unlink()
+                self.assertEqual(dashboard.latest_codex_quota(), quota)
+                save.assert_called_once()
+            clock.return_value += dashboard._QUOTA_SAVE_RETRY_SEC
+            self.assertEqual(dashboard.latest_codex_quota(), quota)
+        self.assertEqual(dashboard.quota_store.read_codex_quota_snapshot()[0]["updated_ms"], quota["updated_ms"])
+
+    def test_http_force_scans_within_throttle_and_returns_full_state(self):
+        def build_state(*_, **__):
+            return {"sessions": [], "codex_quota": dashboard.latest_codex_quota()}
+
+        def request(query):
+            handler = dashboard.DashboardHandler.__new__(dashboard.DashboardHandler)
+            handler.path = "/api/state?conversation_id=&" + query
+            handler.wfile = BytesIO()
+            handler.send_response = MagicMock()
+            handler.send_header = MagicMock()
+            handler.end_headers = MagicMock()
+            handler.do_GET()
+            handler.send_response.assert_called_once_with(200)
+            return json.loads(handler.wfile.getvalue())
+
+        self.write_rollout("first", self.earlier, turn=False)
+        with patch.object(dashboard, "recover_launchers"), \
+                patch.object(dashboard.time, "monotonic", return_value=100), \
+                patch.object(dashboard, "build_state", side_effect=build_state), \
+                patch.object(dashboard, "preferred_language", return_value="en"), \
+                patch.object(dashboard, "latest_codex_quota", wraps=dashboard.latest_codex_quota) as latest:
+            first = request("")
+            query = "last_fingerprint=" + first["fingerprint"]
+            same = request("quota=force&" + query)
+            self.assertTrue(same["changed"])
+            self.write_rollout("new", self.later, used=40.0, turn=False)
+            normal = request("")
+            self.assertEqual(normal["codex_quota"]["updated_ms"], dashboard.to_epoch_ms(self.earlier))
+            forced = request("quota=force&" + query)
+        self.assertEqual(forced["codex_quota"]["primary"]["remaining_percent"], 60.0)
+        self.assertEqual(sum(call.kwargs.get("force_scan", False) for call in latest.call_args_list), 2)
+
+    def test_account_rpc_rejection_warns_once(self):
+        request = AsyncMock(side_effect=ValueError("JSON-RPC -32601 method not found"))
+
+        @asynccontextmanager
+        async def native_requests(*_):
+            yield request
+
+        with patch.object(dashboard.model_catalog.executables, "executable", return_value="fake-codex"), \
+                patch.object(dashboard.model_catalog.executables, "codex_command", return_value=["fake-codex"]), \
+                patch.object(dashboard.model_catalog, "native_requests", native_requests), \
+                patch.object(dashboard, "_QUOTA_RPC_WARNED", False), \
+                self.assertLogs(dashboard.__name__, level="WARNING") as log:
+            self.assertIsNone(asyncio.run(dashboard.account_rate_limits()))
+            self.assertIsNone(asyncio.run(dashboard.account_rate_limits()))
+        request.assert_awaited_with(2, "account/rateLimits/read", None)
+        self.assertEqual(len(log.records), 1)
+
+    def test_account_rpc_success_is_normalized_and_persisted(self):
+        bucket = dict(limitId="codex", planType="plus",
+                      primary=dict(usedPercent=12, windowDurationMins=300, resetsAt=1796826787))
+        result = {"rateLimitsByLimitId": {"codex": bucket}, "rateLimits": {"limitId": "other"}}
+        self.assertIsNone(dashboard.latest_codex_quota())
+        with patch.object(dashboard, "_query_account_rate_limits", new=AsyncMock(return_value=result)):
+            callback, root = self.rpc_submit.call_args.args
+            callback(root)
+        quota = dashboard.latest_codex_quota()
+        self.assertEqual(quota["primary"], dict(used_percent=12, remaining_percent=88.0,
+                                                window_minutes=300, resets_at_ms=1796826787000))
+        self.assertEqual(quota["limit_id"], "codex")
+        self.assertEqual(quota["plan_type"], "plus")
+        self.assertFalse(quota["stale"])
+        saved_quota, saved_path, saved_stamp = dashboard.quota_store.read_codex_quota_snapshot()
+        self.assertEqual((saved_path, saved_stamp), (None, None))
+        self.assertEqual(saved_quota["updated_ms"], quota["updated_ms"])
 
     def test_candidate_discovery_prefers_sqlite_recent_and_reverse_dates(self):
         old_p = self.write_rollout("old", self.earlier, used=50.0, day=("2026", "01", "01"))
@@ -475,7 +606,7 @@ const post = message => frame.contentWindow.postMessage({jsonrpc:'2.0', ...messa
 const now = Date.now(), updated = now - 60000;
 const short = {window_minutes:300, remaining_percent:82, resets_at_ms:now+3600000};
 const long = {window_minutes:10080, remaining_percent:27, resets_at_ms:now+86400000};
-let ready, state;
+let ready, state, forceCalls = 0;
 const connected = new Promise(resolve => ready = resolve);
 window.addEventListener('message', ({source, data}) => {
   if (source !== frame.contentWindow || data.id == null) return;
@@ -484,12 +615,13 @@ window.addEventListener('message', ({source, data}) => {
       hostInfo:{name:'quota-test',version:'1'},hostCapabilities:{serverTools:{}},hostContext:{theme:'light'}}});
     return;
   }
+  if (data.params?.name === 'get_codex_state' && data.params.arguments?.quota === 'force') forceCalls++;
   post({id:data.id, result:{content:[],structuredContent:state}});
   if (data.params?.name === 'get_codex_state') ready();
 });
-function update(language, primary, secondary, absent = false) {
+function update(language, primary, secondary, absent = false, stale = false) {
   state = {history_version:3, sessions:[], language, server_time_ms:Date.now()};
-  if (!absent) state.codex_quota = {plan_type:'plus', updated_ms:updated, primary, secondary};
+  if (!absent) state.codex_quota = {plan_type:'plus', updated_ms:updated, primary, secondary, stale, age_ms:60000};
   post({method:'ui/notifications/tool-result', params:{content:[], structuredContent:state}});
 }
 function assert(ok, label) { if (!ok) throw new Error(label); }
@@ -547,6 +679,29 @@ async function run() {
           'popover did not close ' + context);
         assert(doc().activeElement === button, 'focus after closing ' + context);
       }
+      const context = width + ' / ' + lang;
+      update(lang, short, long, false, true);
+      await until(() => button.lastElementChild.textContent.startsWith('5h 82%'), 'quota update ' + context);
+      button.click();
+      await until(() => button.getAttribute('aria-expanded') === 'true', 'history did not open ' + context);
+      const recorded = q('.quota-updated');
+      assert(recorded.textContent.startsWith(en ? 'Last recorded · 1m' : '上次记录 · 1分钟')
+        && recorded.textContent.endsWith(en ? 'ago' : '前'), 'history age label ' + context);
+      assert(recorded.offsetWidth > 0 && recorded.scrollWidth <= recorded.clientWidth + 1, 'history age clipped ' + context);
+      close.click();
+      await until(() => !card.matches(':popover-open'), 'history did not close ' + context);
+      let refresh = q('#refresh-btn');
+      if (!refresh.getClientRects().length) {
+        q('#more-btn').click();
+        refresh = q('[data-target="refresh-btn"]');
+      }
+      const r = refresh.getBoundingClientRect();
+      assert(r.width > 0 && doc().elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest('button') === refresh,
+        'refresh unavailable ' + context);
+      assert((refresh.title || refresh.textContent).includes(en ? 'Refresh' : '刷新'), 'refresh label ' + context);
+      const before = forceCalls;
+      refresh.click();
+      await until(() => forceCalls === before + 1, 'missing force refresh ' + context);
     }
   }
 }

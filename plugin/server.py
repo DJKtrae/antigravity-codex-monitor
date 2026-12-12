@@ -18,6 +18,8 @@ import dispatch_status
 import event_followup
 from followup_hook import receipt_filename
 import model_catalog
+import monitor_actions
+from monitor_actions import panel_context as _panel_context
 import conversation_delete
 import manual_compaction
 import routing
@@ -66,7 +68,7 @@ APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 mcp = _MCPServer(
     "antigravity-codex-monitor",
     instructions=(
-        "Monitor dispatches local Codex and DSH tasks from Antigravity and reports their progress. "
+        "Monitor dispatches local Codex, DSH and Claude Code tasks from Antigravity and reports their progress. "
         "Use the current Antigravity conversation_id for scoped calls. Open the panel or submit a task "
         "with open_codex_monitor, then use continue_monitor_dispatch for a finished turn, "
         "steer_monitor_dispatch for a running turn, reply_to_monitor_question for a pending question, "
@@ -76,22 +78,11 @@ mcp = _MCPServer(
 )
 
 
-def _panel_context(conversation, cwd=""):
-    context, cli = routing.context_with_cli(conversation)
-    if conversation and context:
-        if cwd:
-            context["catalog_cwd"] = cwd
-        if context["executors"]["codex"]["available"] and (context["pending_choice"] or context["route_executor"] != "dsh"):
-            pending = context["pending_choice"]
-            context["configured_fast"] = model_catalog.configured_fast(
-                conversation, pending["cwd"] if pending else cwd, pending, cli=cli)
-    return context
-
-
-def _fingerprint(limit, session_id, dispatch_id, context=None, conversation=""):
+def _fingerprint(limit, session_id, dispatch_id, context=None, conversation="", *, force_scan=False):
     args = (session_id, dispatch_id) if session_id or dispatch_id else ()
-    files = (dashboard_server_loader.conversation_fingerprint(conversation, *args) if conversation
-             else dashboard_server_loader.compute_fingerprint(*args))
+    options = {"force_scan": True} if force_scan else {}
+    files = (dashboard_server_loader.conversation_fingerprint(conversation, *args, **options) if conversation
+             else dashboard_server_loader.compute_fingerprint(*args, **options))
     return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context]).encode("ascii")).hexdigest()
 
 
@@ -144,10 +135,10 @@ def _state_error(exc):
     name="open_codex_monitor",
     title="antigravity-codex-monitor",
     description=(
-        "Open or restore this conversation's Monitor, submit a new Codex or DSH dispatch, or switch its follow-up "
+        "Open or restore this conversation's Monitor, submit a new Codex, DSH or Claude Code dispatch, or switch its follow-up "
         "mode. "
         "Submit prompt with a fresh dispatch_id for each new run. Reuse that ID only to recover the original "
-        "receipt, which identifies the actual executor and status. When both executors are available, the first "
+        "receipt, which identifies the actual executor and status. When multiple executors are available, the first "
         "dispatch waits for the user's choice in the panel. "
         "Use continue_monitor_dispatch for a reply to a finished dispatch, steer_monitor_dispatch for a running "
         "turn, and reply_to_monitor_question for a pending question. "
@@ -194,7 +185,7 @@ def open_codex_monitor(
     if followup_mode not in ("", "auto", "timer", "event"):
         return _state_error(ValueError("followup_mode must be auto, timer or event"))
     if prompt:
-        return _route_result(lambda: routing.prepare(conversation_id, dispatch_id, prompt, cwd, mode,
+        return _route_result(lambda: monitor_actions.invoke("prepare", conversation_id, dispatch_id, prompt, cwd, mode,
                                                      effort, resume_session_id, codex_speed, codex_model,
                                                      followup_mode=followup_mode, dsh_model=dsh_model,
                                                      dsh_allow_subagents=dsh_allow_subagents),
@@ -261,7 +252,7 @@ def continue_monitor_dispatch(
     ] = None,
 ) -> CallToolResult:
     child = dispatch_id or uuid.uuid4().hex
-    return _route_result(lambda: routing.continue_dispatch(conversation_id, parent_dispatch_id, child, reply,
+    return _route_result(lambda: monitor_actions.invoke("continue", conversation_id, parent_dispatch_id, child, reply,
         expected_parent_revision=expected_parent_revision, origin=origin, effort=effort, codex_speed=codex_speed,
         codex_model=codex_model, dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents),
         conversation_id, focus_dispatch_id=child)
@@ -276,8 +267,9 @@ if len("mcp_antigravity-codex-monitor_monitor_" + STEER_DISPATCH_TOOL) > 64:
     name=STEER_DISPATCH_TOOL,
     title="插队发送回复 / Steer running task",
     description=(
-        "Send a steer or queued follow-up to a running Codex or DSH turn. With fallback='continue', a finished "
-        "turn starts a child dispatch. Use reply_to_monitor_question for structured answers. "
+        "Send a steer or queued follow-up to a running Codex or DSH turn. For a running Claude Code turn, use "
+        "delivery_mode='followup' with fallback='continue' to queue the next turn. With fallback='continue', "
+        "a finished turn starts a child dispatch. Use reply_to_monitor_question for structured answers. "
         "Reuse steer_id with the same request to retrieve its receipt without delivering another message."
     ),
     meta={"ui": {"visibility": ["model", "app"]}},
@@ -298,7 +290,7 @@ def steer_monitor_dispatch(
 ) -> CallToolResult:
     try:
         sid = steer_id or uuid.uuid4().hex
-        receipt = routing.submit_steer(conversation_id, dispatch_id, sid, message,
+        receipt = monitor_actions.invoke("steer", conversation_id, dispatch_id, sid, message,
                                        delivery_mode=delivery_mode, fallback=fallback, origin=origin)
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(receipt, ensure_ascii=False))],
                               structuredContent={"steer_receipt": receipt})
@@ -340,7 +332,7 @@ def reply_to_monitor_question(
     origin: Annotated[str, Field(description="Request source: agent for an LLM call or panel for a UI action.")] = "agent",
 ) -> CallToolResult:
     try:
-        receipt = routing.submit_question_reply(conversation_id, dispatch_id, question_id, reply_id, answers,
+        receipt = monitor_actions.invoke("question_reply", conversation_id, dispatch_id, question_id, reply_id, answers,
             attempt_id=attempt_id, expected_question_revision=expected_question_revision, origin=origin)
         return CallToolResult(content=[TextContent(type="text", text=receipt["delivery_state"])],
                               structuredContent={"reply_receipt": receipt})
@@ -385,7 +377,7 @@ def get_dispatch_status(
     title="Poll Codex State",
     description=(
         "Panel-UI-only tool (visibility=['app']); LLM agents must use get_dispatch_status instead. "
-        "Poll the panel snapshot across Codex and DSH tasks, with optional history search and executor refresh. A "
+        "Poll the panel snapshot across Codex, DSH and Claude Code tasks, with optional history search and executor refresh. A "
         "matching fingerprint returns an unchanged marker."
     ),
     meta=APP_ONLY_META,
@@ -412,13 +404,14 @@ def get_codex_state(
     ] = False,
     query: Annotated[str, Field(description="Search text to filter Monitor history, up to 240 characters.")] = "",
     refresh_executors: Annotated[
-        bool, Field(description="Re-detect locally installed Codex and DSH executors before reading state.")
+        bool, Field(description="Re-detect locally installed Codex, DSH and Claude Code executors before reading state.")
     ] = False,
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
     include_conversation_tasks: Annotated[
         bool, Field(description="Include current-conversation tasks alongside the search or all-history results.")
     ] = False,
     preview_history: Annotated[bool, Field(description="Return lightweight closed history items outside the focused session.")] = False,
+    quota: Annotated[str, Field(description="Set to force to scan local Codex quota immediately.")] = "",
 ) -> CallToolResult:
     try:
         if refresh_executors:
@@ -436,8 +429,10 @@ def get_codex_state(
         deck = cid if include_conversation_tasks and (all_history or query) else ""
         if preview_history:
             context["supports_history_previews"] = True
-        fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context, scope)
-        if fp == last_fingerprint:
+        force_scan = quota == "force"
+        options = {"force_scan": True} if force_scan else {}
+        fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context, scope, **options)
+        if not force_scan and fp == last_fingerprint:
             payload = {"language": preferred_language(), "changed": False, "fingerprint": fp, "server_time_ms": int(time.time() * 1000)}
             if _payload_size(payload) > MAX_PAYLOAD_BYTES:
                 raise ValueError("Dashboard payload exceeds its byte budget")
@@ -555,7 +550,7 @@ async def dismiss_monitor_upgrade(
     name="cancel_monitor_dispatch",
     title="中止本单任务 / Stop task",
     description=(
-        "Stop one active or queued Codex or DSH dispatch, or withdraw a pending dispatch. Agents must pass its "
+        "Stop one active or queued Codex, DSH or Claude Code dispatch, or withdraw a pending dispatch. Agents must pass its "
         "dispatch_id and current conversation_id. Panel history calls use the run_token for the selected "
         "dispatch."
     ),
@@ -698,7 +693,7 @@ def get_monitor_text(
 
 def _dispatch_message(receipt, route):
     job_id = receipt["dispatch_id"]
-    executor = {"codex": "Codex", "dsh": "DSH"}.get(receipt["executor"])
+    executor = {"codex": "Codex", "dsh": "DSH", "claude": "Claude Code"}.get(receipt["executor"])
     status = {"pending": localize("等待选择执行器"), "running": localize("执行中"), "completed": localize("已完成"),
               "failed": localize("执行失败"), "aborted": localize("已中止")}.get(receipt["status"], receipt["status"])
     actual = f"{executor} · {status}" if executor else status
@@ -772,7 +767,7 @@ def set_codex_model_policy(
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
-    return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy), conversation_id, cwd=cwd)
+    return _route_result(lambda: monitor_actions.invoke("codex_model", conversation_id, policy=policy), conversation_id, cwd=cwd)
 
 
 @mcp.tool(
@@ -792,7 +787,7 @@ def set_default_codex_model(
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
-    return _route_result(lambda: routing.save_model_settings(conversation_id, model=model), conversation_id, cwd=cwd)
+    return _route_result(lambda: monitor_actions.invoke("codex_model", conversation_id, model=model), conversation_id, cwd=cwd)
 
 
 @mcp.tool(
@@ -822,7 +817,7 @@ def save_codex_model_settings(
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
     dispatch_id: Annotated[str, Field(description="Pending dispatch with a one-off Codex model. Empty saves the chat settings.")] = "",
 ) -> CallToolResult:
-    return _route_result(lambda: routing.save_model_settings(conversation_id, policy=policy, model=model, effort=effort, dispatch_id=dispatch_id),
+    return _route_result(lambda: monitor_actions.invoke("codex_model", conversation_id, policy=policy, model=model, effort=effort, dispatch_id=dispatch_id),
                          conversation_id, cwd=cwd)
 
 
@@ -854,7 +849,7 @@ def save_dsh_model_settings(
     ] = None,
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
-    return _route_result(lambda: routing.save_dsh_model_settings(conversation_id, policy=policy, model=model,
+    return _route_result(lambda: monitor_actions.invoke("dsh_model", conversation_id, policy=policy, model=model,
                                                                  effort=effort, allow_subagents=allow_subagents),
                          conversation_id, cwd=cwd)
 
@@ -911,9 +906,9 @@ async def list_dsh_models(
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
     try:
-        models = await asyncio.to_thread(model_catalog.dsh_models, conversation_id, cwd)
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps({"models": models}, ensure_ascii=False))],
-                              structuredContent={"models": models})
+        catalog = await monitor_actions.models("dsh", conversation_id, cwd)
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(catalog, ensure_ascii=False))],
+                              structuredContent=catalog)
     except (ValueError, OSError, subprocess.TimeoutExpired):
         message = localize("模型目录暂不可用")
         return CallToolResult(content=[TextContent(type="text", text=message)],
@@ -935,7 +930,7 @@ async def list_codex_models(
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
     try:
-        catalog = await model_catalog.available_models(conversation_id, cwd)
+        catalog = await monitor_actions.models("codex", conversation_id, cwd)
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(catalog, ensure_ascii=False))],
                               structuredContent=catalog)
     except (ValueError, OSError, asyncio.TimeoutError):
@@ -963,7 +958,7 @@ def set_next_codex_effort(
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
-    return _route_result(lambda: routing.save_model_settings(conversation_id, effort=effort), conversation_id, cwd=cwd)
+    return _route_result(lambda: monitor_actions.invoke("codex_model", conversation_id, effort=effort), conversation_id, cwd=cwd)
 
 
 @mcp.tool(
@@ -986,7 +981,7 @@ def set_codex_dispatch_speed(
     ] = "",
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
-    return _route_result(lambda: routing.set_speed(conversation_id, speed, dispatch_id), conversation_id, cwd=cwd)
+    return _route_result(lambda: monitor_actions.invoke("codex_speed", conversation_id, speed, dispatch_id), conversation_id, cwd=cwd)
 
 
 @mcp.tool(
@@ -1004,7 +999,7 @@ def cancel_pending_dispatch(
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
-    return _route_result(lambda: routing.cancel_pending(conversation_id, dispatch_id), conversation_id, cwd=cwd)
+    return _route_result(lambda: monitor_actions.invoke("cancel_pending", conversation_id, dispatch_id), conversation_id, cwd=cwd)
 
 
 @mcp.tool(
@@ -1020,7 +1015,7 @@ def cancel_pending_dispatch(
 )
 def confirm_monitor_dispatch(
     dispatch_id: Annotated[str, Field(description="ID of the pending dispatch. Reuse it to recover the existing receipt.")],
-    executor: Annotated[str, Field(description="Executor to select: codex or dsh.")],
+    executor: Annotated[str, Field(description="Executor to select: codex, dsh or claude.")],
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
     codex_speed: Annotated[
@@ -1030,8 +1025,8 @@ def confirm_monitor_dispatch(
         str | None, Field(description="Optional Codex speed preference to save for this conversation when launching the dispatch.")
     ] = None,
 ) -> CallToolResult:
-    return _route_result(lambda: routing.choose(conversation_id, executor, dispatch_id, codex_speed=codex_speed,
-                                               conversation_speed=conversation_speed),
+    return _route_result(lambda: monitor_actions.invoke("confirm", conversation_id, dispatch_id, executor,
+                                                       codex_speed=codex_speed, conversation_speed=conversation_speed),
                          conversation_id, dispatch_id, cwd=cwd)
 
 
@@ -1047,11 +1042,11 @@ def confirm_monitor_dispatch(
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def set_monitor_executor(
-    executor: Annotated[str, Field(description="Executor to select: codex or dsh.")],
+    executor: Annotated[str, Field(description="Executor to select: codex, dsh or claude.")],
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
-    return _route_result(lambda: routing.choose(conversation_id, executor), conversation_id, cwd=cwd)
+    return _route_result(lambda: monitor_actions.invoke("executor", conversation_id, executor), conversation_id, cwd=cwd)
 
 
 @mcp.resource(

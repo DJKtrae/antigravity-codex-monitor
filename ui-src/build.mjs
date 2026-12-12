@@ -917,9 +917,9 @@ ${dshLicense}
 
   <section id="chat-pane" class="chat-pane">
     <header class="chat-header">
-      <div class="route-control" id="route-control" hidden>
+      <div id="route-wide"><div class="route-control" id="route-control" hidden>
         <span class="route-label">下一个派发任务给</span><div class="route-options" id="route-options" role="group" aria-label="选择下一个派发任务的执行器">
-          <button type="button" data-route-pick="codex" aria-pressed="false"><span id="route-codex-icon" aria-hidden="true"></span>Codex</button><button type="button" data-route-pick="dsh" aria-pressed="false" title="DeepSeek Harness"><svg class="route-dsh-icon" viewBox="100 140 900 790" aria-hidden="true"><path fill="currentColor" d="${dshSilhouette}"/></svg>DSH</button>
+          <button type="button" data-route-pick="codex" aria-pressed="false"><span id="route-codex-icon" aria-hidden="true"></span>Codex</button><button type="button" data-route-pick="dsh" aria-pressed="false" title="DeepSeek Harness"><svg class="route-dsh-icon" viewBox="100 140 900 790" aria-hidden="true"><path fill="currentColor" d="${dshSilhouette}"/></svg>DSH</button><button type="button" data-route-pick="claude" aria-pressed="false">Claude</button>
         </div>
         <span id="route-fast" hidden><span class="fast-group">
           <button type="button" class="fast-switch" role="switch" aria-label="派发给 Codex 的任务速度" aria-checked="false" data-fast>
@@ -931,13 +931,15 @@ ${dshLicense}
           <span class="model-entry-label"><span class="model-entry-brand" id="model-entry-brand">Codex </span>模型</span><span id="model-entry-value">跟随配置</span>
           <span id="model-entry-effort">智能分档</span>
         </button>
-      </div>
+      </div></div>
+      <button type="button" id="dsh-dispatch-settings-btn" aria-haspopup="dialog" aria-controls="dsh-dispatch-settings" hidden>派单设置</button>
       <div id="thread-meta" class="thread-meta"></div>
       <div class="dispatch-followup" id="dispatch-followup">
         <div class="followup-caption"><span id="followup-current"></span><button type="button" id="followup-help" aria-label="跟进方式说明" aria-describedby="followup-tip" aria-controls="followup-tip" aria-expanded="false"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6.6"/><path d="M6.15 6.1a1.86 1.86 0 0 1 3.7.3c0 1.35-1.85 1.55-1.85 3"/><circle cx="8" cy="11.3" r=".75" fill="currentColor" stroke="none"/></svg></button></div>
         <p id="followup-tip" role="tooltip" popover="manual" hidden>派单时优先使用事件通知，任务有结果或需要你回答时，会通知原对话。事件通知不可用时，改用定时跟进。</p>
       </div>
       <div class="header-controls">
+        <span id="readonly-badge" hidden>只读</span>
         <button aria-label="自动跟随" id="follow-btn" class="follow-toggle" type="button" aria-pressed="true" title="新派单出现时自动切换并滚动到底部">
           <svg class="follow-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
             <path opacity=".7" d="m4.75 4.75 5.25 5 5.25-5"/><path d="m4.75 10.25 5.25 5 5.25-5"/>
@@ -965,7 +967,7 @@ ${dshLicense}
             <meter min="0" max="100" aria-labelledby="quota-secondary-label"></meter>
             <div class="quota-reset"></div><time></time>
           </div>
-          <div class="quota-source"><time class="quota-updated" hidden></time><span>基于本机最新 Codex 日志</span></div>
+          <div class="quota-source" hidden><time class="quota-updated"></time></div>
         </section>
         <span class="update-anchor">
           <button id="check-update-btn" class="icon-btn" type="button" title="检查插件更新" hidden>检查更新</button>
@@ -990,6 +992,9 @@ ${dshLicense}
         </button>
       </div>
     </header>
+    <div id="readonly-sync" hidden>
+      <span role="status"></span><button type="button" id="readonly-retry">重试</button>
+    </div>
     <details id="codex-context" hidden>
       <summary>
         <span class="ctx-label"></span><strong></strong>
@@ -1084,6 +1089,12 @@ ${dshLicense}
       <p data-delete-error role="alert" hidden></p>
       <div class="delete-actions"><button type="button" data-delete-cancel autofocus>取消</button><button type="button" data-delete-confirm disabled>永久删除</button></div>
     </dialog>
+    <dialog id="dsh-dispatch-settings" class="choice" aria-labelledby="dsh-dispatch-title">
+      <div class="choice-head"><h2 id="dsh-dispatch-title">派单设置</h2>
+        <form method="dialog"><button class="choice-later">关闭</button></form></div>
+      <div id="route-narrow"></div>
+      <p id="dsh-dispatch-notice" class="choice-notice" role="status" hidden></p>
+    </dialog>
     <dialog id="model-settings" class="choice" aria-labelledby="model-title">
       <div class="choice-head"><h2 id="model-title" tabindex="-1" autofocus>Codex 模型</h2>
         <form method="dialog"><button class="choice-later">关闭</button></form></div>
@@ -1133,14 +1144,14 @@ ${dshLicense}
           </div>
           <small id="dsh-subagent-hint" class="model-note">关闭后，本对话的 DSH 任务将禁用子代理工具（单次派单可动态覆盖）。</small>
         </section>
-        <p id="model-status" class="choice-notice" role="status" hidden></p>
       </div>
+      <p id="model-status" class="choice-notice" role="status" hidden></p>
       <div class="model-settings-footer">
         <button id="model-confirm" type="button">确认</button>
       </div>
     </dialog>
     <dialog id="first-choice" class="choice" aria-labelledby="choice-title" aria-describedby="choice-summary">
-      <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span>Antigravity</span><button type="button" class="language-pill" aria-haspopup="dialog" aria-controls="language-dialog" data-open-language>${languageIcon}Language / 语言</button></div>
+      <div class="choice-head"><span class="choice-origin"><span class="choice-origin-icon" id="choice-source" aria-hidden="true"></span><span id="choice-host">Antigravity</span></span><button type="button" class="language-pill" aria-haspopup="dialog" aria-controls="language-dialog" data-open-language>${languageIcon}Language / 语言</button></div>
       <h2 id="choice-title" tabindex="-1" autofocus>这次任务派给谁？</h2>
       <p id="choice-summary" class="choice-summary"></p>
       <div id="choice-followup"></div>
@@ -1149,16 +1160,18 @@ ${dshLicense}
       <div class="choice-actions">
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>
+        <button type="button" data-pick="claude" class="choice-pick" aria-label="派给 Claude Code"><span class="pick-medal" id="choice-claude" aria-hidden="true"></span><span class="pick-name">派给 Claude Code</span><span class="pick-arrow">${arrow}</span></button>
       </div>
       <div id="choice-speed" class="choice-foot">
         <button id="choice-effort" type="button" aria-haspopup="dialog" aria-controls="model-settings">${slidersIcon}<span id="choice-effort-label">设置 Codex 思考强度</span></button>
-        <button id="choice-dsh-settings" type="button" data-executor="dsh" aria-haspopup="dialog" aria-controls="model-settings" hidden>${slidersIcon}设置 DSH 思考强度</button>
+        <button id="choice-dsh-settings" type="button" data-executor="dsh" aria-haspopup="dialog" aria-controls="model-settings" hidden>${slidersIcon}<span id="choice-dsh-settings-label">设置 DSH 思考强度</span></button>
         ${fastControl("本单 Codex Fast")}
       </div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>
       <div id="choice-notice" class="choice-notice" role="status"></div>
       <div class="choice-footer">
         <button id="cancel-pending" type="button">${trashIcon}撤销这笔待派单</button>
+        <button id="defer-dsh-choice" class="choice-later" type="button" hidden>稍后</button>
         <button type="button" data-retry class="retry-detect" hidden>重试检测</button>
       </div>
     </dialog>

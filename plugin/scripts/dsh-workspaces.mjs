@@ -76,7 +76,10 @@ async function drain(ctx, pending, failures) {
 }
 
 export async function apply(ctx) {
-  const pending = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'antigravity-monitor', 'pending');
+  // Producers currently share one queue per DSH home, owned by the desktop profile.
+  const profile = ctx.get?.('profileContext');
+  if ((profile?.name || process.env.DSH_PROFILE || 'desktop') !== 'desktop') return;
+  const pending = join(profile?.home || process.env.DSH_HOME || join(homedir(), '.dsh'), 'antigravity-monitor', 'pending');
   const failures = new Map();
   let timer;
   let stopped = false;

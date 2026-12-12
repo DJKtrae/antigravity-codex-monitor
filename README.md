@@ -28,6 +28,12 @@
 
 ---
 
+## Claude Code
+
+安装并登录 [Claude Code CLI](https://code.claude.com/docs/en/setup) 后，在面板重新检测执行器并选择 **Claude Code**。Windows 自动检测原生安装和 WinGet 链接，也可用 `ANTIGRAVITY_MONITOR_CLAUDE_PATH` 指定 `claude.exe` 的绝对路径。
+
+面板显示实时工具调用、结果、文件编辑、模型和 Token 用量。任务可中止，结束后可在原会话续跑。运行中提交的补充指令会排到下一轮。模型使用 Claude Code 本地配置。只读派单仅提供读取、文件名匹配和搜索工具。写入派单使用 Claude Code 的 `acceptEdits` 权限模式。启用 Monitor 的 `workspace-write` 沙盒时，Claude Code 仅支持只读派单。
+
 ## 长什么样？先看一眼
 
 先看 **Codex** 暖纸浅色下的橙金进度条、实时红绿 Diff 与单测执行，再看切到 **DSH** 深色主题后蓝色进度条如何在命令刷屏时稳稳吸顶，跑完拉满提亮后放出总结。

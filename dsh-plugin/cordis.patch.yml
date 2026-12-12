@@ -1,0 +1,23 @@
+- insert:
+    - id: codex-monitor
+      name: dsh-codex-monitor
+      config:
+        workspaceModule: ./monitor/scripts/dsh-workspaces.mjs
+    - id: mcp-codex-monitor
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: codex-monitor
+        transport: stdio
+        command: !!js process.env.ANTIGRAVITY_MONITOR_PYTHON || 'python'
+        args:
+          - !!js >-
+            (() => {
+              const { createRequire } = process.getBuiltinModule('node:module');
+              const { dirname, join } = process.getBuiltinModule('node:path');
+              const resolve = createRequire(new URL('package.json', ctx.baseUrl)).resolve;
+              return join(dirname(resolve('dsh-codex-monitor/package.json')), 'monitor', 'server.py');
+            })()
+        env:
+          ANTIGRAVITY_MONITOR_HOST: dsh
+          DSH_PROFILE: !!js ctx.get('profileContext')?.name || process.env.DSH_PROFILE || 'desktop'
+          DSH_HOME: !!js ctx.get('profileContext')?.home || process.env.DSH_HOME || process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:os').homedir(), '.dsh')

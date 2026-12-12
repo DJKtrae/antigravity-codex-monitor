@@ -13,3 +13,4 @@ plugin/mcp_config.json
 *.sqlite-shm
 *.jsonl
 *.jsonl.zstd
+dist/

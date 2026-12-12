@@ -81,6 +81,7 @@ def history_previews(state, focus):
 
 def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
     if state.get("codex_quota") is None:
+        # Freshness metadata belongs to the quota object and is omitted with it.
         state.pop("codex_quota", None)
     try:
         size = _payload_size(state)

@@ -199,6 +199,113 @@ def publish_session(job, trace, session):
     trace["session_id"] = session
 
 
+def project_claude_event(trace, record, stamp):
+    kind = record.get("type")
+    if kind == "result":
+        if record.get("is_error") or record.get("subtype") != "success":
+            message = record.get("result") or "; ".join(map(str, record.get("errors") or []))
+            return project_event(trace, {"type": "error", "message": message or "Claude Code: " + str(record.get("subtype"))}, stamp)
+        usage = record.get("usage") or {}
+        cached = usage.get("cache_read_input_tokens") or 0
+        total_input = (usage.get("input_tokens") or 0) + cached + (usage.get("cache_creation_input_tokens") or 0)
+        output = usage.get("output_tokens") or 0
+        if usage:
+            trace["tokens"] = dict(input=total_input, output=output, cached=cached, total=total_input + output, scope="turn")
+        return project_event(trace, {"type": "final", "text": record.get("result"), "reason": {"kind": "completed"}}, stamp)
+    if kind not in ("assistant", "user") or record.get("isReplay"):
+        return False
+    message = record.get("message") or {}
+    subagent = bool(record.get("parent_tool_use_id"))
+    if kind == "assistant" and message.get("model") and not subagent and not record.get("error"):
+        trace["model"] = message["model"]
+    changed = False
+    for block in message.get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if kind == "assistant" and block_type == "tool_use":
+            event = {"type": "tool_call", "callId": block.get("id"),
+                     "tool": str(block.get("name", "tool")).lower(), "input": block.get("input")}
+        elif kind == "user" and block_type == "tool_result":
+            content = block.get("content")
+            if isinstance(content, list) and all(isinstance(item, dict) and item.get("type") == "text" for item in content):
+                content = "\n".join(item.get("text", "") for item in content)
+            event = {"type": "tool_result", "callId": block.get("tool_use_id"), "result": content,
+                     "status": "error" if block.get("is_error") else "success"}
+        elif kind == "assistant" and block_type == "text" and not subagent:
+            event = {"type": "text", "text": block.get("text")}
+        else:
+            continue
+        changed = project_event(trace, event, stamp) or changed
+    return changed
+
+
+def run_claude(job, trace, diagnostics):
+    cli = routing.executable("claude")
+    if not cli:
+        raise ValueError(localize("未找到可用的 Claude Code CLI"))
+    sandbox = routing.dispatch_sandbox(job["mode"])
+    args = [cli, "--print", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none"]
+    if sandbox == "read-only":
+        args += ["--safe-mode", "--permission-mode", "plan", "--tools", "Read,Glob,Grep",
+                 "--strict-mcp-config", "--disallowedTools", "mcp__*"]
+    elif sandbox == "full-access":
+        args += ["--permission-mode", "acceptEdits"]
+        allowed = [tool.strip() for tool in os.environ.get(
+            "ANTIGRAVITY_MONITOR_CLAUDE_ALLOWED_TOOLS", "Bash").split(",") if tool.strip()]
+        if allowed:
+            args += ["--allowedTools", ",".join(allowed)]
+    else:
+        raise ValueError(localize("Claude Code 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
+    if job["resume"]:
+        args += ["--resume", job["resume"]]
+    env = routing.codex_environment()
+    env.pop("CLAUDECODE", None)
+    trace.update(transport_kind="claude_stream_json", sending_prompt=True)
+    save(job, trace)
+    with tempfile.TemporaryFile() as task, dsh_control.live_run() as (_, flag):
+        task.write(job["prompt"].encode("utf-8"))
+        task.seek(0)
+        with subprocess.Popen(dsh_control.command(args, flag), cwd=job["cwd"], env=env, stdin=task,
+                              stdout=subprocess.PIPE, stderr=diagnostics, encoding="utf-8", errors="replace",
+                              start_new_session=os.name != "nt",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child, dsh_control.watch(child, flag):
+            lines = stdout_queue(child.stdout)
+            next_poll = 0
+            while True:
+                now = time.monotonic()
+                if now >= next_poll:
+                    next_poll = now + .25
+                    if routing.attempt_cancelled(job["id"], job["attempt_id"]):
+                        raise Cancelled()
+                try:
+                    line = lines.get(timeout=.25)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    break
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if record.get("type") == "system" and record.get("subtype") == "init":
+                    session = record.get("session_id")
+                    if not routing.is_identity(session) or (job["resume"] and session != job["resume"]):
+                        raise ValueError(localize("Claude Code 返回的原生会话与派单不符"))
+                    if trace.get("session_id") != session:
+                        publish_session(job, trace, session)
+                    trace["model"] = record.get("model") or ""
+                    save(job, trace)
+                elif project_claude_event(trace, record, routing.now_ms()):
+                    if record["type"] in ("assistant", "result") and not record.get("is_error") and not trace.get("prompt_received"):
+                        trace.update(prompt_received=True, _ack_forwarded=True)
+                    save(job, trace)
+            code = child.wait()
+    return "completed" if code == 0 and trace.get("reason") == "completed" else "failed"
+
+
 def dsh_command(cwd, env):
     cli = routing.executable("dsh")
     if not cli:
@@ -480,7 +587,12 @@ class Cancelled(Exception):
     pass
 
 
-def main(job_id, attempt=None):
+def main(job_id, attempt=None, ledger=None):
+    with routing.use_ledger(ledger):
+        return _run_job(job_id, attempt)
+
+
+def _run_job(job_id, attempt):
     with routing.connection(True) as db:
         version = db.execute("PRAGMA user_version").fetchone()[0]
         allow_col = "d.allow_subagents" if version >= 15 else "1"
@@ -544,6 +656,8 @@ def main(job_id, attempt=None):
             check_cancel()
             if job["executor"] == "dsh":
                 status = run_dsh(job, trace, diagnostics, control)
+            elif job["executor"] == "claude":
+                status = run_claude(job, trace, diagnostics)
             else:
                 status = run_codex(job, trace, diagnostics)
             if status == "failed":
