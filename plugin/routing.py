@@ -1888,6 +1888,10 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             if version >= 16:
                 columns += ",context_action"
             columns += "," + lineage_columns(version)
+        # Opening history is read-only. Before the first post-upgrade write,
+        # registered turns are already actionable but have no compaction state.
+        if 9 <= version < 16:
+            columns += ",NULL AS context_action"
         columns += "," + followup_mode_column(db)
         rows = {r["id"]: r for r in db.execute(f"""SELECT {columns} FROM jobs WHERE {where}
                 ORDER BY (status='running') DESC, CASE WHEN status='running' THEN started ELSE updated END DESC, rowid DESC LIMIT ?""", (*params, limit))}
@@ -1931,7 +1935,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                           native_session_id=sid)
             fields.update(interaction_snapshot(db, did, row["attempt_id"] if version >= 6 else "", version))
             continuation[did] = fields
-            if version >= 16 and row["executor"] == "codex" and sid and row["native_turn_id"]:
+            if row["executor"] == "codex" and native and sid and row["native_turn_id"]:
                 codex_context.action_fields(fields, row, traces[did], now_ms())
             workdir = _resolve_lineage_workdir(db, row, traces[did])
             if (not resolve_continuations or not sid or row["status"] not in ("completed", "aborted", "failed")

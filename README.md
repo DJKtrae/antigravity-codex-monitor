@@ -2,7 +2,7 @@
 
 **简体中文** · [English](./README.en.md) · [🎮 在线交互试玩（免安装）](https://lyl101010.github.io/antigravity-codex-monitor/)
 
-[![Version](https://img.shields.io/badge/version-2.7.3-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-2.8.0-3D6470.svg)](https://github.com/Lyl101010/antigravity-codex-monitor/releases/latest)
 [![Antigravity](https://img.shields.io/badge/Antigravity-2.x%20MCP%20App-C96442.svg)](#快速安装新用户)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-4B5563.svg)](#快速安装新用户)
 [![Windows、macOS 和 Linux 验证](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/Lyl101010/antigravity-codex-monitor/actions/workflows/verify.yml?query=branch%3Amain)
@@ -57,6 +57,7 @@
 - **Codex 上下文与手动压缩**<br>
   任务顶部的「上下文」按 Codex 最新上报的用量和窗口大小更新。70% 提醒留意余量，85% 建议压缩。点开可查看已用、剩余、上限、更新时间和压缩次数。自动压缩时机由 Codex 决定。<br>
   在 Monitor 派发的最新 Codex 任务中，点「手动压缩」并确认，Codex 会用摘要替换较早的上下文，可能消耗额度。运行中可排到本轮成功结束后执行，开始前可取消。若期间已自动压缩，排队请求会跳过。独立打开的外部会话在原客户端操作。<br>
+  升级后重启 Monitor MCP 并重新打开面板。旧会话如果保留了原生会话和轮次记录，且最新任务可以续跑，就能直接手动压缩。旧记录缺少用量时，面板会等 Codex 下次上报再显示百分比。<br>
   多任务全部完成后自动收起。点击「本对话任务」可展开列表，点击「插队补充」或「回复并继续」可展开输入框，收起后会保留草稿。
 - **按对话聚焦 + 跨项目全局检索**<br>
   默认只展示当前聊天的派单，不串台；切到「全部历史」即可跨项目搜索，也能直接查看你在终端独立启动的 Codex 会话（窄侧栏同样可搜）。

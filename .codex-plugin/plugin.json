@@ -1,6 +1,6 @@
 {
   "name": "antigravity-codex-monitor",
-  "version": "2.7.3",
+  "version": "2.8.0",
   "description": "Dispatch, steer, and monitor local Codex CLI or DeepSeek Harness tasks with live diffs, event follow-up, and token usage inside Antigravity.",
   "license": "MIT",
   "author": "Lyl101010",
