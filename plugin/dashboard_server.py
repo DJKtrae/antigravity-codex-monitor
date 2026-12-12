@@ -8,6 +8,7 @@ import cli_updates
 import dispatch_workspace
 import dispatch_log
 import dsh_control
+import dsh_groups
 import workspace_names
 import legacy_dispatch
 import model_catalog
@@ -653,6 +654,158 @@ def owned_rollouts(launches):
 def collect_exec_threads(limit=30, include_session_ids=(), scan_sessions=True, *, focus_session_id="", owned=None):
     threads, _ = _collect_exec_threads(limit, include_session_ids, scan_sessions, focus_session_id=focus_session_id, owned=owned)
     return threads
+
+
+_PROBE_HIDE_LOCK = threading.Lock()
+_PROBE_HIDE_AT = 0.0
+_PROBE_HIDE_INTERVAL_SEC = 60.0
+
+
+def _add_project_count(counts, cwd, field):
+    key, root, name, _ = _resolve_repo_identity(cwd)
+    if not key:
+        return
+    item = counts.setdefault(key, {"key": key, "name": name or "", "root": root or "",
+                                   "tasks": 0, "native_sessions": 0})
+    item[field] += 1
+    if name and name != "unknown":
+        item["name"] = name
+
+
+def project_index(*, scan_sessions=False):
+    """Count tasks and native sessions per project from the complete index.
+
+    The counts deliberately do not use the current page, so a project cannot be
+    hidden just because its sessions fell outside the visible slice. The
+    automatic probe cleanup only reads the state index; scanning session files
+    would turn a quiet scoped poll into a global scan.
+    """
+    counts = {}
+    with routing.connection() as db:
+        if db is not None:
+            try:
+                for row in db.execute("SELECT cwd FROM jobs"):
+                    _add_project_count(counts, row["cwd"], "tasks")
+            except sqlite3.OperationalError:
+                pass
+    state_db = state_database()
+    if state_db.is_file():
+        try:
+            with closing(sqlite3.connect(_sqlite_ro_uri(state_db), uri=True)) as con:
+                for (cwd,) in con.execute("SELECT cwd FROM threads WHERE source='exec'"):
+                    _add_project_count(counts, cwd, "native_sessions")
+        except sqlite3.Error:
+            pass
+    elif scan_sessions:
+        try:
+            threads = collect_exec_threads(limit=-1, scan_sessions=True)
+        except (OSError, sqlite3.Error):
+            threads = []
+        for thread in threads:
+            _add_project_count(counts, thread.get("cwd"), "native_sessions")
+    return counts
+
+
+def _workspace_project_candidates():
+    """Paths known to the DSH workspace registry even when they have no sessions."""
+    try:
+        registry = workspace_names.read_json(dsh_groups.home() / "storages/workspace.json")
+        groups = registry.get("tables", {}).get("workspaces", {})
+    except (OSError, ValueError):
+        return []
+    candidates = []
+    for group in groups.values() if isinstance(groups, dict) else ():
+        if not isinstance(group, dict) or not isinstance(group.get("path"), str):
+            continue
+        title = group.get("title") if isinstance(group.get("title"), str) else ""
+        candidates.append((group["path"], title))
+    return candidates
+
+
+def auto_hide_empty_probe_projects(index=None):
+    """Persistently hide codex-probe-* projects that contain nothing at all."""
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+        return False
+    if index is None and not state_database().is_file():
+        # Without the native index, "no native sessions" cannot be confirmed.
+        return False
+    index = dict(project_index(scan_sessions=False) if index is None else index)
+    # The registry knows about empty workspaces that never produced a session.
+    for path, title in _workspace_project_candidates():
+        key, root, name, _ = _resolve_repo_identity(path)
+        if not key or path_key(path) != key:
+            # Never hide a shared parent repository because of a nested probe workspace.
+            continue
+        item = index.setdefault(key, {"key": key, "name": name or "", "root": root or "",
+                                      "tasks": 0, "native_sessions": 0})
+        if title and title not in item.setdefault("candidate_names", []):
+            item["candidate_names"].append(title)
+    hidden = routing.hidden_project_keys()
+    restored = routing.restored_project_keys()
+    changed = False
+    for key, item in sorted(index.items()):
+        if key in hidden or key in restored or item.get("tasks") or item.get("native_sessions"):
+            continue
+        names = [item.get("name"), pathlib.Path(key).name, *item.get("candidate_names", [])]
+        if not any(isinstance(name, str) and name.casefold().startswith("codex-probe-") for name in names):
+            continue
+        routing.hide_project(key, str(item.get("name") or pathlib.Path(key).name),
+                             item.get("root") or "", source="auto")
+        hidden.add(key)
+        changed = True
+    return changed
+
+
+def maybe_auto_hide_empty_probe_projects():
+    global _PROBE_HIDE_AT
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+        return
+    now = time.monotonic()
+    with _PROBE_HIDE_LOCK:
+        if now - _PROBE_HIDE_AT < _PROBE_HIDE_INTERVAL_SEC:
+            return
+        _PROBE_HIDE_AT = now
+    try:
+        auto_hide_empty_probe_projects()
+    except (OSError, sqlite3.Error, ValueError):
+        pass
+
+
+def _hidden_project_keys():
+    try:
+        return routing.hidden_project_keys()
+    except (OSError, sqlite3.Error, ValueError):
+        return set()
+
+
+def project_snapshot():
+    index = project_index(scan_sessions=True)
+    hidden = routing.hidden_projects()
+    for item in hidden:
+        index.setdefault(item["key"], {"key": item["key"], "name": item.get("name") or "",
+                                       "root": item.get("root") or "", "tasks": 0, "native_sessions": 0})
+    return {"projects": sorted(index.values(), key=lambda item: (item.get("name") or "", item["key"])),
+            "hidden": hidden}
+
+
+def project_action(data):
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+        raise ValueError(localize("当前面板处于只读验证模式"))
+    action = data.get("action")
+    key = data.get("key")
+    if not isinstance(key, str) or not key.strip() or len(key) > 1024:
+        raise ValueError(localize("缺少有效的项目标识"))
+    if action == "hide":
+        item = project_index(scan_sessions=True).get(key.strip())
+        if item and (item.get("tasks") or item.get("native_sessions")):
+            return {"error": localize("项目仍有任务或原生会话，请先逐项处理后再隐藏"),
+                    "code": "project_not_empty", **project_snapshot()}
+        routing.hide_project(key.strip(), data.get("name", ""), data.get("root", ""), source="user")
+    elif action == "restore":
+        routing.restore_project(key.strip())
+    else:
+        raise ValueError(localize("无效的项目操作"))
+    return project_snapshot()
 
 
 def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_lookahead=0, focus_session_id="", owned=None,
@@ -1411,6 +1564,7 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
 def _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection=None, preview_history=False):
     routing.reap_interrupted(conversation)
     recover_launchers()
+    maybe_auto_hide_empty_probe_projects()
     query = query.strip().casefold()[:240]
     dispatch_stat = _dispatch_log_stat()
     dispatches = list(selection[2]) if selection is not None else load_dispatches()
@@ -1768,6 +1922,13 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
             fields.extend(t.get(k) for t in s["turns"] for k in ("prompt", "final_message", "dispatch_id", "model", "launch_codex_model"))
             return any(query in str(v).casefold() for v in fields if v)
         sessions = [s for s in sessions if matches(s)]
+    hidden_keys = _hidden_project_keys()
+    if hidden_keys:
+        # Titles can rewrite DSH scratch project keys; resolve them before filtering
+        # so a restored/hidden project maps to the same key on every rescan.
+        workspace_names.apply_titles(sessions, sync=False)
+        sessions = [s for s in sessions
+                    if s.get("project_key") not in hidden_keys or s.get("session_id") == include_session_id]
     sessions.sort(key=lambda s: (s.get("status") == "running", int(s.get("updated_ms") or 0)), reverse=True)
     visible = sessions[:limit]
     for session in sessions[limit:]:
@@ -1788,7 +1949,7 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
         return hydrated
     quota = latest_codex_quota()
     workspace_names.apply_titles(visible, sync=os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1")
-    return {
+    state = {
         "history_version": 3,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "server_time_ms": int(time.time() * 1000),
@@ -1796,6 +1957,11 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
         "sessions": visible,
         "pending_questions": pending_question_notices(visible, conversation),
     }
+    hidden = routing.hidden_projects()
+    if hidden:
+        # Omit the empty array so tight payload budgets are unaffected.
+        state["hidden_projects"] = hidden
+    return state
 
 
 def pending_question_notices(sessions, conversation=""):
@@ -2071,6 +2237,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         action = {"/api/language": "language", "/api/conversation/delete": "delete", "/api/dispatch/stop": "stop",
+                  "/api/projects": "projects",
                   "/api/dispatch/confirm": "confirm", "/api/dispatch/settings": "settings",
                   "/api/dispatch/continue": "continue", "/api/dispatch/steer": "steer",
                   "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
@@ -2087,10 +2254,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.update_json({"error": localize("请求来源、动作或内容类型无效"), "code": "forbidden", "conflicts": []}, 403)
             else:
                 self.send_error(403)
-            self.drain_rejected_request()
-            return
-        if action == "delete" and monitor_context.resolve()["host"] == "dsh":
-            self.update_json({"error": "Monitor deletion is unavailable in DSH", "code": "forbidden"}, 403)
             self.drain_rejected_request()
             return
         try:
@@ -2152,8 +2315,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif action == "stop":
                 result = stop_dispatch(data.get("dispatch_id"), data.get("run_token"), "")
             elif action == "delete":
-                result = conversation_delete.result(session_id=data.get("session_id"), dispatch_id=data.get("dispatch_id"),
-                                                    all_history=True, confirmation=data.get("confirmation", ""))
+                # The panel endpoint only exposes Monitor-record deletion. Native
+                # executor deletion stays on the explicit Antigravity MCP tool.
+                if data.get("mode", "monitor_only") != "monitor_only":
+                    result = {"error": localize("此入口仅支持删除 Monitor 记录"), "code": "forbidden"}
+                else:
+                    result = conversation_delete.monitor_only_result(
+                        session_id=data.get("session_id"), dispatch_id=data.get("dispatch_id"),
+                        conversation_id=data.get("conversation_id", ""), confirmation=data.get("confirmation", ""),
+                        mode="monitor_only", all_history=bool(data.get("all_history")))
+            elif action == "projects":
+                result = project_action(data)
             elif self.path == "/api/update/cli":
                 result = updates.update_result(cli_updates.manage, data.get("action"), data.get("version", ""))
             elif self.path.endswith("/install"):
@@ -2164,7 +2336,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             result = {"error": str(exc)}
             if reply_action or dispatch_action:
                 result.update(code=getattr(exc, "code", action + "_failed"), conflicts=getattr(exc, "conflicts", []))
-        self.update_json(result)
+        self.update_json(result, 403 if result.get("code") == "forbidden" else None)
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -2180,6 +2352,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             query = parse_qs(url.query)
             self.update_json(updates.update_result(cli_updates.check, query.get('manual') == ['1'],
                                                    query.get('target', ['both'])[0]))
+            return
+        if url.path == "/api/projects":
+            try:
+                self.update_json(project_snapshot())
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                self.update_json({"error": str(exc)})
             return
         if url.path == "/api/models":
             query = parse_qs(url.query)

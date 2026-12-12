@@ -337,5 +337,15 @@
   "插队指令已送达：{0}": "Steer delivered: {0}",
   "中止原因：{0}": "Cancellation reason: {0}",
   "模型中止任务时必须提供当前 conversation_id，且不能跨对话中止": "Provide the current conversation_id when cancelling from the model; cross-conversation cancellation is not allowed.",
-  "该 DSH 会话正被 DeepSeek Harness 桌面端占用写锁，CLI 无法并发续写。请先关闭 DeepSeek Harness 桌面端后重试续跑，或直接在 DSH 桌面端内继续。": "This DSH session is write-locked by the DeepSeek Harness desktop app. Close DeepSeek Harness Desktop and retry, or continue inside the desktop app."
+  "该 DSH 会话正被 DeepSeek Harness 桌面端占用写锁，CLI 无法并发续写。请先关闭 DeepSeek Harness 桌面端后重试续跑，或直接在 DSH 桌面端内继续。": "This DSH session is write-locked by the DeepSeek Harness desktop app. Close DeepSeek Harness Desktop and retry, or continue inside the desktop app.",
+  "缺少有效的项目标识": "A valid project key is required.",
+  "无效的项目隐藏来源": "Invalid project visibility source.",
+  "无法读取 Monitor 任务记录": "Could not read Monitor task records.",
+  "无效的项目操作": "Invalid project action.",
+  "项目仍有任务或原生会话，请先逐项处理后再隐藏": "This project still has tasks or native sessions. Handle them individually before hiding it.",
+  "此入口仅支持删除 Monitor 记录": "This endpoint only deletes Monitor records.",
+  "缺少当前对话，无法删除 Monitor 记录": "The current conversation is required to delete Monitor records.",
+  "确认已失效，请重新打开删除菜单确认": "This confirmation is no longer valid. Reopen the delete menu to confirm.",
+  "确认已过期，请重新打开删除菜单确认": "This confirmation has expired. Reopen the delete menu to confirm.",
+  "确认与当前对话不匹配，请重新打开删除菜单确认": "This confirmation does not match the current conversation. Reopen the delete menu to confirm."
 }

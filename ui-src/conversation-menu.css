@@ -5,8 +5,27 @@
 }
 .conversation-more svg { width: 15px; height: 15px; }
 .conversation-more:hover, .conversation-more[aria-expanded="true"] { color: var(--ink); background: var(--surface-warm); }
-.conversation-more:focus-visible, #conversation-menu button:focus-visible, #delete-dialog button:focus-visible {
+.conversation-more:focus-visible, #conversation-menu button:focus-visible, #delete-dialog button:focus-visible,
+#project-dialog button:focus-visible {
   outline: 2px solid var(--clay); outline-offset: -2px;
+}
+.proj-action {
+  flex: none; display: grid; place-items: center; width: 22px; height: 22px; padding: 0;
+  border: 0; border-radius: 6px; background: transparent; color: var(--ink-3); cursor: pointer;
+}
+.proj-action svg { width: 14px; height: 14px; }
+.proj-action:hover { color: var(--crimson); background: var(--crimson-soft); }
+.proj-action[data-project-restore] {
+  width: auto; padding: 0 7px; color: var(--clay); font: 600 11px/1.4 var(--sans);
+}
+.is-hidden-project .proj-name, .is-hidden-project .proj-count { opacity: .68; }
+.project-governance { padding: 6px 8px 2px; }
+.project-governance button {
+  width: 100%; padding: 5px 8px; border: 1px dashed var(--border); border-radius: 8px;
+  background: transparent; color: var(--ink-2); font: 500 11.5px/1.4 var(--sans); cursor: pointer;
+}
+.project-governance button:hover, .project-governance button[aria-pressed="true"] {
+  color: var(--ink); background: var(--surface-warm); border-color: var(--ink-3);
 }
 .conversation-row .side-item { min-height: 46px; padding-right: 29px; }
 .conversation-row .side-item-head .status-dot { position: absolute; right: 12.5px; top: 8px; }
@@ -24,19 +43,20 @@
 #conversation-menu button:disabled { color: var(--ink-2); opacity: .55; cursor: default; }
 #conversation-menu [data-stop-error] { max-width: 230px; margin: 4px 10px; color: var(--crimson); font-size: 12px; }
 #conversation-menu svg { width: 15px; height: 15px; }
-#delete-dialog { box-sizing: border-box; width: min(354px,calc(100% - 28px)); max-height: calc(100% - 28px);
+#delete-dialog, #project-dialog { box-sizing: border-box; width: min(354px,calc(100% - 28px)); max-height: calc(100% - 28px);
   padding: 23px; overflow: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--border);
   border-radius: 17px; box-shadow: 0 16px 60px #16130d33; font: 13px/1.65 var(--sans); }
-#delete-dialog::backdrop { background: #17150f52; backdrop-filter: blur(2px); }
-#delete-dialog h2 { margin: 0; font-size: 18px; line-height: 1.4; font-weight: 650; }
-#delete-dialog [data-delete-title] { margin: 14px 0 9px; padding-inline-start: 10px; border-inline-start: 2px solid var(--border);
+#delete-dialog::backdrop, #project-dialog::backdrop { background: #17150f52; backdrop-filter: blur(2px); }
+#delete-dialog h2, #project-dialog h2 { margin: 0; font-size: 18px; line-height: 1.4; font-weight: 650; }
+#delete-dialog [data-delete-title], #project-dialog [data-project-title] { margin: 14px 0 9px; padding-inline-start: 10px; border-inline-start: 2px solid var(--border);
   font-weight: 550; overflow-wrap: anywhere; max-height: 24vh; overflow: auto; }
-#delete-dialog [data-delete-detail], #delete-dialog [data-delete-error] { margin: 8px 0; color: var(--ink-2); }
-#delete-dialog [data-delete-error] { color: var(--crimson); }
+#delete-dialog [data-delete-detail], #delete-dialog [data-delete-error],
+#project-dialog [data-project-detail], #project-dialog [data-project-error] { margin: 8px 0; color: var(--ink-2); }
+#delete-dialog [data-delete-error], #project-dialog [data-project-error] { color: var(--crimson); }
 .delete-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 21px; }
 .delete-actions button { min-height: 33px; border-radius: 8px; padding: 5px 13px; font: 550 12px var(--sans); cursor: pointer;
   border: 1px solid var(--border); background: var(--surface); color: var(--ink); }
 .delete-actions button:hover { background: var(--surface-warm); }
-.delete-actions [data-delete-confirm] { color: white; background: #a53c35; border-color: transparent; }
-.delete-actions [data-delete-confirm]:hover { background: #90312b; }
+.delete-actions [data-delete-confirm], .delete-actions [data-project-confirm] { color: white; background: #a53c35; border-color: transparent; }
+.delete-actions [data-delete-confirm]:hover, .delete-actions [data-project-confirm]:hover { background: #90312b; }
 .delete-actions :disabled { opacity: .52; cursor: default; }

@@ -24,7 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh", "claude")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 
 def now_ms():
@@ -312,6 +312,26 @@ def _ensure_schema(db):
             id INTEGER PRIMARY KEY CHECK(id=1), quota TEXT NOT NULL,
             source_path TEXT, source_signature TEXT, updated_ms INTEGER NOT NULL)""")
         db.execute("PRAGMA user_version=17")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 18:
+        # Project visibility is Monitor-owned governance state. It survives rescans
+        # so an empty probe project stays hidden until the user restores it.
+        db.execute("""CREATE TABLE IF NOT EXISTS hidden_projects (
+            project_key TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', root TEXT NOT NULL DEFAULT '',
+            hidden_ms INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'user')""")
+        # A manual restore is an explicit override: probe cleanup must not hide it again.
+        db.execute("""CREATE TABLE IF NOT EXISTS restored_projects (
+            project_key TEXT PRIMARY KEY, restored_ms INTEGER NOT NULL)""")
+        # A monitor_only deletion removes the ledger rows but keeps the native
+        # session. The marker prevents a later rescan from rebuilding the link.
+        db.execute("""CREATE TABLE IF NOT EXISTS deleted_monitor_associations (
+            dispatch_id TEXT PRIMARY KEY, native TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '',
+            deleted_ms INTEGER NOT NULL)""")
+        # Short-lived, single-use confirmation tokens for monitor_only deletes.
+        db.execute("""CREATE TABLE IF NOT EXISTS deletion_tokens (
+            token TEXT PRIMARY KEY, scope TEXT NOT NULL, dispatch_id TEXT NOT NULL, session_id TEXT NOT NULL,
+            revision TEXT NOT NULL, issued_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS deletion_token_expiry ON deletion_tokens(expires_ms)")
+        db.execute("PRAGMA user_version=18")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
@@ -385,6 +405,81 @@ def identity(value):
     if not is_identity(value):
         raise ValueError(localize("缺少有效的对话或派单 ID"))
     return value
+
+
+def hidden_projects():
+    """Monitor project keys the user (or the probe cleanup) has hidden."""
+    with connection() as db:
+        if db is None:
+            return []
+        try:
+            rows = db.execute("""SELECT project_key,name,root,hidden_ms,source FROM hidden_projects
+                                 ORDER BY hidden_ms, project_key""").fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [{"key": row["project_key"], "name": row["name"], "root": row["root"],
+                 "hidden_ms": row["hidden_ms"], "source": row["source"]} for row in rows]
+
+
+def hidden_project_keys():
+    return {row["key"] for row in hidden_projects()}
+
+
+def restored_project_keys():
+    with connection() as db:
+        if db is None:
+            return set()
+        try:
+            return {row[0] for row in db.execute("SELECT project_key FROM restored_projects")}
+        except sqlite3.OperationalError:
+            return set()
+
+
+def hide_project(key, name="", root="", *, source="user"):
+    if not isinstance(key, str) or not key.strip() or len(key) > 1024:
+        raise ValueError(localize("缺少有效的项目标识"))
+    if source not in ("user", "auto"):
+        raise ValueError(localize("无效的项目隐藏来源"))
+    with connection(True) as db:
+        if db is None:
+            raise ValueError(localize("无法读取 Monitor 任务记录"))
+        db.execute("""INSERT INTO hidden_projects(project_key,name,root,hidden_ms,source)
+                      VALUES(?,?,?,?,?) ON CONFLICT(project_key) DO UPDATE SET
+                      name=excluded.name, root=excluded.root, hidden_ms=excluded.hidden_ms,
+                      source=excluded.source""",
+                   (key.strip(), str(name or "")[:512], str(root or "")[:2048], now_ms(), source))
+        if source == "user":
+            # An explicit hide supersedes an earlier restore override.
+            db.execute("DELETE FROM restored_projects WHERE project_key=?", (key.strip(),))
+    return hidden_projects()
+
+
+def restore_project(key):
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError(localize("缺少有效的项目标识"))
+    with connection(True) as db:
+        if db is not None:
+            db.execute("DELETE FROM hidden_projects WHERE project_key=?", (key.strip(),))
+            db.execute("INSERT OR REPLACE INTO restored_projects(project_key,restored_ms) VALUES(?,?)",
+                       (key.strip(), now_ms()))
+    return hidden_projects()
+
+
+def deleted_monitor_dispatch_ids():
+    with connection() as db:
+        if db is None:
+            return set()
+        try:
+            return {row[0] for row in db.execute("SELECT dispatch_id FROM deleted_monitor_associations")}
+        except sqlite3.OperationalError:
+            return set()
+
+
+def mark_monitor_association_deleted(db, dispatch_ids, native="", scope=""):
+    stamp = now_ms()
+    db.executemany("""INSERT OR REPLACE INTO deleted_monitor_associations
+        (dispatch_id,native,scope,deleted_ms) VALUES(?,?,?,?)""",
+        [(dispatch_id, native, scope, stamp) for dispatch_id in dispatch_ids])
 
 
 def migrate_existing_database():

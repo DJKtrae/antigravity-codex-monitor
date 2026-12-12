@@ -105,8 +105,10 @@ type Session = {
   followup_mode?: FollowupMode;
   turns: Turn[];
 };
+type HiddenProject = {key: string; name?: string; root?: string; source?: string; hidden_ms?: number};
 type DashboardState = {
   capabilities?: {dispatch?: boolean; models?: boolean; delete?: boolean};
+  hidden_projects?: HiddenProject[];
   supports_history_previews?: boolean;
   new_chat_defaults?: boolean;
   language?: Language;
@@ -143,13 +145,17 @@ type DashboardState = {
 };
 export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
-const isDshPanel = location.pathname === '/dsh';
+const isDshPanel = typeof location === 'undefined' ? false : location.pathname === '/dsh';
 const isWebMode = window.parent === window || isDshPanel;
-const pageParams = new URLSearchParams(location.search);
+const pageParams: {get(key: string): string | null} = typeof URLSearchParams === 'undefined'
+  ? {get: () => null}
+  : new URLSearchParams(typeof location === 'undefined' ? '' : location.search);
 const forceReadOnly = pageParams.get('readonly') === '1';
 // DSH uses the dispatch API only for the actions advertised by /api/state.
 const readOnly = isDshPanel || forceReadOnly;
 let demoMode = false;
+let showHiddenProjects = false;
+const projectTrashIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>';
 let panelLanguage = readOnly ? pageParams.get('lang') : null;
 let lastReadOnlySync = 0;
 let readOnlySyncFailed = false;
@@ -456,12 +462,130 @@ function taskTitle(session: Session): string {
   return shortened || firstLine || executorLabel(session.executor) + tr(" 任务");
 }
 
+function conversationGovernanceEnabled(): boolean {
+  if (typeof forceReadOnly !== 'undefined' && forceReadOnly) return false;
+  // DSH exposes only the monitor_only branch once the panel advertises it.
+  return typeof isDshPanel !== 'undefined' && isDshPanel
+    ? state.capabilities?.delete === true
+    : typeof readOnly === 'undefined' || !readOnly;
+}
+
 function conversationRow(session: Session, list: string, selectButton: string): string {
-  if (readOnly || !session.dispatch_ids?.length) return selectButton;
+  if (!session.dispatch_ids?.length || !conversationGovernanceEnabled()) return selectButton;
   return `<div class="conversation-row">${selectButton}<button type="button" class="conversation-more"
     data-more-session="${esc(session.session_id)}" data-list="${list}" aria-label="${tr("{0} · 更多操作", esc(taskTitle(session)))}"
     aria-haspopup="menu" aria-controls="conversation-menu" aria-expanded="false" title="${tr("更多操作")}">
     <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="3" r="1.35"/><circle cx="8" cy="8" r="1.35"/><circle cx="8" cy="13" r="1.35"/></svg></button></div>`;
+}
+
+type ProjectDialogTarget = {mode: 'hide' | 'restore'; key: string; name: string; root: string; opener?: HTMLButtonElement | null};
+let projectDialogTarget: ProjectDialogTarget | null = null;
+let projectDialogBusy = false;
+
+async function handleProjectAction(button: HTMLButtonElement): Promise<void> {
+  if (button.hasAttribute('data-show-hidden')) {
+    showHiddenProjects = !showHiddenProjects;
+    render();
+    [...document.querySelectorAll<HTMLButtonElement>('[data-show-hidden]')]
+      .find(el => el.getClientRects().length)?.focus({preventScroll:true});
+    return;
+  }
+  const mode: 'hide' | 'restore' = button.hasAttribute('data-project-restore') ? 'restore' : 'hide';
+  const key = (mode === 'restore' ? button.dataset.projectRestore : button.dataset.projectHide) || '';
+  if (!key) return;
+  await openProjectDialog(mode, key, button.dataset.projectName || '', button.dataset.projectRoot || '', button);
+}
+
+async function openProjectDialog(mode: 'hide' | 'restore', key: string, name: string, root: string,
+    opener?: HTMLButtonElement): Promise<void> {
+  const dialog = document.getElementById('project-dialog') as HTMLDialogElement | null;
+  if (!dialog) return;
+  const title = dialog.querySelector<HTMLElement>('[data-project-title]')!;
+  const detail = dialog.querySelector<HTMLElement>('[data-project-detail]')!;
+  const error = dialog.querySelector<HTMLElement>('[data-project-error]')!;
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-project-cancel]')!;
+  const confirm = dialog.querySelector<HTMLButtonElement>('[data-project-confirm]')!;
+  projectDialogTarget = {mode, key, name, root, opener};
+  title.textContent = name || key;
+  error.hidden = true;
+  error.textContent = '';
+  confirm.textContent = mode === 'restore' ? tr("恢复项目") : tr("隐藏项目");
+  confirm.disabled = mode === 'hide';
+  detail.textContent = mode === 'restore'
+    ? tr("恢复后，该项目会重新出现在项目列表中。")
+    : tr("正在核对项目范围…");
+  dialog.showModal();
+  cancel.focus();
+  if (mode !== 'hide') return;
+  try {
+    const response = await fetch('/api/projects', {cache: 'no-store'});
+    const data = await response.json();
+    if (!dialog.open || projectDialogTarget?.key !== key) return;
+    if (data.error) throw Error(data.error);
+    const item = (data.projects || []).find((project: {key: string}) => project.key === key) as
+      {tasks?: number; native_sessions?: number} | undefined;
+    const tasks = Number(item?.tasks || 0);
+    const native = Number(item?.native_sessions || 0);
+    detail.textContent = tr("Monitor 任务 {0} 个，原生会话 {1} 个。", tasks, native);
+    if (tasks || native) {
+      detail.textContent += ' ' + tr("仅可隐藏没有任务和原生会话的项目；请先逐项删除该项目的任务。");
+      confirm.disabled = true;
+    } else {
+      confirm.disabled = false;
+    }
+  } catch (e) {
+    if (!dialog.open || projectDialogTarget?.key !== key) return;
+    detail.textContent = '';
+    error.textContent = e instanceof Error ? e.message : String(e);
+    error.hidden = false;
+  }
+}
+
+function wireProjectGovernance(): void {
+  const dialog = document.getElementById('project-dialog') as HTMLDialogElement | null;
+  if (!dialog) return;
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-project-cancel]')!;
+  const confirm = dialog.querySelector<HTMLButtonElement>('[data-project-confirm]')!;
+  const error = dialog.querySelector<HTMLElement>('[data-project-error]')!;
+  cancel.onclick = () => dialog.close();
+  dialog.addEventListener('cancel', event => { if (projectDialogBusy) event.preventDefault(); });
+  dialog.addEventListener('close', () => {
+    const opener = projectDialogTarget?.opener;
+    projectDialogTarget = null;
+    if (opener?.isConnected && opener.getClientRects().length) opener.focus({preventScroll:true});
+    else document.getElementById(matchMedia('(max-width:780px)').matches ? 'task-trigger' : 'side-search')
+      ?.focus({preventScroll:true});
+  });
+  confirm.onclick = async () => {
+    const target = projectDialogTarget;
+    if (!target || projectDialogBusy) return;
+    projectDialogBusy = true;
+    confirm.disabled = cancel.disabled = true;
+    error.hidden = true;
+    confirm.textContent = tr("正在处理…");
+    try {
+      const response = await fetch('/api/projects', {method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'projects'},
+        body:JSON.stringify({action:target.mode === 'restore' ? 'restore' : 'hide',
+          key:target.key, name:target.name, root:target.root})});
+      const data = await response.json();
+      if (!response.ok || data.error) throw Error(data.error || tr("项目操作未完成"));
+      state.hidden_projects = data.hidden || [];
+      stateEpoch++;
+      lastFingerprint = '';
+      dialog.close();
+      render();
+      void pollNow();
+    } catch (e) {
+      error.textContent = e instanceof Error ? e.message : String(e);
+      error.hidden = false;
+    } finally {
+      projectDialogBusy = false;
+      cancel.disabled = false;
+      confirm.textContent = target.mode === 'restore' ? tr("恢复项目") : tr("隐藏项目");
+      if (dialog.open) confirm.disabled = false;
+    }
+  };
 }
 
 function turnModel(turn?: Turn): string {
@@ -1949,7 +2073,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   }
 
   // Group sessions by project directory (most recently active project first)
-  type ProjectGroup = { key: string; name: string; root: string; hasRunning: boolean; sessions: Session[] };
+  type ProjectGroup = { key: string; name: string; root: string; hasRunning: boolean; sessions: Session[]; hidden?: boolean };
   const groups: ProjectGroup[] = [];
   const groupMap = new Map<string, ProjectGroup>();
   const historyIds = state.history_session_ids ? new Set(state.history_session_ids) : null;
@@ -1965,20 +2089,34 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     if (s.status === 'running') g.hasRunning = true;
     g.sessions.push(s);
   }
+  const hiddenProjects = typeof isWebMode !== 'undefined' && isWebMode ? (state.hidden_projects || []) : [];
+  const hiddenGroups: ProjectGroup[] = showHiddenProjects
+    ? hiddenProjects.filter(h => !groupMap.has(h.key)).map(h => ({
+        key: h.key, name: h.name || tr("未命名项目"), root: h.root || '', hasRunning: false, sessions: [], hidden: true,
+      }))
+    : [];
+  const displayGroups = [...groups, ...hiddenGroups];
+  const projectActionButton = (g: ProjectGroup) => typeof isWebMode === 'undefined' || !isWebMode ? '' : g.hidden
+    ? `<button type="button" class="proj-action" data-project-restore="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("恢复项目")}" title="${tr("恢复项目")}">${tr("恢复")}</button>`
+    : `<button type="button" class="proj-action" data-project-hide="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("隐藏项目")}" title="${tr("隐藏项目")}">${projectTrashIcon}</button>`;
+  const governanceRow = hiddenProjects.length || showHiddenProjects
+    ? `<div class="project-governance"><button type="button" data-show-hidden aria-pressed="${showHiddenProjects}">${showHiddenProjects ? tr("隐藏已隐藏项目") : tr("显示已隐藏项目")}${hiddenProjects.length ? tr("（{0}）", hiddenProjects.length) : ''}</button></div>`
+    : '';
 
   // Sidebar rows depend on task metadata. A new log event alone does not
   // invalidate either layout or the duplicate-title/time disambiguation.
   const picker = document.getElementById('task-picker') as HTMLDetailsElement | null;
   const sideEl = document.getElementById('side-list');
   const menusKey = (picker || sideEl) && JSON.stringify([language, new Date().toDateString(), selectedSid, state.history_session_ids,
-    [...userToggledGroups], list.map(s => [s.session_id, s.project_key, s.project, s.project_root, s.cwd,
+    showHiddenProjects, hiddenProjects.map(h => [h.key, h.name, h.root]), [...userToggledGroups],
+    list.map(s => [s.session_id, s.project_key, s.project, s.project_root, s.cwd,
       s.executor, s.direction, s.status, taskTitle(s), s.turns.length, s.turns[0]?.started_ms,
       s.turns.length ? turnModel(s.turns[s.turns.length - 1]) : s.model, !!s.dispatch_ids?.length, waitingBadge(s)]),
     list.length === sessions.length ? [] : sessions.map(s => [s.session_id, s.project_key || s.cwd || s.project, taskTitle(s), s.turns[0]?.started_ms])]);
   const menusChanged = !!menusKey && menusKey !== previousMenusKey;
   if (menusKey) previousMenusKey = menusKey;
-  const groupOpen = (g: ProjectGroup, index: number) => userToggledGroups.get('proj:' + g.key)
-    ?? (g.hasRunning || index === 0 || g.sessions.some(s => s.session_id === selectedSid));
+  const groupOpen = (g: ProjectGroup, index: number) => g.hidden || (userToggledGroups.get('proj:' + g.key)
+    ?? (g.hasRunning || index === 0 || g.sessions.some(s => s.session_id === selectedSid)));
   if (menusChanged && picker) {
     const active = list.find(s => s.session_id === selectedSid);
     const avatar = (s: Session) => executorIcon(s.executor, true);
@@ -1986,12 +2124,12 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     trigger.innerHTML = active ? `${avatar(active)}<span class="task-trigger-title">${esc(taskTitle(active))}</span>${waitingBadge(active) || `<span class="task-count">${tr("{0}轮", active.turns.length)}</span>`}`
       : `<span class="task-trigger-title">${tr("暂无历史任务")}</span>`;
     const menu = document.getElementById('task-options')!;
-    const html = groups.map((g, i) => `<details class="task-section" data-key="proj:${esc(g.key)}" ${groupOpen(g, i) ? 'open' : ''}>
-      <summary class="task-group" aria-label="${esc(g.name)}" title="${esc(g.root)}">${PROJECT_ICONS}<span class="proj-name">${esc(g.name)}</span><span class="proj-count">${g.sessions.length}</span></summary>
+    const html = displayGroups.map((g, i) => `<details class="task-section${g.hidden ? ' is-hidden-project' : ''}" data-key="proj:${esc(g.key)}" ${groupOpen(g, i) ? 'open' : ''}>
+      <summary class="task-group" aria-label="${esc(g.name)}" title="${esc(g.root)}">${PROJECT_ICONS}<span class="proj-name">${esc(g.name)}</span><span class="proj-count">${g.sessions.length}</span>${projectActionButton(g)}</summary>
       ${g.sessions.map(s => conversationRow(s, 'task-options', `<button type="button" class="task-option" data-sid="${esc(s.session_id)}" aria-current="${s.session_id === selectedSid}" title="${esc(taskTitle(s))}">
         <span class="task-avatar">${avatar(s)}</span><span class="task-copy"><span class="task-title">${esc(taskTitle(s))}</span>
         <small>${waitingBadge(s) || sessionMeta(s)}</small></span>
-        <span class="task-tick" aria-hidden="true">${s.session_id === selectedSid ? '✓' : ''}</span></button>`)).join('')}</details>`).join('');
+        <span class="task-tick" aria-hidden="true">${s.session_id === selectedSid ? '✓' : ''}</span></button>`)).join('')}</details>`).join('') + governanceRow;
     if (html !== compactListHtml) {
       const previous = document.activeElement as HTMLElement | null;
       const focused = previous?.closest<HTMLButtonElement>('.task-option')?.dataset.sid;
@@ -2008,8 +2146,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
   // Wide sidebar: collapsible project groups
   if (menusChanged && sideEl) {
-    const sideHtml = groups.length
-      ? groups
+    const sideHtml = displayGroups.length
+      ? displayGroups
           .map((g, gi) => {
             const dKey = `proj:${g.key}`;
             const isOpen = groupOpen(g, gi);
@@ -2029,18 +2167,19 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               .join('');
 
             return `
-              <details class="proj-group" data-key="${esc(dKey)}" ${isOpen ? 'open' : ''}>
+              <details class="proj-group${g.hidden ? ' is-hidden-project' : ''}" data-key="${esc(dKey)}" ${isOpen ? 'open' : ''}>
                 <summary class="proj-head" title="${esc(g.root)}">
                   ${PROJECT_ICONS}
                   <span class="proj-name">${esc(g.name)}</span>
                   ${g.hasRunning ? '<span class="status-dot running"></span>' : ''}
                   <span class="proj-count">${g.sessions.length}</span>
+                  ${projectActionButton(g)}
                 </summary>
                 <div class="proj-items">${itemsHtml}</div>
               </details>`;
           })
-          .join('')
-      : `<div class="empty-side">${tr(readOnly ? "暂无本机会话" : "暂无历史派单")}</div>`;
+          .join('') + governanceRow
+      : governanceRow || `<div class="empty-side">${tr(readOnly ? "暂无本机会话" : "暂无历史派单")}</div>`;
 
     if (sideHtml !== wideListHtml) {
       const previous = document.activeElement as HTMLElement | null;
@@ -2953,7 +3092,8 @@ async function pollNow(): Promise<void> {
     if (isDshPanel && (data.changed !== false || Object.hasOwn(data, 'capabilities'))) {
       const before = state.capabilities;
       state.capabilities = data.capabilities;
-      redrawCapability = before?.dispatch !== data.capabilities?.dispatch || before?.models !== data.capabilities?.models;
+      redrawCapability = before?.dispatch !== data.capabilities?.dispatch || before?.models !== data.capabilities?.models
+        || before?.delete !== data.capabilities?.delete;
     }
     if (!panelLanguage && !savingLanguage && localeAtRequest === languageRevision &&
         (data.language === 'en' || data.language === 'zh-CN')) {
@@ -4064,18 +4204,20 @@ function wireControls(): void {
   if (!forceReadOnly) wireModelSettings();
   if (isDshPanel) wireDshDispatchSettings();
   wireOverflowMenu();
-  if (!readOnly) refreshConversationMenu = wireConversationMenu(sid => {
+  if (isWebMode) wireProjectGovernance();
+  if (conversationGovernanceEnabled()) refreshConversationMenu = wireConversationMenu(sid => {
     if (demoMode) return;
     const session = state.sessions?.find(s => s.session_id === sid);
     const did = session?.dispatch_ids?.[0];
     if (!session || !did) return;
     const scope = {conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:isWebMode || allHistory};
     const turn = session.turns.at(-1);
-    const stop = turn && (turn.status === 'running' || turn.worker_running) && turn.dispatch_id && turn.cancel_token
+    const stop = !readOnly && turn && (turn.status === 'running' || turn.worker_running) && turn.dispatch_id && turn.cancel_token
       ? {...scope, dispatch_id:turn.dispatch_id, run_token:turn.cancel_token} : undefined;
-    return {...scope, session_id:sid, dispatch_id:did, title:taskTitle(session), stop};
-  }, async ({session_id, dispatch_id, conversation_id, all_history}, confirmation) => {
-    const args = {session_id, dispatch_id, conversation_id, all_history, confirmation};
+    return {...scope, session_id:sid, dispatch_id:did, title:taskTitle(session), stop,
+      mode:isWebMode ? 'monitor_only' : undefined};
+  }, async ({session_id, dispatch_id, conversation_id, all_history, mode}, confirmation) => {
+    const args = {session_id, dispatch_id, conversation_id, all_history, confirmation, ...(mode ? {mode} : {})};
     let result: DeleteReply | undefined;
     if (isWebMode) {
       const response = await fetch('/api/conversation/delete', {method:'POST',
@@ -4085,7 +4227,11 @@ function wireControls(): void {
       const reply = await app.callServerTool({name:'delete_monitor_chat', arguments:args});
       result = reply.structuredContent as DeleteReply | undefined;
     }
-    if (!result || result.error) throw Error(result?.error || tr("请重新加载 Monitor MCP 后重试"));
+    if (!result || result.error) {
+      const failure = Error(result?.error || tr("请重新加载 Monitor MCP 后重试")) as Error & {code?: string};
+      failure.code = result?.code;
+      throw failure;
+    }
     return result;
   }, (target, ids) => {
     stateEpoch++;
@@ -4094,12 +4240,19 @@ function wireControls(): void {
     lastFingerprint = '';
     render();
     void pollNow();
-  }, requestStop);
+  }, requestStop, !readOnly);
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
   const claudeIcon = document.getElementById("choice-claude");
   if (claudeIcon) claudeIcon.innerHTML = executorIcon("claude");
   document.addEventListener?.('click', event => {
+    const projectButton = (event.target as Element).closest<HTMLButtonElement>('[data-project-hide],[data-project-restore],[data-show-hidden]');
+    if (projectButton) {
+      event.preventDefault();
+      event.stopPropagation();
+      void handleProjectAction(projectButton);
+      return;
+    }
     const stop = (event.target as Element).closest<HTMLButtonElement>('[data-stop-job]');
     if (stop && !readOnly) {
       const token = stop.dataset.run!;

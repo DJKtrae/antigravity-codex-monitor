@@ -1,19 +1,23 @@
 import { tr } from './language';
 export type StopTarget = { dispatch_id: string; run_token: string; conversation_id: string; all_history: boolean };
-type Target = { title: string; session_id: string; dispatch_id: string; conversation_id: string; all_history: boolean; stop?: StopTarget };
-export type DeleteReply = { confirmation?: string; count?: number; native?: boolean; executor?: string; deleted?: boolean; dispatch_ids?: string[]; error?: string };
+type Target = { title: string; session_id: string; dispatch_id: string; conversation_id: string; all_history: boolean; mode?: 'monitor_only'; stop?: StopTarget };
+export type DeleteReply = { confirmation?: string; revision?: string; count?: number; title?: string; scope?: string; expires_ms?: number;
+  mode?: 'monitor_only'; native?: boolean; executor?: string; deleted?: boolean; dispatch_ids?: string[]; error?: string; code?: string };
 
 export function wireConversationMenu(find: (sid: string) => Target | undefined,
     request: (target: Target, confirmation: string) => Promise<DeleteReply>,
-    deleted: (target: Target, ids: string[]) => void, requestStop: (run: StopTarget) => Promise<void>) {
+    deleted: (target: Target, ids: string[]) => void, requestStop: (run: StopTarget) => Promise<void>,
+    allowStop = true) {
   const menu = document.getElementById('conversation-menu');
   const dialog = document.getElementById('delete-dialog') as HTMLDialogElement | null;
   if (!menu || !dialog) return;
   const action = menu.querySelector<HTMLButtonElement>('[data-menu-delete]')!;
+  const deleteLabel = action.querySelector<HTMLElement>('[data-delete-label]');
   const stop = menu.querySelector<HTMLButtonElement>('[data-menu-stop]')!;
   const stopLabel = stop.querySelector<HTMLElement>('[data-stop-label]')!;
   const stopError = menu.querySelector<HTMLElement>('[data-stop-error]')!;
   const stopping = new Set<string>();
+  const heading = dialog.querySelector<HTMLElement>('#delete-heading')!;
   const cancel = dialog.querySelector<HTMLButtonElement>('[data-delete-cancel]')!;
   const confirm = dialog.querySelector<HTMLButtonElement>('[data-delete-confirm]')!;
   const title = dialog.querySelector<HTMLElement>('[data-delete-title]')!;
@@ -24,6 +28,8 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
   let revision = '';
   let deleting = false;
   let confirmingStop = false;
+  stop.hidden = !allowStop;
+  const confirmLabel = (mode?: 'monitor_only') => mode === 'monitor_only' ? tr("删除 Monitor 记录") : tr("永久删除");
 
   function currentButton() {
     if (!opener || opener.isConnected) return opener;
@@ -68,6 +74,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     if (same) return;
     target = find(button.dataset.moreSession!);
     if (!target) return;
+    if (deleteLabel) deleteLabel.textContent = target.mode === 'monitor_only' ? tr("删除 Monitor 记录") : tr("永久删除此对话");
     opener = button;
     stopError.hidden = true;
     menu!.hidden = false;
@@ -128,6 +135,8 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     const chosen = target;
     hideMenu();
     title.textContent = chosen.title;
+    heading.textContent = chosen.mode === 'monitor_only' ? tr("删除 Monitor 记录？") : tr("永久删除此对话？");
+    confirm.textContent = confirmLabel(chosen.mode);
     description.textContent = tr("正在核对这段对话的派发记录…");
     error.hidden = true;
     revision = '';
@@ -139,9 +148,14 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
       if (!dialog!.open || target !== chosen) return;
       if (!plan.confirmation) throw Error(plan.error || tr("无法读取这段对话的派发记录"));
       revision = plan.confirmation;
-      const records = (plan.count ?? 1) > 1 ? plan.count + tr(" 条派发记录") : tr("对应的派发记录");
-      description.textContent = tr("将删除") + (plan.native ? tr("本机聊天文件及") : '') + records + tr('。')
-        + (plan.native && plan.executor === 'codex' ? tr("如有派生的子对话，也会一并删除。") : '');
+      if ((plan.mode ?? chosen.mode) === 'monitor_only') {
+        const count = plan.count ?? 1;
+        description.textContent = tr("将从 Monitor 删除 {0} 条派单记录。原生 Codex/DSH 会话、rollout 和状态库会保留。", count);
+      } else {
+        const records = (plan.count ?? 1) > 1 ? plan.count + tr(" 条派发记录") : tr("对应的派发记录");
+        description.textContent = tr("将删除") + (plan.native ? tr("本机聊天文件及") : '') + records + tr('。')
+          + (plan.native && plan.executor === 'codex' ? tr("如有派生的子对话，也会一并删除。") : '');
+      }
       confirm.disabled = false;
     } catch (e) {
       if (!dialog!.open || target !== chosen) return;
@@ -160,22 +174,33 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
   });
   confirm.onclick = async () => {
     if (!target || !revision || deleting) return;
+    const chosen = target;
     deleting = true;
     confirm.disabled = cancel.disabled = true;
     confirm.textContent = tr("正在删除…");
     error.hidden = true;
     try {
-      const reply = await request(target, revision);
+      const reply = await request(chosen, revision);
       if (!reply.deleted) throw Error(reply.error || tr("删除未完成"));
-      deleted(target, reply.dispatch_ids || []);
+      deleted(chosen, reply.dispatch_ids || []);
       dialog!.close();
     } catch (e) {
       error.textContent = e instanceof Error ? e.message : String(e);
       error.hidden = false;
+      if ((e as {code?: string})?.code === 'reopen_required') {
+        // Scope, revision or ticket lifetime changed: force a fresh preview.
+        revision = '';
+        confirm.disabled = true;
+        const hint = tr("请重新打开删除菜单确认");
+        if (!error.textContent.includes(hint)) {
+          error.textContent = [error.textContent, hint + '。'].filter(Boolean).join(' ');
+        }
+      }
     } finally {
       deleting = false;
-      cancel.disabled = confirm.disabled = false;
-      confirm.textContent = tr("永久删除");
+      cancel.disabled = false;
+      if (revision) confirm.disabled = false;
+      confirm.textContent = confirmLabel(chosen.mode);
     }
   };
   return refresh;

@@ -200,7 +200,7 @@ class MonitorActionTests(unittest.TestCase):
 
                 status, state = call("/api/state")
                 self.assertEqual((status, state["capabilities"]),
-                                 (200, {"dispatch": True, "models": True, "delete": False}))
+                                 (200, {"dispatch": True, "models": True, "delete": True}))
                 status, state = call("/api/state?last_fingerprint=" + state["fingerprint"])
                 self.assertEqual((status, state["changed"]), (200, False))
                 self.assertTrue(state["capabilities"]["dispatch"])
@@ -232,8 +232,11 @@ class MonitorActionTests(unittest.TestCase):
                 settings = "/api/dispatch/settings"
                 delete = "/api/conversation/delete"
                 status, result = call(delete, {"dispatch_id": "one"})
-                self.assertEqual(status, 403)
+                self.assertEqual(status, 400)
                 self.assertTrue(result["error"])
+                # The panel endpoint exposes only the Monitor-record branch.
+                status, result = call(delete, {"dispatch_id": "one", "mode": "native"})
+                self.assertEqual((status, result["code"]), (403, "forbidden"))
                 self.assertEqual(call(settings, {"conversation_id": "room", "action": []})[0], 400)
                 self.assertEqual(call(settings, {"conversation_id": "room", "action": "delete"})[0], 400)
                 for data, field, value in (

@@ -435,5 +435,22 @@
   "插队指令已提交，将在下一步介入。": "Steer submitted; it will apply at the next step.",
   "未收到匹配的插队回执，请重试": "No matching steer receipt received. Try again.",
   "输入插队补充指令，将在下一步介入…": "Enter a mid-turn steer instruction for the next step…",
-  "插队已送达": "Steer delivered"
+  "插队已送达": "Steer delivered",
+  "删除 Monitor 记录": "Delete Monitor records",
+  "删除 Monitor 记录？": "Delete Monitor records?",
+  "将从 Monitor 删除 {0} 条派单记录。原生 Codex/DSH 会话、rollout 和状态库会保留。": "This removes {0} Monitor dispatch record(s). Native Codex/DSH sessions, rollouts and state databases are kept.",
+  "请重新打开删除菜单确认": "Reopen the delete menu to confirm",
+  "请重新打开删除菜单确认。": "Reopen the delete menu to confirm.",
+  "显示已隐藏项目": "Show hidden projects",
+  "隐藏已隐藏项目": "Hide hidden projects",
+  "隐藏项目": "Hide project",
+  "隐藏项目？": "Hide project?",
+  "恢复项目": "Restore project",
+  "恢复": "Restore",
+  "正在核对项目范围…": "Checking the project scope…",
+  "恢复后，该项目会重新出现在项目列表中。": "The project will reappear in the list after restoring.",
+  "Monitor 任务 {0} 个，原生会话 {1} 个。": "{0} Monitor task(s), {1} native session(s).",
+  "仅可隐藏没有任务和原生会话的项目；请先逐项删除该项目的任务。": "Only projects with no tasks and no native sessions can be hidden. Delete this project's tasks individually first.",
+  "正在处理…": "Working…",
+  "项目操作未完成": "The project action did not finish"
 }

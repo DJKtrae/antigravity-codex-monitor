@@ -8,7 +8,7 @@ import model_catalog
 import routing
 
 
-CAPABILITIES = {"dispatch": True, "models": True, "delete": False}
+CAPABILITIES = {"dispatch": True, "models": True, "delete": True}
 
 
 def invoke(action, conversation, *args, **kwargs):

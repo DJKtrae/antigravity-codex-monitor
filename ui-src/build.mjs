@@ -1067,7 +1067,7 @@ ${dshLicense}
     <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
     <div id="conversation-menu" role="menu" aria-label="对话操作" hidden>
       <button type="button" role="menuitem" data-menu-stop disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4.5" y="4.5" width="11" height="11" rx="2"/></svg><span data-stop-label>中止本单</span></button>
-      <button type="button" role="menuitem" data-menu-delete>${trashIcon}永久删除此对话</button>
+      <button type="button" role="menuitem" data-menu-delete>${trashIcon}<span data-delete-label>永久删除此对话</span></button>
       <p data-stop-error role="alert" hidden></p>
     </div>
     <dialog id="language-dialog" class="choice" aria-labelledby="language-title">
@@ -1088,6 +1088,12 @@ ${dshLicense}
       <p id="delete-title" data-delete-title></p><p id="delete-detail" data-delete-detail></p>
       <p data-delete-error role="alert" hidden></p>
       <div class="delete-actions"><button type="button" data-delete-cancel autofocus>取消</button><button type="button" data-delete-confirm disabled>永久删除</button></div>
+    </dialog>
+    <dialog id="project-dialog" aria-labelledby="project-heading" aria-describedby="project-title project-detail">
+      <h2 id="project-heading">隐藏项目？</h2>
+      <p id="project-title" data-project-title></p><p id="project-detail" data-project-detail></p>
+      <p data-project-error role="alert" hidden></p>
+      <div class="delete-actions"><button type="button" data-project-cancel autofocus>取消</button><button type="button" data-project-confirm disabled>隐藏项目</button></div>
     </dialog>
     <dialog id="dsh-dispatch-settings" class="choice" aria-labelledby="dsh-dispatch-title">
       <div class="choice-head"><h2 id="dsh-dispatch-title">派单设置</h2>
