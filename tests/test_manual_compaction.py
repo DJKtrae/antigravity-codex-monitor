@@ -14,6 +14,7 @@ import dashboard_server as dashboard
 import dispatch_worker
 import manual_compaction as manual
 import routing
+import updates
 
 
 class ManualCompactionTests(unittest.TestCase):
@@ -136,6 +137,22 @@ class ManualCompactionTests(unittest.TestCase):
             manual.codex_context.require_idle(db, "native", routing.now_ms())
         self.assertEqual(self.turn()["compact_action"]["state"], "failed")
         self.assertTrue(self.turn()["can_continue"])
+
+    def test_updates_wait_for_compaction_even_after_the_dispatch_ends(self):
+        with patch.object(manual.subprocess, "Popen") as launch:
+            self.action("start")
+            ticket = launch.call_args.args[0][-1]
+        self.assertTrue(updates.active_jobs())
+        with self.assertRaises(updates.TasksRunning), updates.idle_dispatches(self.root):
+            self.fail("an update entered during compaction")
+        with patch.object(manual, "compact", return_value=dict(compactions=1)):
+            manual.run("first", ticket)
+        self.assertFalse(updates.active_jobs())
+        with updates.idle_dispatches(self.root):
+            pass
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET context_action=?", (json.dumps(dict(state="running", updated_ms=1)),))
+        self.assertFalse(updates.active_jobs())
 
     def test_failure_releases_session_and_keeps_previous_measurement(self):
         with patch.object(manual.subprocess, "Popen") as launch:

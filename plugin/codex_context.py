@@ -1,7 +1,10 @@
 """Per-turn Codex context snapshots shared by the live worker and rollout reader."""
 import json
 
-from monitor_language import localize
+if __package__:
+    from .monitor_language import localize
+else:
+    from monitor_language import localize
 
 
 # A bounded reservation survives closing the panel. A crashed worker must
@@ -9,10 +12,19 @@ from monitor_language import localize
 ACTION_TTL_MS = 240_000
 
 
+def active_compaction(db, now, sid=None):
+    query = """SELECT 1 FROM jobs WHERE executor='codex' AND context_action IS NOT NULL
+        AND json_extract(context_action,'$.state')='running'
+        AND json_extract(context_action,'$.updated_ms')>?"""
+    params = [now - ACTION_TTL_MS]
+    if sid is not None:
+        query += " AND native_session_id=?"
+        params.append(sid)
+    return db.execute(query, params).fetchone() is not None
+
+
 def require_idle(db, sid, now):
-    if db.execute("""SELECT 1 FROM jobs WHERE executor='codex' AND native_session_id=?
-            AND json_extract(context_action,'$.state')='running'
-            AND json_extract(context_action,'$.updated_ms')>?""", (sid, now - ACTION_TTL_MS)).fetchone():
+    if active_compaction(db, now, sid):
         raise ValueError(localize("正在压缩此会话，请稍后再试"))
 
 

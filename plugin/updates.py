@@ -21,9 +21,10 @@ import zipfile
 
 if __package__:
     from .monitor_language import active_language, localize
-    from . import dispatch_log
+    from . import codex_context, dispatch_log
 else:
     from monitor_language import active_language, localize
+    import codex_context
     import dispatch_log
 
 
@@ -238,6 +239,10 @@ def extract_package(archive, dest, version):
 
 def running_dispatches(db, log):
     if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
+        # A manual compaction owns its CLI after the dispatch has finished.
+        if db.execute("PRAGMA user_version").fetchone()[0] >= 16 and codex_context.active_compaction(
+                db, time.time_ns() // 1_000_000):
+            return True
         for updated, raw in db.execute("SELECT updated,trace FROM jobs WHERE status='running'"):
             trace = json.loads(raw)
             pid = trace.get("worker") or trace.get("launch_pid")
