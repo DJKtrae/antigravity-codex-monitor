@@ -8,9 +8,9 @@ import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
 import { wireQuota, type CodexQuota } from './quota';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
 
-const executors = ['codex', 'dsh', 'claude'] as const;
+const executors = ['codex', 'dsh', 'claude', 'agy'] as const;
 type Executor = typeof executors[number];
-type ModelExecutor = Exclude<Executor, 'claude'>;
+type ModelExecutor = Exclude<Executor, 'claude' | 'agy'>;
 type CodexSpeed = 'inherit' | 'standard' | 'fast';
 type Availability = Record<Executor, { available: boolean; label?: string; reason?: string; version?: string }>;
 type FileSummary = { path: string; kind: string; move_path?: string };
@@ -89,7 +89,7 @@ type Session = {
   executor?: Executor;
   conversation_id?: string;
   dispatch_ids?: string[];
-  direction?: 'ag_to_codex' | 'ag_to_dsh' | 'ag_to_claude' | 'local_codex';
+  direction?: 'ag_to_codex' | 'ag_to_dsh' | 'ag_to_claude' | 'ag_to_agy' | 'local_codex';
   cwd: string;
   project: string;
   display_title?: string;
@@ -312,11 +312,13 @@ function esc(s: unknown): string {
 
 function executorLabel(executor?: Executor): string {
   if (executor === 'claude') return 'Claude Code';
+  if (executor === 'agy') return 'Antigravity';
   return executor === 'dsh' ? 'DSH' : 'Codex';
 }
 
 function executorIcon(executor?: Executor, mini = false): string {
   if (executor === 'claude') return mini ? '<span class="mini-icon claude-icon" aria-hidden="true">C</span>' : '<span class="claude-icon" aria-hidden="true">C</span>';
+  if (executor === 'agy') return mini ? MINI_GEMINI_SVG : GEMINI_SVG;
   if (executor === 'dsh') return mini ? MINI_DSH_SVG : DSH_SVG;
   return mini ? MINI_OPENAI_SVG : OPENAI_SVG;
 }
@@ -451,6 +453,7 @@ function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
   }
   if (s.status !== 'running') return {text: tr("状态待核实")};
   if (taskExecutor(s) === 'claude') return {text: tr("等待 Claude Code 返回首条活动…"), waiting: true};
+  if (taskExecutor(s) === 'agy') return {text: tr("等待 Antigravity 返回首条活动…"), waiting: true};
   return {text: taskExecutor(s) === 'dsh' ? tr("等待 DSH 返回首条活动…") : tr("等待 Codex 启动并写入活动…"), waiting:true};
 }
 
@@ -1418,7 +1421,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     }
   }
   const showModels = modelSettingsEnabled() && bound && (!modelActions || modelActions.hidden)
-    && route !== 'claude' && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
+    && route !== 'claude' && route !== 'agy' && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
   control.hidden = !showRoute && !showModels;
   control.classList.toggle('model-only', !showRoute && showModels);
   if (isDshPanel) {
@@ -1512,7 +1515,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     const key = (btn.dataset.pick || btn.dataset.routePick) as Executor;
     const info = state.executors?.[key];
     btn.disabled = !bound || choiceBusy || !!(btn.dataset.pick && (sendingTo || verifying))
-      || (key === 'claude' && !info?.available) || info?.available === false || !!(btn.dataset.pick && ((key !== 'codex' && requested) || (key !== 'dsh' && pending?.requested_dsh_model)));
+      || ((key === 'claude' || key === 'agy') && !info?.available) || info?.available === false || !!(btn.dataset.pick && ((key !== 'codex' && requested) || (key !== 'dsh' && pending?.requested_dsh_model)));
     if (btn.dataset.routePick) {
       btn.setAttribute('aria-pressed', String(route === key));
       btn.dataset.unavailable = String(info?.available === false);
@@ -1567,7 +1570,7 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   render();
   try {
     if (isDshPanel) {
-      const edits = executor === 'claude' ? undefined : pendingEdits(id, executor);
+      const edits = executor === 'claude' || executor === 'agy' ? undefined : pendingEdits(id, executor);
       const codexModel = edits?.model ?? pending.requested_codex_model;
       const dshModel = edits?.model ?? pending.requested_dsh_model;
       const dshSubagents = state.dsh_allow_subagents === false ? false
@@ -2590,7 +2593,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                       ${fileChipsHtml}
                     </div>`
                   : isRun && (executor !== 'dsh' || (!waitingCall && t.events.length > 0))
-                    ? `<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>${executor === 'dsh' ? tr("等待 DSH 下一步") : executor === 'claude' ? tr("Claude Code 正在整理执行结果…") : tr("Codex 正在整理执行结果...")}</span></div>`
+                    ? `<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>${executor === 'dsh' ? tr("等待 DSH 下一步") : executor === 'claude' ? tr("Claude Code 正在整理执行结果…") : executor === 'agy' ? tr("Antigravity 正在整理执行结果…") : tr("Codex 正在整理执行结果...")}</span></div>`
                     : fileChipsHtml
               }
             </div>
@@ -2604,7 +2607,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}"${received.origin ? ` data-origin="${esc(received.origin)}"` : ''}>${agBubble}${codexBubble}
         ${parent && received.conversation_id ? questionCards(received, !!owned) : ''}
         ${composing ? `<details class="reply-drawer" data-key="${esc(tKey)}:reply" ${expandedKeys.has(tKey + ':reply') ? 'open' : ''}>
-          <summary><span>${canSteer(received) ? (executor === "claude" ? tr("安排下一轮") : tr("插队补充")) : tr("回复并继续")}</span><small></small></summary>
+          <summary><span>${canSteer(received) ? (executor === "claude" || executor === "agy" ? tr("安排下一轮") : tr("插队补充")) : tr("回复并继续")}</span><small></small></summary>
           <form class="reply-compose" data-parent="${esc(parent)}">
           <textarea rows="2" required data-editor="reply:${esc(parent)}" maxlength="1000000" aria-label="${tr("回复本轮")}" placeholder="${tr("写下给执行器的回复…")}"></textarea>
           <div class="reply-actions"><small></small><button type="submit">${tr("回复并继续")}</button></div>
@@ -2680,7 +2683,8 @@ function isDashboardState(value: unknown): value is DashboardState {
       || !data.history_session_ids.every(id => typeof id === 'string'))) return false;
   if (data.route_executor != null && !validExecutor(data.route_executor)) return false;
   if (data.pending_choice != null && (typeof data.pending_choice.dispatch_id !== 'string' || typeof data.pending_choice.prompt !== 'string')) return false;
-  if (data.executors && executors.some(key => (key !== 'claude' || data.executors?.claude) && typeof data.executors?.[key]?.available !== 'boolean')) return false;
+  if (data.executors && executors.some(key => (key !== 'claude' && key !== 'agy' || data.executors?.[key])
+      && typeof data.executors?.[key]?.available !== 'boolean')) return false;
   return Array.isArray(data.sessions) && data.sessions.every((session) =>
     session && (session.executor === undefined || validExecutor(session.executor)) && typeof session.session_id === 'string' && Array.isArray(session.turns)
     && (session.dispatch_ids === undefined || (Array.isArray(session.dispatch_ids) && session.dispatch_ids.every((id) => typeof id === 'string')))
@@ -3953,7 +3957,7 @@ function syncReply(form: HTMLFormElement): void {
   input.readOnly = !!draft?.sending;
   input.setCustomValidity(text.trim() ? '' : tr("请先填写回复。"));
   const steering = !canContinue(turn) && canSteer(turn);
-  const queued = steering && turn?.executor === "claude";
+  const queued = steering && (turn?.executor === "claude" || turn?.executor === "agy");
   const sentSteer = steering && steerNotices.has(parent);
   form.dataset.mode = steering ? 'steer' : canContinue(turn) ? 'continue' : 'idle';
   form.dataset.steerSent = sentSteer ? '1' : '0';
@@ -3989,7 +3993,7 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
     if (steering) {
       const steerArgs = {
         dispatch_id: parent, steer_id: draft.dispatchId, conversation_id: turn.conversation_id,
-        message: draft.text, delivery_mode: turn.executor === 'claude' ? 'followup' : 'steer', fallback: 'continue', origin: 'panel',
+        message: draft.text, delivery_mode: turn.executor === 'claude' || turn.executor === 'agy' ? 'followup' : 'steer', fallback: 'continue', origin: 'panel',
       };
       type SteerResult = { steer_receipt?: { steer_id: string; delivery_state?: string; child_dispatch_id?: string }; error?: string };
       let result: SteerResult | undefined;
@@ -4012,7 +4016,7 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
         pinResolved = false;
         runningAtPinRelease = null;
       } else {
-        steerNotices.set(parent, turn.executor === "claude" ? tr("已安排下一轮。") : tr("插队指令已提交，将在下一步介入。"));
+        steerNotices.set(parent, turn.executor === "claude" || turn.executor === "agy" ? tr("已安排下一轮。") : tr("插队指令已提交，将在下一步介入。"));
       }
       stateEpoch++;
       lastFingerprint = '';
@@ -4243,8 +4247,12 @@ function wireControls(): void {
   }, requestStop, !readOnly);
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
+  const agyRouteIcon = document.getElementById('route-agy-icon');
+  if (agyRouteIcon) agyRouteIcon.innerHTML = MINI_GEMINI_SVG;
   const claudeIcon = document.getElementById("choice-claude");
   if (claudeIcon) claudeIcon.innerHTML = executorIcon("claude");
+  const agyIcon = document.getElementById("choice-agy");
+  if (agyIcon) agyIcon.innerHTML = executorIcon("agy");
   document.addEventListener?.('click', event => {
     const projectButton = (event.target as Element).closest<HTMLButtonElement>('[data-project-hide],[data-project-restore],[data-show-hidden]');
     if (projectButton) {
@@ -4328,7 +4336,7 @@ function wireControls(): void {
     };
     document.getElementById('reopen-choice')!.onclick = () => { deferredDispatch = ''; render(); };
   }
-  for (const [id, icon] of [['choice-source', GEMINI_SVG], ['choice-codex', OPENAI_SVG], ['choice-dsh', DSH_SVG]]) {
+  for (const [id, icon] of [['choice-source', GEMINI_SVG], ['choice-codex', OPENAI_SVG], ['choice-dsh', DSH_SVG], ['choice-agy', GEMINI_SVG]]) {
     const node = document.getElementById(id);
     if (node) node.innerHTML = icon;
   }
@@ -4668,7 +4676,7 @@ async function boot(): Promise<void> {
       conversation_id: context.conversation_id,
       followup_mode: context.followup_mode,
       route_executor: 'codex',
-      executors: { codex: { available: true, label: 'Codex' }, dsh: { available: true, label: 'DSH' }, claude: { available: true, label: 'Claude Code' } },
+      executors: { codex: { available: true, label: 'Codex' }, dsh: { available: true, label: 'DSH' }, claude: { available: true, label: 'Claude Code' }, agy: { available: true, label: 'Antigravity' } },
       configured_fast: false,
       next_codex_speed: 'fast',
       codex_model_policy: 'allow_override',

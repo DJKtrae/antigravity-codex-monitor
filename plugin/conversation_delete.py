@@ -242,7 +242,7 @@ def deletion(dispatch_id, session_id, conversation_id="", all_history=False, con
         with routing.connection(True) as db, dispatch_log.locked(path.with_suffix(".json.os-lock")):
             _, group, executor, native, _, revision, _ = deletion_plan(db, path, dispatch_id, session_id, scope)
         return {"confirmation": revision, "count": len(group), "executor": executor,
-                "native": bool(native) and executor != "claude"}
+                "native": bool(native) and executor not in ("claude", "agy")}
     with dispatch_log.locked(path.with_suffix(".deletion.lock")):
         with routing.connection(True) as db, dispatch_log.locked(path.with_suffix(".json.os-lock")):
             launches, group, executor, native, family, revision, _ = deletion_plan(db, path, dispatch_id, session_id, scope)
@@ -254,7 +254,7 @@ def deletion(dispatch_id, session_id, conversation_id="", all_history=False, con
                 if owner != revision:
                     raise ValueError(localize("这段原生会话的删除正在进行，请刷新后重试"))
         try:
-            if native and executor != "claude":
+            if native and executor not in ("claude", "agy"):
                 (delete_codex if executor == "codex" else delete_dsh)(native)
         except Exception:
             with routing.connection(True) as db:

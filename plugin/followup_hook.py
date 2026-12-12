@@ -267,7 +267,7 @@ def question_notifications(conversation, artifacts, transaction=None):
                        (routing.now_ms(), conversation, dispatch, qid))
             routing._touch_interaction(db, dispatch)
             dispatches.add(dispatch)
-            name = "Codex" if executor == "codex" else "DSH"
+            name = {"codex": "Codex", "dsh": "DSH", "claude": "Claude Code", "agy": "Antigravity"}.get(executor, executor)
             notice = (localize("{0} 等你回复。派单 ID {1}，问题 ID {2}。回执文件 {3}。选项和审批由用户本人决定，请立即提醒用户在面板回复。", name, dispatch, qid, receipt_filename(dispatch)))
             steps.append({"systemMessage": {"systemMessage": notice}})
         for dispatch in dispatches:

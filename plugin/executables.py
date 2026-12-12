@@ -248,6 +248,21 @@ def terminal_codex(*, system_only=False):
 
 
 def _installed_cli(name):
+    if name == "agy":
+        windows = sys.platform == "win32"
+        extensions = (".exe",) if windows else ("",)
+        override = os.environ.get("ANTIGRAVITY_MONITOR_AGY_PATH")
+        if override:
+            path = absolute(override)
+            if path and (not windows or path.suffix.lower() in extensions) and path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+            return None
+        # Antigravity installs outside PATH; check PATH first, then its per-user bin.
+        folders = os.environ.get("PATH", os.defpath).split(os.pathsep)
+        if windows:
+            folders += list(windows_path_dirs())
+        folders.append(Path.home() / ".gemini/bin")
+        return _first_cli(name, folders, extensions)
     if name == "claude":
         override = os.environ.get("ANTIGRAVITY_MONITOR_CLAUDE_PATH")
         windows = sys.platform == "win32"
@@ -321,12 +336,17 @@ def codex_version(probe):
     return match.group(1) if match else ""
 
 
-def cached_codex_version(path):
+def cached_version(name, path):
     # ready_executable has just probed this path. Do not start a second CLI or
     # read release metadata to display the installed version in a live panel.
-    with _version_locks["codex"]:
-        entry = _version_cache["codex"].get(path)
-        return codex_version(entry[2]) if entry else ""
+    with _version_locks[name]:
+        entry = _version_cache[name].get(path)
+        return entry[2] if entry else None
+
+
+def cached_codex_version(path):
+    result = cached_version("codex", path)
+    return codex_version(result) if result else ""
 
 
 def _managed_version(path, *, timeout=2, info=None):
@@ -484,7 +504,7 @@ def codex_command(path, *, allow_custom=False):
     raise ValueError(localize("找不到与 npm Codex 配套的安全启动程序"))
 
 
-_version_cache = {name: {} for name in ("codex", "dsh", "claude")}
+_version_cache = {name: {} for name in ("codex", "dsh", "claude", "agy")}
 _version_locks = {name: Lock() for name in _version_cache}
 
 

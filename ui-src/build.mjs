@@ -919,7 +919,7 @@ ${dshLicense}
     <header class="chat-header">
       <div id="route-wide"><div class="route-control" id="route-control" hidden>
         <span class="route-label">下一个派发任务给</span><div class="route-options" id="route-options" role="group" aria-label="选择下一个派发任务的执行器">
-          <button type="button" data-route-pick="codex" aria-pressed="false"><span id="route-codex-icon" aria-hidden="true"></span>Codex</button><button type="button" data-route-pick="dsh" aria-pressed="false" title="DeepSeek Harness"><svg class="route-dsh-icon" viewBox="100 140 900 790" aria-hidden="true"><path fill="currentColor" d="${dshSilhouette}"/></svg>DSH</button><button type="button" data-route-pick="claude" aria-pressed="false">Claude</button>
+          <button type="button" data-route-pick="codex" aria-pressed="false"><span id="route-codex-icon" aria-hidden="true"></span>Codex</button><button type="button" data-route-pick="dsh" aria-pressed="false" title="DeepSeek Harness"><svg class="route-dsh-icon" viewBox="100 140 900 790" aria-hidden="true"><path fill="currentColor" d="${dshSilhouette}"/></svg>DSH</button><button type="button" data-route-pick="claude" aria-pressed="false">Claude</button><button type="button" data-route-pick="agy" aria-pressed="false" title="Antigravity CLI"><span id="route-agy-icon" aria-hidden="true"></span>Antigravity</button>
         </div>
         <span id="route-fast" hidden><span class="fast-group">
           <button type="button" class="fast-switch" role="switch" aria-label="派发给 Codex 的任务速度" aria-checked="false" data-fast>
@@ -1167,6 +1167,7 @@ ${dshLicense}
         <button type="button" data-pick="codex" class="choice-pick" aria-label="派给 Codex"><span class="pick-medal" id="choice-codex" aria-hidden="true"></span><span class="pick-name">派给 Codex<small>Codex CLI</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="dsh" class="choice-pick" aria-label="派给 DSH"><span class="pick-medal" id="choice-dsh" aria-hidden="true"></span><span class="pick-name">派给 DSH<small>DeepSeek Harness</small></span><span class="pick-arrow">${arrow}</span></button>
         <button type="button" data-pick="claude" class="choice-pick" aria-label="派给 Claude Code"><span class="pick-medal" id="choice-claude" aria-hidden="true"></span><span class="pick-name">派给 Claude Code</span><span class="pick-arrow">${arrow}</span></button>
+        <button type="button" data-pick="agy" class="choice-pick" aria-label="派给 Antigravity"><span class="pick-medal" id="choice-agy" aria-hidden="true"></span><span class="pick-name">派给 Antigravity<small>Antigravity CLI</small></span><span class="pick-arrow">${arrow}</span></button>
       </div>
       <div id="choice-speed" class="choice-foot">
         <button id="choice-effort" type="button" aria-haspopup="dialog" aria-controls="model-settings">${slidersIcon}<span id="choice-effort-label">设置 Codex 思考强度</span></button>

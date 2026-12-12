@@ -4,6 +4,7 @@ window.__ModuleLoader__.load({
     const { createElement: h, useEffect, useLayoutEffect, useRef, useState } = require('react');
     const statePath = '/codex-monitor/status';
     const title = 'Codex Monitor';
+    const fallbackPort = 18424;
 
     function Monitor() {
       const [state, setState] = useState({ status: 'starting' });
@@ -13,9 +14,11 @@ window.__ModuleLoader__.load({
       const frame = useRef(null);
       const english = document.documentElement.lang.toLowerCase().startsWith('en');
       const local = (zh, en) => english ? en : zh;
-      const ready = state.status === 'ready';
-      const origin = ready ? `http://127.0.0.1:${state.port}` : '';
-      const writable = ready && state.capabilities?.dispatch === true;
+      // Without the status stream the pane can still show the local Monitor read-only.
+      const ready = state.status === 'ready' || state.status === 'degraded';
+      const port = state.port || fallbackPort;
+      const origin = ready ? `http://127.0.0.1:${port}` : '';
+      const writable = state.status === 'ready' && state.capabilities?.dispatch === true;
       const params = new URLSearchParams({ lang: english ? 'en' : 'zh-CN' });
       if (!writable) params.set('readonly', '1');
       if (new URLSearchParams(location.search).get('demo') === '1') params.set('demo', '1');
@@ -23,9 +26,20 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         const stream = new EventSource(statePath);
-        stream.onmessage = event => setState(JSON.parse(event.data));
-        stream.onerror = () => setState({ status: 'error', reason: 'channel' });
-        return () => stream.close();
+        const grace = setTimeout(() => setState(previous => previous.status === 'starting'
+          ? { status: 'degraded', reason: 'channel', port: fallbackPort } : previous), 2500);
+        stream.onmessage = event => {
+          clearTimeout(grace);
+          setState(JSON.parse(event.data));
+        };
+        stream.onerror = () => {
+          clearTimeout(grace);
+          setState(previous => ({ status: 'degraded', reason: 'channel', port: previous.port || fallbackPort }));
+        };
+        return () => {
+          clearTimeout(grace);
+          stream.close();
+        };
       }, [revision]);
 
       useLayoutEffect(() => {
@@ -65,6 +79,7 @@ window.__ModuleLoader__.load({
       const frameFailed = ready && frameStatus === 'error';
       const connected = ready && frameStatus === 'loaded';
       const failed = state.status === 'error' || !!state.stateError || frameFailed;
+      const degraded = state.status === 'degraded';
       const descriptions = {
         occupied: local(`端口 ${state.port} 已被不兼容的服务占用。释放端口后重试。`,
           `Port ${state.port} is occupied by an incompatible service. Free the port and retry.`),
@@ -86,7 +101,8 @@ window.__ModuleLoader__.load({
           style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px', padding: '6px', flexShrink: 0 },
         },
         h('span', { role: 'status' }, failed ? local('失败', 'Failed')
-          : connected ? local('已连接', 'Connected') : local('连接中', 'Connecting')),
+          : connected ? local('已连接', 'Connected')
+          : degraded ? local('直连本机', 'Local only') : local('连接中', 'Connecting')),
         ready && !writable && h('span', {
           style: { padding: '2px 6px', borderRadius: '6px', background: 'var(--dsw-alias-interactive-bg-hover, #8883)' },
         }, local('只读', 'Read-only')),
@@ -103,6 +119,10 @@ window.__ModuleLoader__.load({
           'The local Monitor page did not load. Check the Monitor version and retry.')
           : state.stateError ? [local('无法读取 Monitor 派单能力。', 'Could not read Monitor dispatch capabilities.'), state.stateError].join(' ')
           : [descriptions[state.reason], state.detail, nextRetry].filter(Boolean).join(' ')),
+        degraded && !frameFailed && h('div', {
+          role: 'status', style: { padding: '4px 8px', fontSize: '12px', opacity: '.8' },
+        }, local('无法读取 DSH 插件状态，已直连本机 Monitor（只读）。',
+          'DSH plugin status unavailable; connected to the local Monitor directly (read-only).')),
         ready && !frameFailed && h('iframe', {
           ref: frame, key: `${frameUrl}:${revision}`, title, src: frameUrl, referrerPolicy: 'no-referrer',
           onError: () => setFrameStatus('error'),

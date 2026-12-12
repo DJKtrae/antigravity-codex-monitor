@@ -33,7 +33,7 @@ def invoke(action, conversation, *args, **kwargs):
 def confirm(conversation, dispatch_id, executor, *, prompt=None, cwd="", mode="write", effort="medium",
             codex_speed=None, conversation_speed=None, model=None, dsh_model=None, dsh_allow_subagents=None):
     if executor not in routing.EXECUTORS:
-        raise ValueError(localize("请选择 Codex、DSH 或 Claude Code"))
+        raise ValueError(localize("请选择 Codex、DSH、Claude Code 或 Antigravity"))
     if codex_speed is not None and (executor != "codex" or codex_speed not in routing.CODEX_SPEEDS):
         raise ValueError(localize("请仅为这笔 Codex 派单选择随配置、标准或 Fast"))
     routing.identity(dispatch_id)

@@ -135,7 +135,7 @@ def _state_error(exc):
     name="open_codex_monitor",
     title="antigravity-codex-monitor",
     description=(
-        "Open or restore this conversation's Monitor, submit a new Codex, DSH or Claude Code dispatch, or switch its follow-up "
+        "Open or restore this conversation's Monitor, submit a new Codex, DSH, Claude Code or Antigravity dispatch, or switch its follow-up "
         "mode. "
         "Submit prompt with a fresh dispatch_id for each new run. Reuse that ID only to recover the original "
         "receipt, which identifies the actual executor and status. When multiple executors are available, the first "
@@ -693,7 +693,7 @@ def get_monitor_text(
 
 def _dispatch_message(receipt, route):
     job_id = receipt["dispatch_id"]
-    executor = {"codex": "Codex", "dsh": "DSH", "claude": "Claude Code"}.get(receipt["executor"])
+    executor = {"codex": "Codex", "dsh": "DSH", "claude": "Claude Code", "agy": "Antigravity"}.get(receipt["executor"])
     status = {"pending": localize("等待选择执行器"), "running": localize("执行中"), "completed": localize("已完成"),
               "failed": localize("执行失败"), "aborted": localize("已中止")}.get(receipt["status"], receipt["status"])
     actual = f"{executor} · {status}" if executor else status
@@ -1015,7 +1015,7 @@ def cancel_pending_dispatch(
 )
 def confirm_monitor_dispatch(
     dispatch_id: Annotated[str, Field(description="ID of the pending dispatch. Reuse it to recover the existing receipt.")],
-    executor: Annotated[str, Field(description="Executor to select: codex, dsh or claude.")],
+    executor: Annotated[str, Field(description="Executor to select: codex, dsh, claude or agy.")],
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
     codex_speed: Annotated[
@@ -1042,7 +1042,7 @@ def confirm_monitor_dispatch(
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def set_monitor_executor(
-    executor: Annotated[str, Field(description="Executor to select: codex, dsh or claude.")],
+    executor: Annotated[str, Field(description="Executor to select: codex, dsh, claude or agy.")],
     conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:

@@ -11,7 +11,7 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from executables import cached_codex_version, executable as discover_executable, ready_executable as executable
+from executables import cached_codex_version, cached_version, executable as discover_executable, ready_executable as executable
 from codex_paths import codex_home, codex_environment
 from dispatch_log import lease_path, worker_alive
 from interaction_io import answer_items
@@ -21,7 +21,7 @@ import monitor_context
 import run_models
 
 ROOT = pathlib.Path(__file__).resolve().parent
-EXECUTORS = ("codex", "dsh", "claude")
+EXECUTORS = ("codex", "dsh", "claude", "agy")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
 SCHEMA_VERSION = 18
@@ -67,6 +67,9 @@ def _availability_with_cli():
             cli = path
             if version := cached_codex_version(path):
                 result[key]["version"] = version
+        elif key == "agy":
+            if (probe := cached_version("agy", path)) and probe.get("version"):
+                result[key]["version"] = probe["version"]
     return result, cli
 
 
@@ -741,6 +744,8 @@ def start_job(db, job_id, executor, *, retry=False, handing_off="", effort_overr
     job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
     if executor == "claude" and dispatch_sandbox(job["mode"]) == "workspace-write":
         raise ValueError(localize("Claude Code 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
+    if executor == "agy" and dispatch_sandbox(job["mode"]) == "workspace-write":
+        raise ValueError(localize("Antigravity 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
     policy, panel_model, effort, speed = conversation_settings(db, job["conversation"])
     freeze_model(db, job, executor, retry, policy, panel_model)
     requested_dsh = job["requested_dsh_model"] if "requested_dsh_model" in job.keys() else None
@@ -1424,6 +1429,8 @@ def submit_steer(conversation, dispatch_id, steer_id, message, *, delivery_mode=
         if job["status"] == "running":
             if job["executor"] == "claude" and (delivery_mode != "followup" or fallback != "continue"):
                 raise ValueError(localize("Claude Code 本轮正在执行。请使用 followup 和 fallback=continue 安排下一轮。"))
+            if job["executor"] == "agy" and (delivery_mode != "followup" or fallback != "continue"):
+                raise ValueError(localize("Antigravity 本轮正在执行。请使用 followup 和 fallback=continue 安排下一轮。"))
             db.execute("""INSERT INTO dispatch_steers (steer_id,conversation_id,dispatch_id,attempt_id,
                 message,delivery_mode,fallback,origin,state,created_ms,updated_ms)
                 VALUES (?,?,?,?,?,?,?,?,'accepted',?,?)""",
@@ -1610,7 +1617,7 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         if route in unhealthy:
             raise ValueError(localize("对话已选 {0}，该执行器暂时不可用，请重新检测或在面板切换执行器。", route))
         if not available:
-            raise ValueError(localize("未检测到 Codex、DSH 或 Claude Code，请安装并配置其中一个执行器后重试派单"))
+            raise ValueError(localize("未检测到 Codex、DSH、Claude Code 或 Antigravity，请安装并配置其中一个执行器后重试派单"))
         if old and len(available) > 1:
             if codex_model:
                 require_override(conversation_settings(db, conversation)[0])
@@ -1682,7 +1689,7 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
            effort=None, model=None, dsh_model=None, dsh_allow_subagents=None):
     identity(conversation)
     if executor not in EXECUTORS:
-        raise ValueError(localize("请选择 Codex、DSH 或 Claude Code"))
+        raise ValueError(localize("请选择 Codex、DSH、Claude Code 或 Antigravity"))
     if codex_speed is not None and (not job_id or executor != "codex" or codex_speed not in CODEX_SPEEDS):
         raise ValueError(localize("请仅为这笔 Codex 派单选择随配置、标准或 Fast"))
     if conversation_speed is not None and (not job_id or conversation_speed not in CODEX_SPEEDS):
@@ -2194,7 +2201,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         turn.update(turn_worker_fields(row, trace))
         turn.update(continuation[did])
         turn.update(run_models.labels(row, trace))
-        sid = continuation[did]["native_session_id"] if row["executor"] in ("dsh", "claude") else ""
+        sid = continuation[did]["native_session_id"] if row["executor"] in ("dsh", "claude", "agy") else ""
         if sid:
             native_groups.setdefault((row["conversation"], row["executor"], sid), []).append((did, row, turn))
             continue
