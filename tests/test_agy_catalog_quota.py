@@ -270,6 +270,163 @@ class CacheAndProcessTests(unittest.TestCase):
         self.assertEqual(stale["groups"]["gemini"]["weekly"]["remaining_percent"], 11.5)
 
 
+class FakeExecutableQuotaTests(unittest.TestCase):
+    """Exercise the real `_run` path against a fake agy executable.
+
+    These tests intentionally do not patch `_run`/`_identity`: the sampled
+    state machine is what broke in production, and the fix must work through
+    the same subprocess and identity code the server uses.
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        agy_cli.reset_caches()
+        self.addCleanup(agy_cli.reset_caches)
+        self.addCleanup(self._drain)
+        self.dir = Path(self.temp.name)
+
+    def _drain(self):
+        deadline = time.monotonic() + 30
+        while agy_cli._quota_pending and time.monotonic() < deadline:
+            time.sleep(.01)
+
+    def _wait_for_quota(self):
+        deadline = time.monotonic() + 30
+        while agy_cli._quota_pending and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertFalse(agy_cli._quota_pending, "quota refresh did not finish")
+
+    def _fake_cli(self, source):
+        script = self.dir / "fake_agy.py"
+        script.write_text(source, "utf-8")
+        if os.name == "nt":
+            shim = self.dir / "agy.cmd"
+            shim.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', "utf-8")
+            return str(shim)
+        path = self.dir / "agy"
+        path.write_text(f"#!{sys.executable}\n{source}", "utf-8")
+        path.chmod(0o755)
+        return str(path)
+
+    def _usage_cli(self, counter=None):
+        prefix = ""
+        if counter is not None:
+            prefix = f"with open({str(counter)!r}, 'a') as log: log.write('x\\n')\n"
+        return self._fake_cli(prefix + f"import sys\nsys.stdout.write({USAGE!r})\n")
+
+    def test_force_refresh_against_a_real_process_keeps_the_sample(self):
+        cli = self._usage_cli()
+        with patch.object(agy_cli.executables, "executable", return_value=cli):
+            self.assertEqual(agy_cli.quota(force=True)["status"], "loading")
+            self._wait_for_quota()
+            snapshot = agy_cli.quota()
+            self.assertIn(snapshot["status"], ("fresh", "partial"))
+            self.assertIsNone(snapshot["reason_code"])
+            for group in ("gemini", "claude_gpt"):
+                for window in ("five_hour", "weekly"):
+                    self.assertIsNotNone(
+                        snapshot["groups"][group][window]["remaining_percent"],
+                        f"{group}/{window} missing after a successful refresh")
+            # Regression: the age used to be read as milliseconds against
+            # second-valued thresholds, so a healthy sample expired after 0.9s.
+            time.sleep(1.2)
+            again = agy_cli.quota()
+        self.assertEqual(again["status"], "fresh")
+        self.assertEqual(again["updated_ms"], snapshot["updated_ms"])
+        self.assertEqual(again["groups"], snapshot["groups"])
+
+    def test_manual_refresh_commits_without_a_scheduled_task(self):
+        cli = self._usage_cli()
+        with patch.object(agy_cli.executables, "executable", return_value=cli):
+            agy_cli._refresh_quota(None)
+            snapshot = agy_cli.quota()
+        self.assertEqual(snapshot["status"], "fresh")
+        self.assertIsNone(snapshot["reason_code"])
+        self.assertEqual(snapshot["groups"]["gemini"]["weekly"]["remaining_percent"], 11.5)
+
+    def test_failed_process_reports_a_concrete_reason(self):
+        cli = self._fake_cli("import sys\nsys.stdout.write('not a usage table\\n')\n")
+        with patch.object(agy_cli.executables, "executable", return_value=cli):
+            agy_cli.quota(force=True)
+            self._wait_for_quota()
+            snapshot = agy_cli.quota()
+        self.assertEqual(snapshot["status"], "unavailable")
+        self.assertEqual(snapshot["reason_code"], "invalid_output")
+        self.assertEqual(snapshot["groups"], agy_cli._empty_groups())
+
+    def test_exit_failure_reports_command_failed_and_missing_cli_reports_cli_missing(self):
+        cli = self._fake_cli("import sys\nsys.exit(2)\n")
+        with patch.object(agy_cli.executables, "executable", return_value=cli):
+            agy_cli.quota(force=True)
+            self._wait_for_quota()
+            failed = agy_cli.quota()
+        self.assertEqual(failed["status"], "unavailable")
+        self.assertEqual(failed["reason_code"], "command_failed")
+        with patch.object(agy_cli.executables, "executable", return_value=None):
+            missing = agy_cli.quota(force=True)
+        self.assertEqual(missing["status"], "unavailable")
+        self.assertEqual(missing["reason_code"], "cli_missing")
+
+    def test_repeated_force_and_poll_calls_do_not_restart_the_refresh(self):
+        counter = self.dir / "calls"
+        cli = self._usage_cli(counter)
+        with patch.object(agy_cli.executables, "executable", return_value=cli), \
+                patch.object(agy_cli, "FORCE_MIN_INTERVAL", 60):
+            agy_cli.quota(force=True)
+            for _ in range(5):
+                agy_cli.quota(force=True)
+                agy_cli.quota(want=True)
+            self._wait_for_quota()
+            snapshot = agy_cli.quota()
+            for _ in range(5):
+                polled = agy_cli.quota(want=True)
+                self.assertEqual(polled["updated_ms"], snapshot["updated_ms"])
+                self.assertEqual(polled["groups"], snapshot["groups"])
+        self.assertEqual(counter.read_text("utf-8").count("x"), 1)
+
+    def test_identity_change_while_refreshing_does_not_stick_in_loading(self):
+        started, gate = threading.Event(), threading.Event()
+
+        def run(cli, command):
+            started.set()
+            gate.wait(10)
+            return USAGE, None
+
+        identity = {"value": ("C:/agy.exe", 1, 2, "home")}
+        with patch.object(agy_cli, "_identity", side_effect=lambda cli=None: identity["value"]), \
+                patch.object(agy_cli.executables, "executable", return_value="C:/agy.exe"), \
+                patch.object(agy_cli, "_run", side_effect=run):
+            self.assertEqual(agy_cli.quota(force=True)["status"], "loading")
+            event = agy_cli._quota_event
+            self.assertTrue(started.wait(10))
+            identity["value"] = ("C:/agy.exe", 9, 9, "home")
+            # The poll notices the new identity and invalidates the in-flight task.
+            self.assertEqual(agy_cli.quota()["status"], "idle")
+            gate.set()
+            self.assertTrue(event.wait(10))
+            snapshot = agy_cli.quota()
+        self.assertFalse(snapshot["refreshing"])
+        self.assertIsNone(snapshot["reason_code"])
+        self.assertEqual(snapshot["status"], "idle")
+
+    def test_aged_sample_keeps_groups_and_reports_expiry(self):
+        cli = self._usage_cli()
+        with patch.object(agy_cli.executables, "executable", return_value=cli):
+            agy_cli.quota(force=True)
+            self._wait_for_quota()
+            agy_cli._quota_sample_at -= 121_000  # 121 seconds in epoch-ms.
+            stale = agy_cli.quota()
+            self.assertEqual(stale["status"], "stale")
+            self.assertIsNone(stale["reason_code"])
+            self.assertEqual(stale["groups"]["gemini"]["weekly"]["remaining_percent"], 11.5)
+            agy_cli._quota_sample_at -= 16 * 60 * 1000
+            expired = agy_cli.quota()
+        self.assertEqual(expired["status"], "stale")
+        self.assertEqual(expired["reason_code"], "expired")
+        self.assertEqual(expired["groups"]["claude_gpt"]["weekly"]["remaining_percent"], 100.0)
+
+
 class ApiShapeTests(unittest.TestCase):
     def request(self, path):
         handler = dashboard.DashboardHandler.__new__(dashboard.DashboardHandler)

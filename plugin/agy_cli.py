@@ -26,7 +26,10 @@ import routing
 
 _LOG = logging.getLogger(__name__)
 
-TIMEOUT = 5.0
+# `agy usage`/`agy models` cold-start in roughly 5-7 seconds on Windows. The
+# query still runs on the background pool; this bound only decides when a
+# single attempt is abandoned, so it must sit well above the real latency.
+TIMEOUT = 25.0
 MAX_BYTES = 128 * 1024
 CATALOG_TTL = 600.0
 CATALOG_MAX_AGE = 24 * 60 * 60.0
@@ -74,7 +77,13 @@ def _empty_groups():
 
 
 def _identity(cli=None):
-    """Identify the CLI and local config root; a change discards old samples."""
+    """Identify the CLI and local config root; a change discards old samples.
+
+    The lazily populated version cache is deliberately excluded. Unrelated
+    callers probe agy on their own schedule, so including its result made the
+    identity flip mid-refresh and discarded a good sample (or left a refresh
+    pending forever when the worker's recomputed identity no longer matched).
+    """
     cli = cli or executables.executable("agy")
     if not cli:
         return None
@@ -82,12 +91,8 @@ def _identity(cli=None):
         stat = os.stat(cli)
     except OSError:
         return None
-    version = ""
-    probe = executables.cached_version("agy", cli)
-    if probe:
-        version = str(probe.get("version") or "")
     root = Path.home()
-    return (str(cli), stat.st_size, stat.st_mtime_ns, version, str(root))
+    return (str(cli), stat.st_size, stat.st_mtime_ns, str(root))
 
 
 def _terminate(process):
@@ -154,6 +159,10 @@ def _run(cli, subcommand):
         timed_out = True
         _terminate(process)
     reader.join(2)
+    try:
+        process.stdout.close()
+    except (OSError, ValueError):
+        pass
     if state["overflow"]:
         reason = "too_large"
     elif timed_out:
@@ -373,6 +382,7 @@ _quota_sample_status = None
 _quota_failure = None
 _quota_pending = False
 _quota_event = None
+_quota_task = None
 _quota_next = 0.0
 _quota_backoff_until = 0.0
 _quota_backoff = BACKOFF_MIN
@@ -385,6 +395,7 @@ def _discard_for_identity(identity):
     global _quota_sample, _quota_sample_at, _quota_sample_status, _quota_failure
     global _quota_next, _quota_backoff_until, _quota_backoff, _quota_force_last
     global _quota_reset_scheduled, _model_pending, _model_event, _quota_pending, _quota_event
+    global _quota_task
     if _identity_cache == identity:
         return
     _identity_cache = identity
@@ -396,6 +407,7 @@ def _discard_for_identity(identity):
     _model_backoff = BACKOFF_MIN
     _quota_pending = False
     _quota_event = None
+    _quota_task = None
     _quota_sample = None
     _quota_sample_at = 0.0
     _quota_sample_status = None
@@ -492,12 +504,20 @@ def models(conversation=""):
 
 # --- quota refresh ---------------------------------------------------------
 
+def _quota_age_seconds(now_wall):
+    """Age in seconds. ``_quota_sample_at`` is an epoch-milliseconds stamp."""
+    if _quota_sample is None:
+        return math.inf
+    return max(0.0, now_wall - _quota_sample_at) / 1000.0
+
+
 def _quota_age_status(now_wall, now):
+    del now  # Kept for callers that already have a monotonic clock reading.
     if _quota_sample is None:
         return "unavailable"
-    age = now_wall - _quota_sample_at
+    age = _quota_age_seconds(now_wall)
     if age > QUOTA_EXPIRE:
-        return "unavailable"
+        return "expired"
     if _quota_failure or age > QUOTA_RECORDED:
         return "stale"
     return _quota_sample_status or "fresh"
@@ -508,26 +528,39 @@ def quota_snapshot(*, now=None):
     now = time.monotonic() if now is None else now
     with _lock:
         now_wall = time.time() * 1000
-        status = _quota_age_status(now_wall, now)
         refreshing = bool(_quota_pending)
-        if status == "unavailable":
-            if _quota_pending:
+        if _quota_sample is None:
+            if refreshing:
                 status = "loading"
             elif _quota_failure:
                 status = "unavailable"
-            elif _quota_sample is None:
+            else:
                 status = "idle"
-            groups = _empty_groups()
-            updated = None
+            return {
+                "status": status,
+                "refreshing": refreshing,
+                "updated_ms": None,
+                "reason_code": _quota_failure,
+                "groups": _empty_groups(),
+            }
+        # A recorded sample always keeps its numbers, even after it expires.
+        # Losing them turned a merely old snapshot into "unavailable" with no
+        # reason code, which is indistinguishable from a hard CLI failure.
+        status = _quota_age_status(now_wall, now)
+        if _quota_failure:
+            reason = _quota_failure
+        elif status == "expired":
+            reason = "expired"
         else:
-            updated = int(_quota_sample_at)
-            groups = {group: dict(windows) for group, windows in _quota_sample["groups"].items()}
+            reason = None
+        if status == "expired":
+            status = "stale"
         return {
             "status": status,
             "refreshing": refreshing,
-            "updated_ms": updated,
-            "reason_code": _quota_failure,
-            "groups": groups,
+            "updated_ms": int(_quota_sample_at),
+            "reason_code": reason,
+            "groups": {group: dict(windows) for group, windows in _quota_sample["groups"].items()},
         }
 
 
@@ -557,11 +590,21 @@ def _quota_should_refresh(now, now_wall, force, want):
     return bool(now >= _quota_next)
 
 
-def _refresh_quota(event):
+def _refresh_quota(event, identity=None, token=None):
+    """Run one usage query and commit it only while it still owns the state.
+
+    ``identity`` is captured when the refresh is scheduled. Recomputing it here
+    made the worker compare against a moving target (the version cache is
+    populated by other callers), silently drop the result and leave
+    ``_quota_pending`` stuck forever. ``token`` identifies the scheduled task;
+    ``_discard_for_identity`` invalidates it when the CLI changes.
+    """
     global _quota_sample, _quota_sample_at, _quota_sample_status, _quota_failure
-    global _quota_pending, _quota_event, _quota_next, _quota_backoff_until, _quota_backoff
+    global _quota_pending, _quota_event, _quota_task, _quota_next
+    global _quota_backoff_until, _quota_backoff
     cli = executables.executable("agy")
-    identity = _identity(cli)
+    if identity is None:
+        identity = _identity(cli)
     text, reason = _run(cli, "usage") if cli else (None, "cli_missing")
     parsed = None
     if text is not None:
@@ -572,9 +615,18 @@ def _refresh_quota(event):
     now = time.monotonic()
     now_wall = time.time() * 1000
     with _lock:
-        if _identity_cache == identity:
+        live = token is not None and _quota_task is token
+        # A bare call (`_refresh_quota(None)`) is still useful as a manual
+        # probe, but never while a scheduled task owns the state.
+        manual = token is None and event is None and _quota_task is None
+        if live or manual:
+            if manual and _identity_cache != identity:
+                _discard_for_identity(identity)
+            # Clear the scheduling state before publishing the result so a
+            # poll can never observe "sample set but still pending".
             _quota_pending = False
             _quota_event = None
+            _quota_task = None
             if parsed is not None:
                 _quota_sample = parsed
                 _quota_sample_at = now_wall
@@ -594,7 +646,7 @@ def _refresh_quota(event):
 
 def quota(*, force=False, want=False):
     """Return the agy quota snapshot, scheduling an allowed background refresh."""
-    global _quota_pending, _quota_event
+    global _quota_pending, _quota_event, _quota_task
     cli = executables.executable("agy")
     identity = _identity(cli)
     now = time.monotonic()
@@ -609,7 +661,8 @@ def quota(*, force=False, want=False):
         if _quota_should_refresh(now, now_wall, force, want):
             _quota_pending = True
             _quota_event = Event()
-            _pool.submit(_refresh_quota, _quota_event)
+            _quota_task = token = object()
+            _pool.submit(_refresh_quota, _quota_event, identity, token)
             _quota_next = math.inf
         return quota_snapshot(now=now)
 
@@ -635,7 +688,8 @@ def reset_caches():
     global _identity_cache, _model_entry, _model_failure, _model_backoff_until, _model_backoff
     global _model_pending, _model_event, _model_task_identity
     global _quota_sample, _quota_sample_at, _quota_sample_status, _quota_failure
-    global _quota_pending, _quota_event, _quota_next, _quota_backoff_until, _quota_backoff
+    global _quota_pending, _quota_event, _quota_task, _quota_next
+    global _quota_backoff_until, _quota_backoff
     global _quota_force_last, _quota_reset_scheduled
     with _lock:
         _identity_cache = None
@@ -652,6 +706,7 @@ def reset_caches():
         _quota_failure = None
         _quota_pending = False
         _quota_event = None
+        _quota_task = None
         _quota_next = 0.0
         _quota_backoff_until = 0.0
         _quota_backoff = BACKOFF_MIN
