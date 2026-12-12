@@ -452,11 +452,28 @@ def run_agy(job, trace, diagnostics):
     return "completed" if code == 0 and trace.get("reason") == "completed" else "failed"
 
 
-def run_claude(job, trace, diagnostics):
-    cli = routing.executable("claude")
-    if not cli:
-        raise ValueError(localize("未找到可用的 Claude Code CLI"))
-    sandbox = routing.dispatch_sandbox(job["mode"])
+def _job_value(job, key):
+    try:
+        return job[key] if key in job.keys() else ""
+    except AttributeError:
+        return job.get(key) or ""
+
+
+def claude_requested(job):
+    return {"model": _job_value(job, "requested_claude_model"),
+            "effort": _job_value(job, "requested_claude_effort"),
+            "fallback": _job_value(job, "requested_claude_fallback")}
+
+
+def claude_launch_values(requested, saved=(None, None, None)):
+    """A one-off dispatch override wins over the conversation preset, then the CLI default."""
+    model, effort, fallback = saved if saved else (None, None, None)
+    return {"model": (requested.get("model") or "").strip() or model or "",
+            "effort": (requested.get("effort") or "").strip() or effort or "",
+            "fallback": (requested.get("fallback") or "").strip() or fallback or ""}
+
+
+def claude_args(cli, job, sandbox, launch):
     args = [cli, "--print", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none"]
     if sandbox == "read-only":
         args += ["--safe-mode", "--permission-mode", "plan", "--tools", "Read,Glob,Grep",
@@ -469,11 +486,36 @@ def run_claude(job, trace, diagnostics):
             args += ["--allowedTools", ",".join(allowed)]
     else:
         raise ValueError(localize("Claude Code 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
+    for flag, key in (("--model", "model"), ("--effort", "effort"), ("--fallback-model", "fallback")):
+        value = (launch.get(key) or "").strip()
+        if value:
+            args += [flag, value]
     if job["resume"]:
         args += ["--resume", job["resume"]]
+    return args
+
+
+def claude_conversation_values(job):
+    try:
+        with routing.connection() as db:
+            return routing.claude_conversation_settings(db, _job_value(job, "conversation"))
+    except Exception:
+        # A read-only panel or an unmigrated ledger must not block the CLI default.
+        return None, None, None
+
+
+def run_claude(job, trace, diagnostics):
+    cli = routing.executable("claude")
+    if not cli:
+        raise ValueError(localize("未找到可用的 Claude Code CLI"))
+    sandbox = routing.dispatch_sandbox(job["mode"])
+    launch = claude_launch_values(claude_requested(job), claude_conversation_values(job))
+    args = claude_args(cli, job, sandbox, launch)
     env = routing.codex_environment()
     env.pop("CLAUDECODE", None)
-    trace.update(transport_kind="claude_stream_json", sending_prompt=True)
+    trace.update(transport_kind="claude_stream_json", sending_prompt=True,
+                 claude_model=launch["model"], claude_effort=launch["effort"],
+                 claude_fallback=launch["fallback"])
     save(job, trace)
     with tempfile.TemporaryFile() as task, dsh_control.live_run() as (_, flag):
         task.write(job["prompt"].encode("utf-8"))

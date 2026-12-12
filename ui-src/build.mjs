@@ -174,16 +174,16 @@ const css = `
 .choice button:disabled, .route-control button:disabled { opacity: .55; cursor: default; }
 .choice-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 14px; color: var(--ink-2); font: 12px var(--sans); }
 .choice-foot .fast-group { margin-inline-start: auto; }
-:is(#choice-effort, #choice-dsh-settings), #cancel-pending { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-:is(#choice-effort, #choice-dsh-settings) {
+:is(#choice-effort, #choice-dsh-settings, #choice-claude-settings), #cancel-pending { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+:is(#choice-effort, #choice-dsh-settings, #choice-claude-settings) {
   min-height: 34px; padding: 6px 11px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--clay) 23%, var(--border-soft));
   background: var(--clay-soft); color: color-mix(in srgb, var(--clay) 65%, var(--ink)); font: 600 13px/1.4 var(--sans);
 }
-:is(#choice-effort, #choice-dsh-settings):hover:enabled { border-color: var(--clay); }
-:is(#choice-effort, #choice-dsh-settings) svg, #cancel-pending svg { width: 16px; height: 16px; flex: none; }
+:is(#choice-effort, #choice-dsh-settings, #choice-claude-settings):hover:enabled { border-color: var(--clay); }
+:is(#choice-effort, #choice-dsh-settings, #choice-claude-settings) svg, #cancel-pending svg { width: 16px; height: 16px; flex: none; }
 @media (max-width: 360px) {
   .choice-foot { column-gap: 6px; }
-  :is(#choice-effort, #choice-dsh-settings) { padding-inline: 8px; font-size: 12px; }
+  :is(#choice-effort, #choice-dsh-settings, #choice-claude-settings) { padding-inline: 8px; font-size: 12px; }
 }
 .choice-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 14px; padding-top: 8px; border-top: 1px solid var(--border-soft); }
 #cancel-pending { margin-inline-start: -5px; min-height: 30px; padding: 4px 5px; border: 0; border-radius: 8px; background: transparent; color: var(--ink-2); font: 12px/1.4 var(--sans); }
@@ -1140,6 +1140,14 @@ ${dshLicense}
           </div>
           <small id="effort-model" class="model-note"></small>
         </section>
+        <section id="claude-fallback-section" class="model-section" aria-labelledby="claude-fallback-label" hidden>
+          <div class="model-field-heading">
+            <span id="claude-fallback-label" title="仅当前对话生效">回退模型</span>
+          </div>
+          <input id="claude-fallback" aria-label="回退模型" aria-describedby="claude-fallback-hint"
+                 placeholder="留空表示不指定" maxlength="128" autocomplete="off" spellcheck="false">
+          <small id="claude-fallback-hint" class="model-note">主模型不可用时由 Claude Code 自动切换。</small>
+        </section>
         <section id="dsh-subagent-section" class="model-section" aria-labelledby="dsh-subagent-title" hidden>
           <div class="effort-row">
             <span id="dsh-subagent-title" title="仅当前对话生效">允许调用子代理</span>
@@ -1172,6 +1180,7 @@ ${dshLicense}
       <div id="choice-speed" class="choice-foot">
         <button id="choice-effort" type="button" aria-haspopup="dialog" aria-controls="model-settings">${slidersIcon}<span id="choice-effort-label">设置 Codex 思考强度</span></button>
         <button id="choice-dsh-settings" type="button" data-executor="dsh" aria-haspopup="dialog" aria-controls="model-settings" hidden>${slidersIcon}<span id="choice-dsh-settings-label">设置 DSH 思考强度</span></button>
+        <button id="choice-claude-settings" type="button" data-executor="claude" aria-haspopup="dialog" aria-controls="model-settings" hidden>${slidersIcon}<span id="choice-claude-settings-label">设置 Claude Code 思考强度</span></button>
         ${fastControl("本单 Codex Fast")}
       </div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>

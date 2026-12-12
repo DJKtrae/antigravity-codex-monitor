@@ -2366,6 +2366,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             cwd = query.get("cwd", [""])[0]
             try:
                 catalog = asyncio.run(monitor_actions.models(executor, conversation, cwd))
+                if executor == "claude":
+                    self.update_json(catalog)
+                    return
                 configured = monitor_actions.configured_model(executor, conversation)
                 if "unlistedConfiguredModel" in catalog:
                     configured["unlistedConfiguredModel"] = catalog["unlistedConfiguredModel"]

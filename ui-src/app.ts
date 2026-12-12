@@ -10,7 +10,7 @@ import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from '
 
 const executors = ['codex', 'dsh', 'claude', 'agy'] as const;
 type Executor = typeof executors[number];
-type ModelExecutor = Exclude<Executor, 'claude' | 'agy'>;
+type ModelExecutor = Exclude<Executor, 'agy'>;
 type CodexSpeed = 'inherit' | 'standard' | 'fast';
 type Availability = Record<Executor, { available: boolean; label?: string; reason?: string; version?: string }>;
 type FileSummary = { path: string; kind: string; move_path?: string };
@@ -131,7 +131,10 @@ type DashboardState = {
   model_policy_managed?: boolean;
   next_codex_effort?: string | null;
   default_codex_model?: string | null;
-  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; requested_dsh_model?: string | null; requested_dsh_allow_subagents?: boolean | null; codex_speed?: CodexSpeed | null } | null;
+  default_claude_model?: string | null;
+  next_claude_effort?: string | null;
+  claude_fallback?: string | null;
+  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; requested_dsh_model?: string | null; requested_dsh_allow_subagents?: boolean | null; requested_claude_model?: string | null; requested_claude_effort?: string | null; requested_claude_fallback?: string | null; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
@@ -1410,7 +1413,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     medal.innerHTML = executorIcon(route || undefined);
   }
   const showRoute = bound && !pending && (!!route || (isDshPanel && available.length > 0));
-  toolbarModelExecutor = route === 'dsh' ? 'dsh' : 'codex';
+  toolbarModelExecutor = route === 'dsh' ? 'dsh' : route === 'claude' ? 'claude' : 'codex';
   const modelActions = document.getElementById('empty-model-actions');
   const emptyExecutors = emptyModelExecutors();
   if (modelActions) {
@@ -1421,7 +1424,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     }
   }
   const showModels = modelSettingsEnabled() && bound && (!modelActions || modelActions.hidden)
-    && route !== 'claude' && route !== 'agy' && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
+    && route !== 'agy' && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
   control.hidden = !showRoute && !showModels;
   control.classList.toggle('model-only', !showRoute && showModels);
   if (isDshPanel) {
@@ -1444,6 +1447,12 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     dshChoice.hidden = !modelSettingsEnabled() || !bound || !available.includes('dsh') || !state.dsh_model_policy || !!requested;
     dshChoice.disabled = choiceBusy;
     if (isDshPanel) document.getElementById('choice-dsh-settings-label')!.textContent = tr("{0} 模型与思考强度", 'DSH');
+  }
+  const claudeChoice = document.getElementById('choice-claude-settings') as HTMLButtonElement | null;
+  if (claudeChoice) {
+    claudeChoice.hidden = !modelSettingsEnabled() || !bound || !available.includes('claude');
+    claudeChoice.disabled = choiceBusy;
+    if (isDshPanel) document.getElementById('choice-claude-settings-label')!.textContent = tr("{0} 模型与思考强度", 'Claude Code');
   }
   if (document.getElementById('model-settings-btn')) {
     syncModelSettings(showModels);
@@ -3349,7 +3358,7 @@ function syncModelSelection(saved: string): void {
   }
 }
 
-type ModelEdits = {policy?: NonNullable<DashboardState['codex_model_policy']>; model?: string; effort?: string; allow_subagents?: boolean};
+type ModelEdits = {policy?: NonNullable<DashboardState['codex_model_policy']>; model?: string; effort?: string; fallback?: string; allow_subagents?: boolean};
 let modelDraft: ModelEdits = {};
 let pendingModelDraft: {dispatchId: string; values: Partial<Record<ModelExecutor, ModelEdits>>} | undefined;
 function pendingEdits(dispatchId: string, executor: ModelExecutor): ModelEdits | undefined {
@@ -3367,17 +3376,28 @@ function emptyModelExecutors(): Executor[] {
 }
 
 function settingsFor(executor: ModelExecutor) {
+  if (executor === 'claude') {
+    const pending = state.pending_choice;
+    const requested = pending?.requested_claude_model;
+    return {policy: 'allow_override' as const,
+      model: requested || state.default_claude_model,
+      effort: requested != null ? pending?.requested_claude_effort : state.next_claude_effort,
+      fallback: pending?.requested_claude_fallback ?? state.claude_fallback,
+      allow_subagents: true, managed: false, requested};
+  }
   if (executor === 'dsh') {
     const pending = isDshPanel ? state.pending_choice : undefined;
     const requested = pending?.requested_dsh_model;
     return {policy: state.dsh_model_policy, model: requested || state.default_dsh_model,
       effort: requested ? pending?.effort : state.next_dsh_effort,
+      fallback: '',
       allow_subagents: state.dsh_allow_subagents === false ? false : pending?.requested_dsh_allow_subagents ?? true,
       managed: false, requested};
   }
   const requested = state.pending_choice?.requested_codex_model;
   return {policy: state.codex_model_policy, model: requested || state.default_codex_model,
     effort: requested ? state.pending_choice?.effort : state.next_codex_effort,
+    fallback: '',
     allow_subagents: true, managed: !!state.model_policy_managed, requested};
 }
 
@@ -3385,11 +3405,20 @@ function editedModelSettings() {
   const saved = settingsFor(dialogModelExecutor);
   const policy = saved.managed ? saved.policy : modelDraft.policy ?? saved.policy;
   const input = document.getElementById('model-id') as HTMLInputElement;
-  const typing = policy === 'allow_override' && !document.getElementById('model-manual')!.hidden
-    && input.value !== input.defaultValue;
+  const typing = !document.getElementById('model-manual')!.hidden && input.value !== input.defaultValue;
   const model = typing ? input.value.trim() : modelDraft.model ?? saved.model ?? '';
   const configured = catalogModels.find(item => item.configured);
   const requested = saved.requested;
+  const fallback = dialogModelExecutor === 'claude'
+    ? modelDraft.fallback ?? saved.fallback ?? '' : '';
+  if (dialogModelExecutor === 'claude') {
+    const effective = requested || model;
+    const claudeRow = effective ? catalogModels.find(item => item.model === effective) : configured;
+    let effort = modelDraft.effort ?? saved.effort ?? '';
+    if (claudeRow?.efforts?.length && effort && !claudeRow.efforts.includes(effort)) effort = '';
+    return {policy: 'allow_override' as const, model, effort, fallback, allow_subagents: true,
+      row: claudeRow, configured};
+  }
   const effective = requested || (policy === 'allow_override' && model);
   const row = effective ? catalogModels.find(item => item.model === effective) : configured;
   let effort = modelDraft.effort ?? saved.effort ?? '';
@@ -3398,7 +3427,7 @@ function editedModelSettings() {
   if ((changed || requested || advanced) && row && (isDshPanel || row.efforts?.length) && !row.efforts?.includes(effort)) effort = '';
   if (changed && !row && advanced) effort = '';
   const allow_subagents = dialogModelExecutor === 'dsh' ? (modelDraft.allow_subagents ?? saved.allow_subagents) : true;
-  return {policy, model, effort, allow_subagents, row, configured};
+  return {policy, model, effort, fallback, allow_subagents, row, configured};
 }
 
 function editModelSettings(changes: ModelEdits): void {
@@ -3407,6 +3436,7 @@ function editModelSettings(changes: ModelEdits): void {
   if (modelDraft.policy === saved.policy) delete modelDraft.policy;
   if (modelDraft.model === (saved.model || '')) delete modelDraft.model;
   if (modelDraft.effort === (saved.effort || '')) delete modelDraft.effort;
+  if (modelDraft.fallback === (saved.fallback || '')) delete modelDraft.fallback;
   if (modelDraft.allow_subagents === saved.allow_subagents) delete modelDraft.allow_subagents;
   modelError = '';
   syncModelSettings(true);
@@ -3416,13 +3446,14 @@ function syncModelSettings(available: boolean): void {
   const trigger = document.getElementById('model-settings-btn') as HTMLButtonElement;
   const dialog = document.getElementById('model-settings') as HTMLDialogElement;
   const toolbar = settingsFor(toolbarModelExecutor);
-  const enabled = toolbar.policy === 'allow_override';
+  const claude = toolbarModelExecutor === 'claude';
+  const enabled = claude || toolbar.policy === 'allow_override';
   const preset = enabled ? toolbar.model || '' : '';
-  const label = preset || (enabled ? tr("自定义") : tr("跟随配置"));
+  const label = preset || (claude ? tr("跟随配置") : enabled ? tr("自定义") : tr("跟随配置"));
   const effortLabel = toolbar.effort || tr("智能分档");
   trigger.hidden = !available;
   trigger.classList.toggle('has-preset', !!preset);
-  trigger.classList.toggle('follows-config', toolbar.policy === 'inherit_only');
+  trigger.classList.toggle('follows-config', claude ? !preset : toolbar.policy === 'inherit_only');
   trigger.classList.toggle('has-effort', !!toolbar.effort);
   trigger.title = tr("当前对话的 {0} 模型：{1}，思考强度：{2}", executorLabel(toolbarModelExecutor), label, effortLabel);
   trigger.setAttribute('aria-label', trigger.title);
@@ -3438,6 +3469,7 @@ function syncModelSettings(available: boolean): void {
   const saved = settingsFor(dialogModelExecutor);
   const edit = editedModelSettings();
   const singleDispatch = isDshPanel && !!fromChoice;
+  const claudeDialog = dialogModelExecutor === 'claude';
   document.getElementById('model-title')!.textContent = state.new_chat_defaults
     ? tr("新对话的 {0} 默认模型", executorLabel(dialogModelExecutor)) : tr("{0} 模型", executorLabel(dialogModelExecutor));
   document.getElementById('model-preset-label')!.textContent = saved.requested ? tr("本单指定模型") : tr("默认模型");
@@ -3455,7 +3487,9 @@ function syncModelSettings(available: boolean): void {
     const subState = document.getElementById('dsh-subagent-state');
     if (subState) subState.textContent = edit.allow_subagents ? tr("开") : tr("关");
   }
-  const custom = edit.policy === 'allow_override';
+  const custom = claudeDialog || edit.policy === 'allow_override';
+  const policyGroup = document.getElementById('model-policy');
+  if (policyGroup) policyGroup.hidden = claudeDialog;
   for (const button of dialog.querySelectorAll<HTMLButtonElement>('[data-model-policy]')) {
     button.setAttribute('aria-pressed', String(button.dataset.modelPolicy === edit.policy));
     button.disabled = !!saved.managed || !!saved.requested || singleDispatch || choiceBusy;
@@ -3463,9 +3497,19 @@ function syncModelSettings(available: boolean): void {
   }
   document.getElementById('model-managed')!.hidden = !saved.managed;
   const manualToggle = document.getElementById('model-manual-toggle') as HTMLButtonElement;
-  manualToggle.hidden = !custom || !!saved.requested;
+  manualToggle.hidden = !custom || (!!saved.requested && !claudeDialog);
   manualToggle.disabled = choiceBusy;
   (document.getElementById('model-id') as HTMLInputElement).disabled = choiceBusy;
+  const fallbackSection = document.getElementById('claude-fallback-section');
+  if (fallbackSection) fallbackSection.hidden = !claudeDialog;
+  const fallbackInput = document.getElementById('claude-fallback') as HTMLInputElement | null;
+  if (fallbackInput) {
+    fallbackInput.disabled = choiceBusy;
+    if (document.activeElement !== fallbackInput) {
+      fallbackInput.value = edit.fallback || '';
+    }
+    fallbackInput.defaultValue = edit.fallback || '';
+  }
   if (!custom) {
     setModelListOpen(false);
     toggleManualModel(false);
@@ -3482,13 +3526,15 @@ function syncModelSettings(available: boolean): void {
   }
 }
 
-type CatalogModel = {model: string; efforts?: string[]; configured?: boolean};
+type CatalogModel = {model: string; label?: string; efforts?: string[]; configured?: boolean};
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const demoCatalog: Record<ModelExecutor, CatalogModel[]> = {
   codex: [{model: 'gpt-6.2-astra', efforts: ['low', 'medium', 'high', 'xhigh'], configured: true}],
   dsh: [
     {model: 'deepseek/deepseek-chat', efforts: ['medium', 'high'], configured: true},
     {model: 'deepseek/deepseek-reasoner', efforts: ['medium', 'high']},
   ],
+  claude: [{model: 'deepseek-flash[1m]', efforts: CLAUDE_EFFORTS, configured: true}],
 };
 let catalogModels: CatalogModel[] = [];
 let unlistedConfiguredModel = '';
@@ -3501,14 +3547,16 @@ function syncEffortOptions(): void {
   picker.disabled = !!requested || !enabled || choiceBusy || !catalogModels.length;
   picker.setAttribute('aria-disabled', String(picker.disabled));
   document.getElementById('model-picker-value')!.textContent = preset
-    || (enabled ? tr("选择模型") : configured?.model || unlistedConfiguredModel || tr("{0} 默认模型", executorLabel(dialogModelExecutor)));
+    || (dialogModelExecutor === 'claude' ? configured?.model || tr("选择模型")
+      : enabled ? tr("选择模型") : configured?.model || unlistedConfiguredModel || tr("{0} 默认模型", executorLabel(dialogModelExecutor)));
   const trigger = document.getElementById('next-effort') as HTMLButtonElement | null;
   if (!trigger) return;
   const options = document.getElementById('effort-options')!;
+  const levels = dialogModelExecutor === 'claude' ? (row?.efforts?.length ? row.efforts : CLAUDE_EFFORTS) : row?.efforts;
   let hasLevels = false;
   for (const button of options.querySelectorAll<HTMLButtonElement>('[data-effort]')) {
     const level = button.dataset.effort!;
-    button.hidden = !!level && !row?.efforts?.includes(level);
+    button.hidden = !!level && !levels?.includes(level);
     hasLevels ||= !!level && !button.hidden;
     button.setAttribute('aria-pressed', String(level === effort));
     button.disabled = choiceBusy;
@@ -3518,6 +3566,7 @@ function syncEffortOptions(): void {
   document.getElementById('effort-value')!.textContent = effort || tr("智能分档");
   const hint = document.getElementById('effort-model')!;
   if (hasLevels) hint.textContent = requested ? tr("仅本单生效") : '';
+  else if (dialogModelExecutor === 'claude') hint.textContent = '';
   else if (unlistedConfiguredModel && (requested || preset || unlistedConfiguredModel) === unlistedConfiguredModel)
     hint.textContent = tr("当前 Codex CLI 未列出此模型，请检查 CLI 版本和路径。");
   else hint.textContent = tr("当前模型的可选档位暂不可用");
@@ -3531,7 +3580,7 @@ function appendModelOptions(models: CatalogModel[]): void {
     option.tabIndex = -1;
     option.setAttribute('role', 'option');
     option.dataset.model = row.model;
-    option.textContent = row.model;
+    option.textContent = row.label || row.model;
     option.title = row.model;
     options.append(option);
   }
@@ -3567,23 +3616,33 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   const current = () => dialog.open && request === catalogRequest && state.conversation_id === conversation;
   try {
     const cwd = state.pending_choice?.cwd || (isDshPanel ? state.catalog_cwd : conversation === hostConversation ? hostCatalogCwd : '');
-    const reply = !demoMode && app ? await app.callServerTool({name: dialogModelExecutor === 'dsh' ? 'list_dsh_models' : 'list_codex_models',
+    const apiCatalog = dialogModelExecutor === 'claude' || (isDshPanel && !demoMode);
+    const reply = !demoMode && app && !apiCatalog ? await app.callServerTool({name: dialogModelExecutor === 'dsh' ? 'list_dsh_models' : 'list_codex_models',
       arguments: {conversation_id: conversation || '', ...(cwd ? {cwd} : {})}}) : undefined;
     if (!current()) return;
-    type ModelCatalog = {models?: unknown; configured?: string | {unlistedConfiguredModel?: string}; unlistedConfiguredModel?: string};
+    type ModelCatalog = {models?: unknown; configured?: string | {unlistedConfiguredModel?: string}; unlistedConfiguredModel?: string; fallback?: string | null; reason?: string};
     const params = new URLSearchParams({executor: dialogModelExecutor});
     if (conversation) params.set('conversation_id', conversation);
     if (cwd) params.set('cwd', cwd);
-    const catalog = isDshPanel && !demoMode
+    const catalog = apiCatalog && !demoMode
       ? await dispatchApi<ModelCatalog>('/api/models?' + params, tr("模型目录暂不可用"))
       : reply?.structuredContent as ModelCatalog | undefined;
     if (!current()) return;
     const models = demoMode ? demoCatalog[dialogModelExecutor] : catalog?.models;
-    const rows = Array.isArray(models) ? models.filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
+    const rows = Array.isArray(models) ? models.map(row => row && typeof row.id === 'string' && !row.model
+      ? {...row, model: row.id} : row).filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
     if (typeof catalog?.configured === 'string') {
       const configured = rows.find(row => row.model === catalog.configured);
       if (configured) configured.configured = true;
       else if (dialogModelExecutor === 'codex') unlistedConfiguredModel = catalog.configured;
+    }
+    if (dialogModelExecutor === 'claude' && typeof catalog?.fallback === 'string' && !state.claude_fallback) {
+      state.claude_fallback = catalog.fallback;
+      const fallbackInput = document.getElementById('claude-fallback') as HTMLInputElement | null;
+      if (fallbackInput && document.activeElement !== fallbackInput) {
+        fallbackInput.value = catalog.fallback;
+        fallbackInput.defaultValue = catalog.fallback;
+      }
     }
     const unlisted = catalog?.unlistedConfiguredModel
       ?? (typeof catalog?.configured === 'object' ? catalog.configured?.unlistedConfiguredModel : undefined);
@@ -3591,8 +3650,16 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
       unlistedConfiguredModel = unlisted;
       syncEffortOptions();
     }
-    if (reply?.isError || !rows.length) throw new Error(tr("模型目录暂不可用"));
-    if (dialogModelExecutor === 'dsh') {
+    if (reply?.isError) throw new Error(tr("模型目录暂不可用"));
+    if (!rows.length && dialogModelExecutor === 'claude') {
+      status.textContent = typeof catalog?.reason === 'string' && catalog.reason ? catalog.reason : tr("模型目录暂不可用");
+      catalogModels = [];
+      syncEffortOptions();
+      toggleManualModel(true);
+      return;
+    }
+    if (!rows.length) throw new Error(tr("模型目录暂不可用"));
+    if (dialogModelExecutor === 'dsh' || dialogModelExecutor === 'claude') {
       const levels = document.getElementById('effort-options')!;
       for (const level of new Set(rows.flatMap(row => row.efforts || []))) {
         if (Array.from(levels.querySelectorAll<HTMLElement>('[data-effort]')).some(b => b.dataset.effort === level)) continue;
@@ -3686,7 +3753,7 @@ function wireModelSettings(): void {
     unlistedConfiguredModel = '';
     const levels = document.getElementById('effort-options');
     levels?.querySelectorAll('[data-native-effort]').forEach(button => button.remove());
-    modelDraft = isDshPanel ? {...pendingEdits(pending, executor)} : {};
+    modelDraft = isDshPanel && (executor === 'dsh' || executor === 'claude') ? {...pendingEdits(pending, executor)} : {};
     delete dialog.dataset.queried;
     dialog.dataset.conversation = state.conversation_id || '';
     setEffortOpen(false);
@@ -3704,6 +3771,8 @@ function wireModelSettings(): void {
   if (effortButton) effortButton.onclick = () => openSettings('codex', state.pending_choice?.dispatch_id);
   const dshChoice = document.getElementById('choice-dsh-settings');
   if (dshChoice) dshChoice.onclick = () => openSettings('dsh', state.pending_choice?.dispatch_id);
+  const claudeChoice = document.getElementById('choice-claude-settings');
+  if (claudeChoice) claudeChoice.onclick = () => openSettings('claude', state.pending_choice?.dispatch_id);
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
     catalogRequest++;
@@ -3772,6 +3841,15 @@ function wireModelSettings(): void {
     modelError = '';
     syncModelSettings(true);
   };
+  const fallbackInput = document.getElementById('claude-fallback') as HTMLInputElement | null;
+  if (fallbackInput) {
+    fallbackInput.oninput = () => {
+      fallbackInput.setAttribute('aria-invalid', 'false');
+      modelError = '';
+      modelDraft.fallback = fallbackInput.value.trim();
+      syncModelSettings(true);
+    };
+  }
   const manualForm = document.getElementById('model-manual') as HTMLFormElement;
   const confirm = document.getElementById('model-confirm') as HTMLButtonElement;
   manualForm.onsubmit = event => {
@@ -3789,8 +3867,13 @@ function wireModelSettings(): void {
     if (!modelSettingsEnabled() || choiceBusy) return;
     if (!manualForm.hidden && input.value !== input.defaultValue) {
       const model = input.value.replace(/^ +| +$/g, '');
-      if (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) {
-        modelError = tr("模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-");
+      const valid = dialogModelExecutor === 'claude'
+        ? /^[A-Za-z0-9][A-Za-z0-9._:/\[\]+-]{0,127}$/.test(model)
+        : /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model);
+      if (model && !valid) {
+        modelError = dialogModelExecutor === 'claude'
+          ? tr("Claude 模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-[]+")
+          : tr("模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-");
         input.setAttribute('aria-invalid', 'true');
         input.focus();
         syncModelSettings(true);
@@ -3799,7 +3882,48 @@ function wireModelSettings(): void {
       modelDraft.model = model;
     }
     input.setAttribute('aria-invalid', 'false');
-    const {policy, model, effort, allow_subagents} = editedModelSettings();
+    const {policy, model, effort, fallback, allow_subagents} = editedModelSettings();
+    if (dialogModelExecutor === 'claude' && !demoMode) {
+      const saved = settingsFor('claude');
+      const draft = modelDraft;
+      const dispatchId = dialog.dataset.pending || '';
+      const calls: Array<[string, Record<string, unknown>]> = [];
+      if (model !== (saved.model || '')) calls.push(['claude_model', {model}]);
+      if (effort !== (saved.effort || '')) calls.push(['claude_effort', {effort}]);
+      if (fallback !== (saved.fallback || '')) calls.push(['claude_fallback', {fallback}]);
+      if (calls.length) {
+        choiceBusy = true;
+        modelError = '';
+        syncModelSettings(true);
+        try {
+          for (const [action, body] of calls) {
+            await dispatchApi('/api/dispatch/settings', tr("保存失败，请重试"), {
+              conversation_id: state.conversation_id || '', action, ...body,
+              ...(dispatchId ? {dispatch_id: dispatchId} : {}),
+            });
+          }
+          state.default_claude_model = model || null;
+          state.next_claude_effort = effort || null;
+          state.claude_fallback = fallback || null;
+          if (dispatchId && state.pending_choice?.dispatch_id === dispatchId) {
+            state.pending_choice.requested_claude_model = model || null;
+            state.pending_choice.requested_claude_effort = effort || null;
+            state.pending_choice.requested_claude_fallback = fallback || null;
+          }
+        } catch (error) {
+          modelError = error instanceof Error ? error.message : tr("保存失败，请重试");
+          choiceBusy = false;
+          syncModelSettings(true);
+          return;
+        }
+        choiceBusy = false;
+      }
+      if (dialog.open && draft === modelDraft) dialog.close();
+      lastFingerprint = '';
+      render();
+      if (isDshPanel) void pollNow();
+      return;
+    }
     if (isDshPanel && dialog.dataset.pending) {
       const dispatchId = dialog.dataset.pending;
       if (state.pending_choice?.dispatch_id !== dispatchId || !dshConversationBound()) return;
@@ -3815,7 +3939,11 @@ function wireModelSettings(): void {
       return;
     }
     if (demoMode) {
-      if (dialogModelExecutor === 'dsh') {
+      if (dialogModelExecutor === 'claude') {
+        state.default_claude_model = model || null;
+        state.next_claude_effort = effort || null;
+        state.claude_fallback = fallback || null;
+      } else if (dialogModelExecutor === 'dsh') {
         state.dsh_model_policy = policy;
         if (policy === 'allow_override') state.default_dsh_model = model;
         state.next_dsh_effort = effort;

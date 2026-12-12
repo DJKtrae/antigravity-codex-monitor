@@ -696,7 +696,7 @@
 }
 #model-manual-toggle:hover { text-decoration: underline; }
 #model-manual { display: flex; gap: 6px; min-height: 39px; }
-#model-id {
+#model-id, #claude-fallback {
   flex: 1;
   min-width: 0;
   padding: 6px 9px;
@@ -706,6 +706,7 @@
   background: var(--surface);
   font: 12px var(--sans);
 }
+#claude-fallback { width: 100%; }
 #model-status, #choice-model { overflow-wrap: anywhere; }
 .round-pair + .round-pair {
   padding-top: 20px;

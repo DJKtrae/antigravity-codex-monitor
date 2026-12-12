@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -26,6 +27,13 @@ MAX_EFFORTS = 16
 MAX_BYTES = 64 * 1024
 MAX_CONCURRENT = 4
 ADVANCED_EFFORTS = ("max", "ultra", "persistent")
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CLAUDE_MODEL_ALIASES = (
+    ("ANTHROPIC_MODEL", "default"),
+    ("ANTHROPIC_DEFAULT_OPUS_MODEL", "opus"),
+    ("ANTHROPIC_DEFAULT_SONNET_MODEL", "sonnet"),
+    ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "haiku"),
+)
 
 
 def supported_efforts(item):
@@ -186,6 +194,84 @@ def dsh_models(conversation, cwd=""):
     if result.returncode or len(result.stdout) > MAX_BYTES:
         raise ValueError(localize("模型目录暂不可用"))
     return json.loads(result.stdout)
+
+
+def claude_settings_path():
+    return Path.home() / ".claude" / "settings.json"
+
+
+def _claude_saved(conversation):
+    """Read the panel's saved Claude choice without changing the settings file."""
+    if not conversation:
+        return None, None, None
+    try:
+        routing.identity(conversation)
+        with routing.connection() as db:
+            if db is not None and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='claude_settings'").fetchone():
+                row = db.execute("SELECT model,effort,fallback FROM claude_settings WHERE conversation=?",
+                                 (conversation,)).fetchone()
+                if row:
+                    return tuple(row)
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+    return None, None, None
+
+
+def claude_models(conversation, cwd=""):
+    """Return the deduplicated Claude CLI aliases and the panel's saved choice.
+
+    A missing or malformed ~/.claude/settings.json is a normal first-run state:
+    report it in ``reason`` instead of failing the picker.
+    """
+    settings = None
+    reason = ""
+    try:
+        settings = json.loads(claude_settings_path().read_text(encoding="utf-8"))
+        if not isinstance(settings, dict):
+            settings, reason = None, localize("Claude Code 设置格式无效")
+    except FileNotFoundError:
+        reason = localize("未找到 ~/.claude/settings.json，请先运行 Claude Code 完成配置。")
+    except (OSError, ValueError, UnicodeError) as exc:
+        reason = localize("无法读取 ~/.claude/settings.json：{0}", exc)
+    if reason:
+        # A missing settings file is a first-run state: keep the picker empty and
+        # explain why instead of inventing aliases or failing the request.
+        _, _, saved_fallback = _claude_saved(conversation)
+        return {"models": [], "configured": None, "fallback": saved_fallback or None, "reason": reason}
+    env = settings.get("env") if settings else None
+    env = env if isinstance(env, dict) else {}
+
+    models = []
+    seen = set()
+    for key, role in CLAUDE_MODEL_ALIASES:
+        value = env.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        model = value.strip()
+        if model in seen:
+            continue
+        seen.add(model)
+        models.append({"id": model, "label": f"{model} · {role}", "configured": False,
+                       "efforts": list(CLAUDE_EFFORTS)})
+
+    saved_model, saved_effort, saved_fallback = _claude_saved(conversation)
+    configured = saved_model or (env.get("ANTHROPIC_MODEL")
+                                 if isinstance(env.get("ANTHROPIC_MODEL"), str) else None)
+    configured = configured.strip() if isinstance(configured, str) and configured.strip() else None
+    if configured and configured not in seen:
+        models.append({"id": configured, "label": f"{configured} · panel", "configured": False,
+                       "efforts": list(CLAUDE_EFFORTS)})
+        seen.add(configured)
+    for row in models:
+        row["configured"] = row["id"] == configured
+    fallback = saved_fallback
+    if not isinstance(fallback, str) or not fallback.strip():
+        candidate = env.get("ANTHROPIC_FALLBACK_MODEL")
+        if not isinstance(candidate, str) or not candidate.strip():
+            candidate = settings.get("fallbackModel") if settings else None
+        fallback = candidate.strip() if isinstance(candidate, str) and candidate.strip() else None
+    return {"models": models, "configured": configured, "fallback": fallback}
 
 
 async def project_tier(request, cwd):

@@ -90,6 +90,20 @@ def settings_request(data):
     elif action == "codex_speed":
         invoke(action, conversation, data.get("speed", data.get("codex_speed")),
                _text_field(data, "dispatch_id") or "")
+    elif action in ("claude_model", "claude_effort", "claude_fallback"):
+        if not conversation:
+            raise ValueError(localize("请先选择对话再保存 Claude Code 设置"))
+        settings = {}
+        if action == "claude_model":
+            settings["model"] = _text_field(data, "model", data.get("value"))
+        elif action == "claude_effort":
+            settings["effort"] = _text_field(data, "effort", data.get("value"))
+        else:
+            settings["fallback"] = _text_field(data, "fallback", data.get("value"))
+        dispatch_id = _text_field(data, "dispatch_id") or ""
+        if dispatch_id:
+            settings["dispatch_id"] = dispatch_id
+        routing.save_claude_settings(conversation, **settings)
     elif action in ("codex_model", "dsh_model", "dsh_allow_subagents"):
         settings = {}
         if action != "dsh_allow_subagents":
@@ -132,11 +146,16 @@ async def models(executor, conversation="", cwd=""):
         return await model_catalog.available_models(conversation, cwd)
     if executor == "dsh":
         return {"models": await asyncio.to_thread(model_catalog.dsh_models, conversation, cwd)}
-    raise ValueError(localize("请选择 Codex 或 DSH"))
+    if executor == "claude":
+        return await asyncio.to_thread(model_catalog.claude_models, conversation, cwd)
+    raise ValueError(localize("请选择 Codex、DSH 或 Claude Code"))
 
 
 def configured_model(executor, conversation):
     state = routing.context_state(conversation)
+    if executor == "claude":
+        return {"model": state["default_claude_model"], "effort": state["next_claude_effort"],
+                "fallback": state["claude_fallback"]}
     configured = {"model": state[f"default_{executor}_model"], "policy": state[f"{executor}_model_policy"],
                   "effort": state[f"next_{executor}_effort"]}
     if executor == "codex":

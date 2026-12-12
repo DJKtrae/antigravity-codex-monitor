@@ -24,7 +24,8 @@ ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh", "claude", "agy")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 def now_ms():
@@ -335,6 +336,15 @@ def _ensure_schema(db):
             revision TEXT NOT NULL, issued_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL)""")
         db.execute("CREATE INDEX IF NOT EXISTS deletion_token_expiry ON deletion_tokens(expires_ms)")
         db.execute("PRAGMA user_version=18")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 19:
+        db.execute("""CREATE TABLE IF NOT EXISTS claude_settings (
+            conversation TEXT PRIMARY KEY, model TEXT, effort TEXT, fallback TEXT,
+            updated_ms INTEGER NOT NULL DEFAULT 0)""")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        for name in ("requested_claude_model", "requested_claude_effort", "requested_claude_fallback"):
+            if name not in columns:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {name} TEXT")
+        db.execute("PRAGMA user_version=19")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
@@ -1773,6 +1783,83 @@ def save_dsh_model_settings(conversation, *, policy=None, model=None, effort=Non
     _save_model_settings("dsh", identity(conversation), policy, model, effort, allow_subagents=allow_subagents)
 
 
+def normalize_claude_model(value):
+    # Claude accepts bracketed variants such as deepseek-flash[1m], which the
+    # older Codex/DSH normalizer intentionally rejects.
+    if value is None or isinstance(value, str) and not value.strip():
+        return ""
+    if isinstance(value, str):
+        value = value.strip(" ")
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]+-]{0,127}", value):
+        raise ValueError(localize("Claude 模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-[]+"))
+    return value
+
+
+def normalize_claude_effort(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(localize("无效的思考强度"))
+    value = value.strip(" ")
+    if not value:
+        return ""
+    if value not in CLAUDE_EFFORTS:
+        raise ValueError(localize("Claude 思考强度须为 {0} 之一", "、".join(CLAUDE_EFFORTS)))
+    return value
+
+
+def claude_conversation_settings(db, conversation):
+    if db is None:
+        return None, None, None
+    try:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 19 or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='claude_settings'").fetchone():
+            return None, None, None
+        row = db.execute("SELECT model,effort,fallback FROM claude_settings WHERE conversation=?",
+                         (conversation,)).fetchone()
+    except sqlite3.Error:
+        return None, None, None
+    return tuple(row) if row else (None, None, None)
+
+
+def save_claude_settings(conversation, *, model=None, effort=None, fallback=None, dispatch_id=""):
+    """Persist the conversation's Claude preset and optionally a pending dispatch override."""
+    identity(conversation)
+    model = normalize_claude_model(model) if model is not None else None
+    fallback = normalize_claude_model(fallback) if fallback is not None else None
+    effort = normalize_claude_effort(effort)
+    if model is None and effort is None and fallback is None:
+        return
+    if dispatch_id:
+        identity(dispatch_id)
+    with connection(True) as db:
+        db.execute("""INSERT OR IGNORE INTO claude_settings(conversation,model,effort,fallback,updated_ms)
+                      VALUES (?,NULL,NULL,NULL,?)""", (conversation, now_ms()))
+        if model is not None:
+            db.execute("UPDATE claude_settings SET model=?,updated_ms=? WHERE conversation=?",
+                       (model or None, now_ms(), conversation))
+        if effort is not None:
+            db.execute("UPDATE claude_settings SET effort=?,updated_ms=? WHERE conversation=?",
+                       (effort or None, now_ms(), conversation))
+        if fallback is not None:
+            db.execute("UPDATE claude_settings SET fallback=?,updated_ms=? WHERE conversation=?",
+                       (fallback or None, now_ms(), conversation))
+        if dispatch_id:
+            updates, values = [], []
+            for column, value in (("requested_claude_model", model),
+                                  ("requested_claude_effort", effort),
+                                  ("requested_claude_fallback", fallback)):
+                if value is not None:
+                    updates.append(f"{column}=?")
+                    values.append(value or None)
+            changed = db.execute(f"""UPDATE jobs SET {",".join(updates)}
+                WHERE id=? AND conversation=? AND status='pending'""",
+                (*values, dispatch_id, conversation))
+            if not changed.rowcount:
+                raise ValueError(localize("这笔任务已经派出或不属于当前对话"))
+
+
 def save_new_chat_models(executor, *, policy=None, model=None, effort=None, allow_subagents=None):
     if executor not in ("codex", "dsh"):
         raise ValueError(localize("请选择 Codex 或 DSH"))
@@ -1841,6 +1928,8 @@ def context_with_cli(conversation):
         dsh = db.execute(f"SELECT {dsh_cols} FROM dsh_settings WHERE conversation=?",
                          (conversation,)).fetchone() if version >= 13 else None
         dsh_policy, dsh_model, dsh_effort, dsh_allow_subagents = dsh or ("inherit_only", None, None, 1)
+        claude_model, claude_effort, claude_fallback = claude_conversation_settings(
+            db if version >= 19 else None, conversation) if conversation else (None, None, None)
         if version >= 14:
             # No settings row yet: preview exactly what the first dispatch will snapshot.
             allow_col = ",allow_subagents" if version >= 15 else ",1"
@@ -1880,7 +1969,10 @@ def context_with_cli(conversation):
                             policy = previous[0]
             dsh_model_field = "requested_dsh_model" if version >= 15 else "NULL"
             dsh_sub_field = "requested_dsh_allow_subagents" if version >= 15 else "NULL"
-            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model, {dsh_sub_field} AS requested_dsh_allow_subagents, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
+            claude_model_field = "requested_claude_model" if version >= 19 else "NULL"
+            claude_effort_field = "requested_claude_effort" if version >= 19 else "NULL"
+            claude_fallback_field = "requested_claude_fallback" if version >= 19 else "NULL"
+            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model, {dsh_sub_field} AS requested_dsh_allow_subagents, {claude_model_field} AS requested_claude_model, {claude_effort_field} AS requested_claude_effort, {claude_fallback_field} AS requested_claude_fallback, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
     executors, cli = _availability_with_cli()
     available = [key for key, info in executors.items() if info["available"]]
@@ -1888,6 +1980,8 @@ def context_with_cli(conversation):
     return {**scope, "next_codex_speed": next_speed, "next_codex_effort": next_effort,
             "dsh_model_policy": dsh_policy, "default_dsh_model": dsh_model, "next_dsh_effort": dsh_effort,
             "dsh_allow_subagents": bool(dsh_allow_subagents),
+            "default_claude_model": claude_model, "next_claude_effort": claude_effort,
+            "claude_fallback": claude_fallback,
             "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
             "default_codex_model": default_model, "route_executor": effective_executor(route, available),
             "pending_choice": dict(pending) if pending else None, "executors": executors}, cli
