@@ -78,9 +78,9 @@ mcp = _MCPServer(
 )
 
 
-def _fingerprint(limit, session_id, dispatch_id, context=None, conversation="", *, force_scan=False):
+def _fingerprint(limit, session_id, dispatch_id, context=None, conversation="", *, force_scan=False, agy_quota=None):
     args = (session_id, dispatch_id) if session_id or dispatch_id else ()
-    options = {"force_scan": True} if force_scan else {}
+    options = {"force_scan": True, "agy_quota": agy_quota} if force_scan else {"agy_quota": agy_quota}
     files = (dashboard_server_loader.conversation_fingerprint(conversation, *args, **options) if conversation
              else dashboard_server_loader.compute_fingerprint(*args, **options))
     return hashlib.sha256(json.dumps([limit, session_id, dispatch_id, files, context]).encode("ascii")).hexdigest()
@@ -91,7 +91,9 @@ def _state_limit(limit, conversation):
 
 
 def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, session_id="", dispatch_id="",
-                   fingerprint="", opened_at_ms=None, context=None, conversation="", query="", empty=False, deck_conversation="", preview_history=False) -> dict:
+                   fingerprint="", opened_at_ms=None, context=None, conversation="", query="", empty=False, deck_conversation="", preview_history=False, agy_quota=None) -> dict:
+    if agy_quota is None:
+        agy_quota = dashboard_server_loader.agy_quota_state()
     limit = _state_limit(limit, conversation)
     args = {"include_session_id": session_id, "include_dispatch_id": dispatch_id} if session_id or dispatch_id else {}
     if preview_history:
@@ -101,19 +103,24 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
     if query:
         args["query"] = query
     if empty and not fingerprint:
-        fingerprint = _fingerprint(limit, session_id, dispatch_id, context, conversation)
+        fingerprint = _fingerprint(limit, session_id, dispatch_id, context, conversation, agy_quota=agy_quota)
     state = ({"history_version": 3, "sessions": [], "pending_questions": [],
               "server_time_ms": routing.now_ms(),
-              "codex_quota": dashboard_server_loader.latest_codex_quota()} if empty
+              "codex_quota": dashboard_server_loader.latest_codex_quota(),
+              "agy_quota": agy_quota} if empty
              else dashboard_server_loader.build_state(limit=max(0, min(limit, 200)), **args))
+    if not empty and agy_quota is not None:
+        state["agy_quota"] = agy_quota
     if deck_conversation:
         dashboard_server_loader.add_conversation_tasks(state, deck_conversation, max(0, min(limit, 200)), session_id, dispatch_id, preview_history=preview_history)
     state["supports_history_previews"] = True
     if preview_history and not dispatch_id:
         dashboard_server_loader.history_previews(state, session_id)
     state.update(context or {})
+    state["capabilities"] = monitor_actions.CAPABILITIES
     state["write_sandbox"] = routing.dispatch_sandbox("write")
-    state.update(fingerprint=fingerprint or _fingerprint(limit, session_id, dispatch_id, context, conversation), changed=True)
+    state.update(fingerprint=fingerprint or _fingerprint(limit, session_id, dispatch_id, context, conversation,
+                                                         agy_quota=agy_quota), changed=True)
     if opened_at_ms is not None:
         state["opened_at_ms"] = opened_at_ms
         if session_id:
@@ -181,14 +188,18 @@ def open_codex_monitor(
     dsh_allow_subagents: Annotated[
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
+    agy_model: Annotated[
+        str | None, Field(description="Exact Antigravity model ID for this dispatch. An empty string explicitly uses the CLI default; null inherits the conversation setting.")
+    ] = None,
 ) -> CallToolResult:
     if followup_mode not in ("", "auto", "timer", "event"):
         return _state_error(ValueError("followup_mode must be auto, timer or event"))
     if prompt:
+        extra = {"agy_model": agy_model} if agy_model is not None else {}
         return _route_result(lambda: monitor_actions.invoke("prepare", conversation_id, dispatch_id, prompt, cwd, mode,
                                                      effort, resume_session_id, codex_speed, codex_model,
                                                      followup_mode=followup_mode, dsh_model=dsh_model,
-                                                     dsh_allow_subagents=dsh_allow_subagents),
+                                                     dsh_allow_subagents=dsh_allow_subagents, **extra),
                              conversation_id, cwd=cwd, followup_mode=event_followup.requested_mode(followup_mode))
     if followup_mode:
         try:
@@ -250,11 +261,14 @@ def continue_monitor_dispatch(
     dsh_allow_subagents: Annotated[
         bool | None, Field(description="DSH subagent permission for this dispatch. Null uses the saved setting.")
     ] = None,
+    agy_model: Annotated[
+        str | None, Field(description="Antigravity model override for a continuation. Model changes require a new task.")
+    ] = None,
 ) -> CallToolResult:
     child = dispatch_id or uuid.uuid4().hex
     return _route_result(lambda: monitor_actions.invoke("continue", conversation_id, parent_dispatch_id, child, reply,
         expected_parent_revision=expected_parent_revision, origin=origin, effort=effort, codex_speed=codex_speed,
-        codex_model=codex_model, dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents),
+        codex_model=codex_model, dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents, agy_model=agy_model),
         conversation_id, focus_dispatch_id=child)
 
 
@@ -412,6 +426,7 @@ def get_codex_state(
     ] = False,
     preview_history: Annotated[bool, Field(description="Return lightweight closed history items outside the focused session.")] = False,
     quota: Annotated[str, Field(description="Set to force to scan local Codex quota immediately.")] = "",
+    agy_quota: Annotated[str, Field(description="Set to want or force an Antigravity quota refresh.")] = "",
 ) -> CallToolResult:
     try:
         if refresh_executors:
@@ -431,7 +446,11 @@ def get_codex_state(
             context["supports_history_previews"] = True
         force_scan = quota == "force"
         options = {"force_scan": True} if force_scan else {}
-        fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context, scope, **options)
+        agy_snapshot = dashboard_server_loader.agy_quota_state(
+            force=agy_quota == "force",
+            want=agy_quota == "want" or context.get("route_executor") == "agy")
+        fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context, scope,
+                          agy_quota=agy_snapshot, **options)
         if not force_scan and fp == last_fingerprint:
             payload = {"language": preferred_language(), "changed": False, "fingerprint": fp, "server_time_ms": int(time.time() * 1000)}
             if _payload_size(payload) > MAX_PAYLOAD_BYTES:
@@ -439,7 +458,7 @@ def get_codex_state(
             return CallToolResult(content=[TextContent(type="text", text="unchanged")], structuredContent=payload)
         state = _compact_state(limit=limit, session_id=session_id, dispatch_id=dispatch_id, fingerprint=fp, context=context,
                                conversation=scope, query=query, empty=not cid and not all_history, deck_conversation=deck,
-                               preview_history=preview_history)
+                               preview_history=preview_history, agy_quota=agy_snapshot)
     except Exception as exc:
         return _state_error(exc)
     return CallToolResult(
@@ -940,6 +959,71 @@ async def list_codex_models(
 
 
 @mcp.tool(
+    name="list_agy_models",
+    title="读取 Antigravity 模型目录 / Read Antigravity model catalog",
+    description=(
+        "Panel-UI-only tool (visibility=['app']). Read the local Antigravity CLI model catalog with "
+        "family, variant, and catalog-status metadata. The same bounded cache and parser back GET /api/models."
+    ),
+    meta={"ui": {"visibility": ["model", "app"]}},
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+async def list_agy_models(
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")] = "",
+    cwd: Annotated[str, Field(description="Ignored for CLI identity; accepted for generic query compatibility.")] = "",
+) -> CallToolResult:
+    try:
+        catalog = await monitor_actions.models("agy", conversation_id, cwd)
+        configured = monitor_actions.configured_model("agy", conversation_id)
+        payload = {"models": catalog.get("models", []), "configured": configured,
+                   "catalog_status": catalog.get("catalog_status", "unavailable"),
+                   "reason_code": catalog.get("reason_code")}
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+                              structuredContent=payload)
+    except (ValueError, OSError, sqlite3.Error):
+        message = localize("模型目录暂不可用，可手动输入模型 ID。")
+        return CallToolResult(content=[TextContent(type="text", text=message)],
+                              structuredContent={"models": [], "configured": {"model": None},
+                                                 "catalog_status": "unavailable", "reason_code": "query_failed",
+                                                 "error": message}, isError=True)
+
+
+@mcp.tool(
+    name="save_agy_model_settings",
+    title="确认 Antigravity 模型设置 / Confirm Antigravity model settings",
+    description=(
+        "Panel-UI-only tool (visibility=['app']). Save the conversation's Antigravity default model, or with "
+        "dispatch_id set a one-off override for the pending dispatch. Null with dispatch_id clears the override."
+    ),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+)
+def save_agy_model_settings(
+    conversation_id: Annotated[str, Field(description="Current Antigravity conversation ID that scopes this call.")],
+    model: Annotated[
+        str | None, Field(description="Exact model ID to save. Empty uses the CLI default; null clears a pending override.")
+    ] = None,
+    dispatch_id: Annotated[str, Field(description="Pending dispatch to receive a one-off override. Empty saves the chat setting.")] = "",
+    cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
+) -> CallToolResult:
+    try:
+        if dispatch_id:
+            routing.save_agy_model_settings(conversation_id, model=model, dispatch_id=dispatch_id,
+                                            clear_override=model is None)
+        else:
+            if model is None:
+                raise ValueError(localize("请输入 Antigravity 模型 ID"))
+            routing.save_agy_model_settings(conversation_id, model=model)
+        context = _panel_context(conversation_id, cwd)
+        state = _compact_state(context=context, conversation=conversation_id)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        return CallToolResult(content=[TextContent(type="text", text=str(exc))],
+                              structuredContent={"error": str(exc)}, isError=True)
+    return CallToolResult(content=[TextContent(type="text", text=localize("Antigravity 模型设置已保存"))],
+                          structuredContent=state)
+
+
+@mcp.tool(
     name="set_next_codex_effort",
     title="设置对话 Codex 思考强度 / Set Codex reasoning effort",
     description=(
@@ -1024,9 +1108,13 @@ def confirm_monitor_dispatch(
     conversation_speed: Annotated[
         str | None, Field(description="Optional Codex speed preference to save for this conversation when launching the dispatch.")
     ] = None,
+    agy_model: Annotated[
+        str | None, Field(description="Optional Antigravity model override for this pending dispatch. An empty string uses the CLI default; null inherits the pending or conversation setting.")
+    ] = None,
 ) -> CallToolResult:
+    extra = {"agy_model": agy_model} if agy_model is not None else {}
     return _route_result(lambda: monitor_actions.invoke("confirm", conversation_id, dispatch_id, executor,
-                                                       codex_speed=codex_speed, conversation_speed=conversation_speed),
+                                                       codex_speed=codex_speed, conversation_speed=conversation_speed, **extra),
                          conversation_id, dispatch_id, cwd=cwd)
 
 

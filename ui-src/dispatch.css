@@ -647,6 +647,13 @@
   box-shadow: 0 5px 14px #0002;
 }
 #model-options { scroll-padding: 5px; }
+.model-option-group { display: block; }
+#model-options .model-option-group [role="option"] { white-space: normal; overflow-wrap: anywhere; }
+.model-group-label {
+  display: block; padding: 8px 8px 3px; color: var(--ink-2);
+  font: 650 10px/1.4 var(--sans); letter-spacing: .04em; text-transform: uppercase;
+}
+.model-option-group .model-group-label:not(:first-child) { border-top: 1px solid var(--border); margin-top: 4px; padding-top: 9px; }
 #model-options [role="option"] {
   position: relative;
   display: block;

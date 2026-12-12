@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from functools import lru_cache
 from threading import Lock
 
+import agy_cli
 import dispatch_workspace
 import dsh_control
 import executables
@@ -194,6 +195,15 @@ def dsh_models(conversation, cwd=""):
     if result.returncode or len(result.stdout) > MAX_BYTES:
         raise ValueError(localize("模型目录暂不可用"))
     return json.loads(result.stdout)
+
+
+def agy_models(conversation, cwd=""):
+    """Return the bounded agy catalog envelope.
+
+    ``conversation`` is accepted for interface parity; the CLI identity and
+    cache belong to the local service, not to a browser-supplied project.
+    """
+    return agy_cli.models(conversation)
 
 
 def claude_settings_path():

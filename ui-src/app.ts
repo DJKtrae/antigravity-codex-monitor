@@ -5,12 +5,12 @@ import {
 import { bindShell, language, tr, type Language } from './language';
 import { wireConversationMenu, type DeleteReply, type StopTarget, type Target } from './conversation-menu';
 import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
-import { wireQuota, type CodexQuota } from './quota';
+import { wireQuota, type AgyQuota, type CodexQuota } from './quota';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
 
 const executors = ['codex', 'dsh', 'claude', 'agy'] as const;
 type Executor = typeof executors[number];
-type ModelExecutor = Exclude<Executor, 'agy'>;
+type ModelExecutor = Executor;
 type CodexSpeed = 'inherit' | 'standard' | 'fast';
 type Availability = Record<Executor, { available: boolean; label?: string; reason?: string; version?: string }>;
 type FileSummary = { path: string; kind: string; move_path?: string };
@@ -66,6 +66,8 @@ type Turn = {
   model_display?: string;
   launch_codex_model?: string;
   requested_codex_model?: string;
+  launch_agy_model?: string;
+  requested_agy_model?: string;
   codex_model_source?: "request" | "panel" | "env" | "cli";
   dispatcher_model?: string;
   dispatcher_effort?: string;
@@ -107,7 +109,7 @@ type Session = {
 };
 type HiddenProject = {key: string; name?: string; root?: string; source?: string; hidden_ms?: number};
 type DashboardState = {
-  capabilities?: {dispatch?: boolean; models?: boolean; delete?: boolean};
+  capabilities?: {dispatch?: boolean; models?: boolean; delete?: boolean; agy_models?: boolean; agy_quota?: boolean};
   hidden_projects?: HiddenProject[];
   supports_history_previews?: boolean;
   supports_history_scope?: boolean;
@@ -136,11 +138,13 @@ type DashboardState = {
   default_claude_model?: string | null;
   next_claude_effort?: string | null;
   claude_fallback?: string | null;
-  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; requested_dsh_model?: string | null; requested_dsh_allow_subagents?: boolean | null; requested_claude_model?: string | null; requested_claude_effort?: string | null; requested_claude_fallback?: string | null; codex_speed?: CodexSpeed | null } | null;
+  default_agy_model?: string | null;
+  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; requested_dsh_model?: string | null; requested_dsh_allow_subagents?: boolean | null; requested_claude_model?: string | null; requested_claude_effort?: string | null; requested_claude_fallback?: string | null; requested_agy_model?: string | null; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
   codex_quota?: CodexQuota | null;
+  agy_quota?: AgyQuota | null;
   fingerprint?: string;
   focus_session_id?: string;
   focus_dispatch_id?: string;
@@ -236,6 +240,8 @@ let historyScopeFailed = '';
 let historyScopeBaselineReset = false;
 let refreshExecutors = false;
 let forceQuotaPending = false;
+let forceAgyQuotaPending = false;
+let quotaCardOpen = false;
 let searchTimer = 0;
 type EventPage = { start: number; end: number; events: TurnEvent[] };
 const earlierEvents = new Map<string, EventPage>();
@@ -719,9 +725,10 @@ function wireProjectGovernance(): void {
 function turnModel(turn?: Turn): string {
   if (!turn) return '';
   const actual = turn.model_display || turn.model;
-  const requested = turn.launch_codex_model;
-  if (actual && requested && actual !== requested) return tr("请求 ") + requested + tr(" / 运行记录 ") + actual;
-  return actual || (requested ? tr("请求 ") + requested : '');
+  const requested = turn.launch_agy_model || turn.launch_codex_model;
+  const prefix = turn.launch_agy_model ? tr("指定模型 ") : tr("请求 ");
+  if (actual && requested && actual !== requested) return prefix + requested + tr(" / 运行记录 ") + actual;
+  return actual || (requested ? prefix + requested : '');
 }
 
 function sessionMeta(session: Session): string {
@@ -778,7 +785,8 @@ let paintQuota: ReturnType<typeof wireQuota>;
 let quotaClockOffset: number | undefined;
 
 function updateQuota() {
-  paintQuota?.(state.codex_quota, quotaClockOffset == null ? Date.now() : quotaClockOffset + performance.now());
+  const agy = Object.hasOwn(state, 'agy_quota') ? (state.agy_quota ?? null) : undefined;
+  paintQuota?.(state.codex_quota, agy, quotaClockOffset == null ? Date.now() : quotaClockOffset + performance.now());
 }
 
 function displayTime(): number {
@@ -1539,7 +1547,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     medal.innerHTML = executorIcon(route || undefined);
   }
   const showRoute = bound && !pending && (!!route || (isDshPanel && available.length > 0));
-  toolbarModelExecutor = route === 'dsh' ? 'dsh' : route === 'claude' ? 'claude' : 'codex';
+  toolbarModelExecutor = route === 'dsh' ? 'dsh' : route === 'claude' ? 'claude'
+    : route === 'agy' ? 'agy' : 'codex';
   const modelActions = document.getElementById('empty-model-actions');
   const emptyExecutors = emptyModelExecutors();
   if (modelActions) {
@@ -1549,8 +1558,9 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
       button.hidden = !emptyExecutors.includes(button.dataset.emptyModel as Executor);
     }
   }
+  const agyModels = route !== 'agy' || state.capabilities?.agy_models === true;
   const showModels = modelSettingsEnabled() && bound && !pending && (!modelActions || modelActions.hidden)
-    && route !== 'agy' && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
+    && agyModels && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
   // The model pill now lives outside the route block, so the route control
   // only needs to hide itself when there is no executor row to show.
   control.hidden = !showRoute;
@@ -1577,6 +1587,12 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     claudeChoice.hidden = !modelSettingsEnabled() || !bound || !available.includes('claude');
     claudeChoice.disabled = choiceBusy;
     if (isDshPanel) document.getElementById('choice-claude-settings-label')!.textContent = tr("{0} 模型与思考强度", 'Claude Code');
+  }
+  const agyChoice = document.getElementById('choice-agy-settings') as HTMLButtonElement | null;
+  if (agyChoice) {
+    agyChoice.hidden = !modelSettingsEnabled() || !bound || !available.includes('agy')
+      || state.capabilities?.agy_models !== true;
+    agyChoice.disabled = choiceBusy;
   }
   if (document.getElementById('model-settings-btn')) {
     syncModelSettings(showModels);
@@ -1632,7 +1648,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const cancelPending = document.getElementById('cancel-pending') as HTMLButtonElement;
   cancelPending.hidden = isDshPanel;
   cancelPending.disabled = !waiting || choiceBusy || !!sendingTo || verifying;
-  document.getElementById('defer-dsh-choice')!.hidden = !isDshPanel;
+  const deferButton = document.getElementById('defer-dsh-choice');
+  if (deferButton) deferButton.hidden = !isDshPanel;
   if (!pending) {
     deferredDispatch = '';
     pendingModelDraft = undefined;
@@ -1782,7 +1799,8 @@ async function submitSetting(name: string, args: Record<string, unknown>): Promi
   const conversation = state.conversation_id;
   const epoch = ++stateEpoch;
   const request = ++settingRequest;
-  const modelSetting = defaults || name === 'save_codex_model_settings' || name === 'save_dsh_model_settings';
+  const modelSetting = defaults || name === 'save_codex_model_settings' || name === 'save_dsh_model_settings'
+    || name === 'save_agy_model_settings';
   if (name === 'set_monitor_executor') switchingRoute = {conversation, executor: args.executor as Executor};
   if (modelSetting) modelError = '';
   choiceBusy = true;
@@ -1793,6 +1811,7 @@ async function submitSetting(name: string, args: Record<string, unknown>): Promi
       const actions: Record<string, string> = {
         set_monitor_executor: 'executor', set_codex_dispatch_speed: 'codex_speed',
         save_codex_model_settings: 'codex_model', save_dsh_model_settings: 'dsh_model',
+        save_agy_model_settings: 'agy_model',
       };
       const action = defaults ? (args.executor === 'dsh' ? 'dsh_model' : 'codex_model') : actions[name];
       const fallback = tr("保存失败，请重试");
@@ -3170,7 +3189,11 @@ function startPanelTimers() {
   document.addEventListener?.('visibilitychange', syncPanelVisibility);
   window.addEventListener('pagehide', () => { paneUnloaded = true; syncPanelVisibility(); });
   window.addEventListener('pageshow', () => { paneUnloaded = false; syncPanelVisibility(); });
-  document.getElementById('codex-quota-card')?.addEventListener?.('toggle', scheduleClock);
+  document.getElementById('codex-quota-card')?.addEventListener?.('toggle', () => {
+    quotaCardOpen = !!document.getElementById('codex-quota-card')?.matches?.(':popover-open');
+    if (quotaCardOpen) void pollNow();
+    scheduleClock();
+  });
   if (typeof IntersectionObserver !== 'undefined') {
     if (!isWebMode) {
       paneObserver = new IntersectionObserver(entries => {
@@ -3208,7 +3231,11 @@ async function pollNow(): Promise<void> {
   const requestedSession = pinnedTarget?.sessionId || selectedSid || '';
   let sentRefresh = false;
   let sentForce = false;
+  let sentAgyForce = false;
   let retryForce = false;
+  const wantAgy = quotaCardOpen || state.route_executor === 'agy';
+  sentAgyForce = forceAgyQuotaPending;
+  forceAgyQuotaPending = false;
   try {
     let data: unknown;
     if (isWebMode) {
@@ -3223,6 +3250,8 @@ async function pollNow(): Promise<void> {
       sentForce = forceQuotaPending;
       forceQuotaPending = false;
       if (sentForce) params.set('quota', 'force');
+      if (sentAgyForce) params.set('agy_quota', 'force');
+      else if (wantAgy) params.set('agy_quota', 'want');
       const resp = await fetch('/api/state?' + params, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       data = await resp.json();
@@ -3240,6 +3269,7 @@ async function pollNow(): Promise<void> {
           ...(hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}),
           ...(state.supports_history_previews && selectedSid ? {preview_history:true} : {}),
           ...(sentForce ? {quota: 'force'} : {}),
+          ...(sentAgyForce ? {agy_quota: 'force'} : wantAgy ? {agy_quota: 'want'} : {}),
           last_fingerprint: check ? '' : lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: sentRefresh,
           limit: allHistory ? 15 : 50, include_conversation_tasks: true,
           session_id: requestedSession,
@@ -3299,6 +3329,7 @@ async function pollNow(): Promise<void> {
   } catch {
     if (sentRefresh) refreshExecutors = true;
     if (sentForce) { forceQuotaPending = true; retryForce = true; }
+    if (sentAgyForce) { forceAgyQuotaPending = true; retryForce = true; }
     if (epoch === stateEpoch) {
       setLiveBadge(false, "重连中");
       if (isDshPanel && historyScopePending) {
@@ -3316,7 +3347,7 @@ async function pollNow(): Promise<void> {
     if (pollInFlight === epoch) {
       pollInFlight = null;
       schedulePoll();
-      if (forceQuotaPending && !retryForce) window.setTimeout(() => { void pollNow(); }, 0);
+      if ((forceQuotaPending || forceAgyQuotaPending) && !retryForce) window.setTimeout(() => { void pollNow(); }, 0);
     }
   }
 }
@@ -3498,13 +3529,16 @@ function setModelListOpen(open: boolean, focusIndex?: number): void {
   if (focusIndex !== undefined) modelOptions().at(focusIndex)?.focus();
 }
 
-function syncModelSelection(saved: string): void {
+function syncModelSelection(saved: string, inherit?: boolean): void {
   for (const option of modelOptions()) {
-    option.setAttribute('aria-selected', String(option.dataset.model === saved));
+    const selected = inherit !== undefined
+      ? (inherit ? option.dataset.inherit === '1' : option.dataset.inherit !== '1' && option.dataset.model === saved)
+      : option.dataset.model === saved;
+    option.setAttribute('aria-selected', String(selected));
   }
 }
 
-type ModelEdits = {policy?: NonNullable<DashboardState['codex_model_policy']>; model?: string; effort?: string; fallback?: string; allow_subagents?: boolean};
+type ModelEdits = {policy?: NonNullable<DashboardState['codex_model_policy']>; model?: string; effort?: string; fallback?: string; allow_subagents?: boolean; inherit?: boolean};
 let modelDraft: ModelEdits = {};
 let pendingModelDraft: {dispatchId: string; values: Partial<Record<ModelExecutor, ModelEdits>>} | undefined;
 function pendingEdits(dispatchId: string, executor: ModelExecutor): ModelEdits | undefined {
@@ -3522,6 +3556,15 @@ function emptyModelExecutors(): Executor[] {
 }
 
 function settingsFor(executor: ModelExecutor) {
+  if (executor === 'agy') {
+    const pending = state.pending_choice;
+    const requested = pending?.requested_agy_model;
+    return {policy: 'allow_override' as const,
+      model: requested != null ? requested : (state.default_agy_model || ''),
+      defaultModel: state.default_agy_model || '',
+      effort: '', fallback: '', allow_subagents: true, managed: false, requested,
+      inherit: !!pending && requested == null};
+  }
   if (executor === 'claude') {
     const pending = state.pending_choice;
     const requested = pending?.requested_claude_model;
@@ -3549,6 +3592,18 @@ function settingsFor(executor: ModelExecutor) {
 
 function editedModelSettings() {
   const saved = settingsFor(dialogModelExecutor);
+  if (dialogModelExecutor === 'agy') {
+    const input = document.getElementById('model-id') as HTMLInputElement;
+    const typing = !document.getElementById('model-manual')!.hidden && input.value !== input.defaultValue;
+    const inherit = !typing && (modelDraft.inherit !== undefined ? !!modelDraft.inherit
+      : modelDraft.model === undefined ? !!saved.inherit : false);
+    const model = typing ? input.value.trim() : inherit ? saved.defaultModel || ''
+      : modelDraft.model ?? saved.model ?? '';
+    const configured = catalogModels.find(item => item.configured);
+    const row = model ? catalogModels.find(item => item.model === model) : configured;
+    return {policy: 'allow_override' as const, model, effort: '', fallback: '',
+      allow_subagents: true, row, configured, inherit};
+  }
   const policy = saved.managed ? saved.policy : modelDraft.policy ?? saved.policy;
   const input = document.getElementById('model-id') as HTMLInputElement;
   const typing = !document.getElementById('model-manual')!.hidden && input.value !== input.defaultValue;
@@ -3578,9 +3633,11 @@ function editedModelSettings() {
 
 function editModelSettings(changes: ModelEdits): void {
   const saved = settingsFor(dialogModelExecutor);
+  if (Object.hasOwn(changes, 'model')) delete modelDraft.inherit;
+  if (changes.inherit) delete modelDraft.model;
   Object.assign(modelDraft, changes);
   if (modelDraft.policy === saved.policy) delete modelDraft.policy;
-  if (modelDraft.model === (saved.model || '')) delete modelDraft.model;
+  if (dialogModelExecutor !== 'agy' && modelDraft.model === (saved.model || '')) delete modelDraft.model;
   if (modelDraft.effort === (saved.effort || '')) delete modelDraft.effort;
   if (modelDraft.fallback === (saved.fallback || '')) delete modelDraft.fallback;
   if (modelDraft.allow_subagents === saved.allow_subagents) delete modelDraft.allow_subagents;
@@ -3593,22 +3650,28 @@ function syncModelSettings(available: boolean): void {
   const dialog = document.getElementById('model-settings') as HTMLDialogElement;
   const toolbar = settingsFor(toolbarModelExecutor);
   const claude = toolbarModelExecutor === 'claude';
-  const enabled = claude || toolbar.policy === 'allow_override';
+  const agy = toolbarModelExecutor === 'agy';
+  const enabled = claude || agy || toolbar.policy === 'allow_override';
   const preset = enabled ? toolbar.model || '' : '';
-  const label = preset || (claude ? tr("跟随配置") : enabled ? tr("自定义") : tr("跟随配置"));
+  const label = agy ? (toolbar.inherit ? tr("沿用对话模型") : preset || tr("使用 CLI 默认模型"))
+    : preset || (claude ? tr("跟随配置") : enabled ? tr("自定义") : tr("跟随配置"));
   const effortLabel = toolbar.effort || tr("智能分档");
   trigger.hidden = !available;
   trigger.classList.toggle('has-preset', !!preset);
-  trigger.classList.toggle('follows-config', claude ? !preset : toolbar.policy === 'inherit_only');
+  trigger.classList.toggle('follows-config', claude ? !preset : agy ? !preset && !toolbar.inherit : toolbar.policy === 'inherit_only');
   trigger.classList.toggle('has-effort', !!toolbar.effort);
-  trigger.title = tr("当前对话的 {0} 模型：{1}，思考强度：{2}", executorLabel(toolbarModelExecutor), label, effortLabel);
+  trigger.title = agy ? tr("当前对话的 {0} 模型：{1}", executorLabel(toolbarModelExecutor), label)
+    : tr("当前对话的 {0} 模型：{1}，思考强度：{2}", executorLabel(toolbarModelExecutor), label, effortLabel);
   trigger.setAttribute('aria-label', trigger.title);
   document.getElementById('model-entry-brand')!.textContent = executorLabel(toolbarModelExecutor) + ' ';
   document.getElementById('model-entry-value')!.textContent = label;
-  document.getElementById('model-entry-effort')!.textContent = effortLabel;
+  const toolbarEffort = document.getElementById('model-entry-effort')!;
+  toolbarEffort.textContent = effortLabel;
+  toolbarEffort.hidden = agy;
   if (!dialog.open) return;
   const fromChoice = dialog.dataset.pending;
-  const valid = modelSettingsEnabled() && (fromChoice ? fromChoice === state.pending_choice?.dispatch_id && state.executors?.[dialogModelExecutor].available
+  const agyAllowed = dialogModelExecutor !== 'agy' || state.capabilities?.agy_models === true;
+  const valid = modelSettingsEnabled() && agyAllowed && (fromChoice ? fromChoice === state.pending_choice?.dispatch_id && state.executors?.[dialogModelExecutor].available
     : dialog.dataset.empty === 'true' ? emptyModelExecutors().includes(dialogModelExecutor)
     : available && dialogModelExecutor === toolbarModelExecutor);
   if (!valid || dialog.dataset.conversation !== (state.conversation_id || '')) { dialog.close(); return; }
@@ -3616,9 +3679,12 @@ function syncModelSettings(available: boolean): void {
   const edit = editedModelSettings();
   const singleDispatch = isDshPanel && !!fromChoice;
   const claudeDialog = dialogModelExecutor === 'claude';
-  document.getElementById('model-title')!.textContent = state.new_chat_defaults
+  const agyDialog = dialogModelExecutor === 'agy';
+  document.getElementById('model-title')!.textContent = agyDialog ? tr("Antigravity 模型") : state.new_chat_defaults
     ? tr("新对话的 {0} 默认模型", executorLabel(dialogModelExecutor)) : tr("{0} 模型", executorLabel(dialogModelExecutor));
-  document.getElementById('model-preset-label')!.textContent = saved.requested ? tr("本单指定模型") : tr("默认模型");
+  const requested = saved.requested;
+  document.getElementById('model-preset-label')!.textContent = (agyDialog ? requested != null : !!requested)
+    ? tr("本单指定模型") : tr("默认模型");
   for (const id of ['model-preset-label', 'effort-title', 'next-effort', 'dsh-subagent-title']) {
     const field = document.getElementById(id);
     if (field) field.title = saved.requested || singleDispatch ? tr("仅本单生效")
@@ -3633,9 +3699,9 @@ function syncModelSettings(available: boolean): void {
     const subState = document.getElementById('dsh-subagent-state');
     if (subState) subState.textContent = edit.allow_subagents ? tr("开") : tr("关");
   }
-  const custom = claudeDialog || edit.policy === 'allow_override';
+  const custom = agyDialog || claudeDialog || edit.policy === 'allow_override';
   const policyGroup = document.getElementById('model-policy');
-  if (policyGroup) policyGroup.hidden = claudeDialog;
+  if (policyGroup) policyGroup.hidden = claudeDialog || agyDialog;
   for (const button of dialog.querySelectorAll<HTMLButtonElement>('[data-model-policy]')) {
     button.setAttribute('aria-pressed', String(button.dataset.modelPolicy === edit.policy));
     button.disabled = !!saved.managed || !!saved.requested || singleDispatch || choiceBusy;
@@ -3643,9 +3709,11 @@ function syncModelSettings(available: boolean): void {
   }
   document.getElementById('model-managed')!.hidden = !saved.managed;
   const manualToggle = document.getElementById('model-manual-toggle') as HTMLButtonElement;
-  manualToggle.hidden = !custom || (!!saved.requested && !claudeDialog);
+  manualToggle.hidden = agyDialog ? false : !custom || (!!saved.requested && !claudeDialog);
   manualToggle.disabled = choiceBusy;
   (document.getElementById('model-id') as HTMLInputElement).disabled = choiceBusy;
+  const effortSection = document.getElementById('effort-picker');
+  if (effortSection) effortSection.hidden = agyDialog;
   const fallbackSection = document.getElementById('claude-fallback-section');
   if (fallbackSection) fallbackSection.hidden = !claudeDialog;
   const fallbackInput = document.getElementById('claude-fallback') as HTMLInputElement | null;
@@ -3660,7 +3728,7 @@ function syncModelSettings(available: boolean): void {
     setModelListOpen(false);
     toggleManualModel(false);
   }
-  syncModelSelection(edit.model);
+  syncModelSelection(edit.model, agyDialog ? edit.inherit : undefined);
   const status = document.getElementById('model-status')!;
   (document.getElementById('model-confirm') as HTMLButtonElement).disabled = choiceBusy;
   status.textContent = choiceBusy ? tr("正在保存…") : modelError;
@@ -3672,7 +3740,8 @@ function syncModelSettings(available: boolean): void {
   }
 }
 
-type CatalogModel = {model: string; label?: string; efforts?: string[]; configured?: boolean};
+type CatalogModel = {id?: string; model: string; label?: string; efforts?: string[]; configured?: boolean;
+  family?: string; familyLabel?: string; variant?: string | null; inherit?: boolean};
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const demoCatalog: Record<ModelExecutor, CatalogModel[]> = {
   codex: [{model: 'gpt-6.2-astra', efforts: ['low', 'medium', 'high', 'xhigh'], configured: true}],
@@ -3681,14 +3750,37 @@ const demoCatalog: Record<ModelExecutor, CatalogModel[]> = {
     {model: 'deepseek/deepseek-reasoner', efforts: ['medium', 'high']},
   ],
   claude: [{model: 'deepseek-flash[1m]', efforts: CLAUDE_EFFORTS, configured: true}],
+  agy: [
+    {id: 'gemini-4-neon-high', model: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)',
+     family: 'gemini-4-neon', familyLabel: 'Gemini 4 Neon', variant: 'high', efforts: [], configured: true},
+    {id: 'gemini-4-neon-xhigh', model: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)',
+     family: 'gemini-4-neon', familyLabel: 'Gemini 4 Neon', variant: 'xhigh', efforts: []},
+    {id: 'claude-opus-5-5-low', model: 'claude-opus-5-5-low', label: 'Claude Opus 5.5 (Low)',
+     family: 'claude-opus-5-5', familyLabel: 'Claude Opus 5.5', variant: 'low', efforts: []},
+  ],
+};
+const AGY_VARIANT_LABELS: Record<string, string> = {
+  none: "None（无）", low: "Low（低）", medium: "Medium（中）", high: "High（高）",
+  xhigh: "XHigh（极高）", max: "Max（最高）",
 };
 let catalogModels: CatalogModel[] = [];
 let unlistedConfiguredModel = '';
 function syncEffortOptions(): void {
-  const {policy, model, effort, row, configured} = editedModelSettings();
+  const {policy, model, effort, row, configured, inherit} = editedModelSettings();
+  const picker = document.getElementById('model-picker-btn') as HTMLButtonElement;
+  if (dialogModelExecutor === 'agy') {
+    picker.disabled = choiceBusy;
+    picker.setAttribute('aria-disabled', String(picker.disabled));
+    document.getElementById('model-picker-value')!.textContent = inherit ? tr("沿用对话模型")
+      : model ? (catalogModels.find(item => item.model === model)?.label || model) : tr("使用 CLI 默认模型");
+    const effortTrigger = document.getElementById('next-effort') as HTMLButtonElement | null;
+    if (effortTrigger) effortTrigger.disabled = true;
+    document.getElementById('effort-value')!.textContent = tr("智能分档");
+    document.getElementById('effort-model')!.textContent = '';
+    return;
+  }
   const enabled = policy === 'allow_override';
   const preset = enabled && model;
-  const picker = document.getElementById('model-picker-btn') as HTMLButtonElement;
   const requested = settingsFor(dialogModelExecutor).requested;
   picker.disabled = !!requested || !enabled || choiceBusy || !catalogModels.length;
   picker.setAttribute('aria-disabled', String(picker.disabled));
@@ -3720,25 +3812,81 @@ function syncEffortOptions(): void {
 
 function appendModelOptions(models: CatalogModel[]): void {
   const options = document.getElementById('model-options')!;
-  for (const row of models) {
+  const synthetic = (label: string, inherit: boolean) => {
     const option = document.createElement('button');
     option.type = 'button';
     option.tabIndex = -1;
     option.setAttribute('role', 'option');
-    option.dataset.model = row.model;
-    option.textContent = row.label || row.model;
-    option.title = row.model;
+    option.dataset.model = '';
+    if (inherit) option.dataset.inherit = '1';
+    option.textContent = label;
+    option.title = label;
     options.append(option);
+  };
+  if (dialogModelExecutor === 'agy') {
+    const settingsDialog = document.getElementById('model-settings') as HTMLDialogElement | null;
+    if (settingsDialog?.dataset.pending) synthetic(tr("沿用对话模型"), true);
+    synthetic(tr("使用 CLI 默认模型"), false);
+    const families: string[] = [];
+    const grouped = new Map<string, CatalogModel[]>();
+    for (const row of models) {
+      const family = row.family || row.model;
+      if (!grouped.has(family)) {
+        grouped.set(family, []);
+        families.push(family);
+      }
+      grouped.get(family)!.push(row);
+    }
+    for (const family of families) {
+      const rows = grouped.get(family)!;
+      const label = rows[0].familyLabel || family;
+      const group = document.createElement('div');
+      group.setAttribute('role', 'group');
+      group.setAttribute('aria-label', label);
+      group.className = 'model-option-group';
+      const heading = document.createElement('span');
+      heading.className = 'model-group-label';
+      heading.setAttribute('aria-hidden', 'true');
+      heading.textContent = label;
+      group.append(heading);
+      for (const row of rows) {
+        const option = document.createElement('button');
+        option.type = 'button';
+        option.tabIndex = -1;
+        option.setAttribute('role', 'option');
+        option.dataset.model = row.model;
+        const variant = row.variant ? tr(AGY_VARIANT_LABELS[row.variant] || row.variant) : '';
+        option.textContent = variant || row.label || row.model;
+        option.title = row.model;
+        option.setAttribute('aria-label', variant ? `${label} ${variant}` : (row.label || row.model));
+        group.append(option);
+      }
+      options.append(group);
+    }
+  } else {
+    for (const row of models) {
+      const option = document.createElement('button');
+      option.type = 'button';
+      option.tabIndex = -1;
+      option.setAttribute('role', 'option');
+      option.dataset.model = row.model;
+      option.textContent = row.label || row.model;
+      option.title = row.model;
+      options.append(option);
+    }
   }
-  syncModelSelection(editedModelSettings().model);
+  const edit = editedModelSettings();
+  syncModelSelection(edit.model, dialogModelExecutor === 'agy' ? edit.inherit : undefined);
 }
 
 function toggleManualModel(open: boolean): void {
   const form = document.getElementById('model-manual')!;
   if (open && form.hidden) {
     const input = document.getElementById('model-id') as HTMLInputElement;
-    input.defaultValue = input.value = editedModelSettings().model;
-    input.placeholder = input.value ? tr("留空可清除默认模型") : tr("输入模型 ID");
+    const current = editedModelSettings();
+    input.defaultValue = input.value = dialogModelExecutor === 'agy' && current.inherit ? '' : current.model;
+    input.placeholder = dialogModelExecutor === 'agy' ? tr("输入模型 ID")
+      : input.value ? tr("留空可清除默认模型") : tr("输入模型 ID");
     input.setAttribute('aria-invalid', 'false');
   }
   form.hidden = !open;
@@ -3763,10 +3911,14 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   try {
     const cwd = state.pending_choice?.cwd || (isDshPanel ? state.catalog_cwd : conversation === hostConversation ? hostCatalogCwd : '');
     const apiCatalog = dialogModelExecutor === 'claude' || (isDshPanel && !demoMode);
-    const reply = !demoMode && app && !apiCatalog ? await app.callServerTool({name: dialogModelExecutor === 'dsh' ? 'list_dsh_models' : 'list_codex_models',
+    const toolName = dialogModelExecutor === 'dsh' ? 'list_dsh_models'
+      : dialogModelExecutor === 'agy' ? 'list_agy_models' : 'list_codex_models';
+    const reply = !demoMode && app && !apiCatalog ? await app.callServerTool({name: toolName,
       arguments: {conversation_id: conversation || '', ...(cwd ? {cwd} : {})}}) : undefined;
     if (!current()) return;
-    type ModelCatalog = {models?: unknown; configured?: string | {unlistedConfiguredModel?: string}; unlistedConfiguredModel?: string; fallback?: string | null; reason?: string};
+    type ModelCatalog = {models?: unknown; configured?: string | {model?: string | null; requested_model?: string | null; unlistedConfiguredModel?: string};
+      unlistedConfiguredModel?: string; fallback?: string | null; reason?: string;
+      catalog_status?: string; reason_code?: string | null};
     const params = new URLSearchParams({executor: dialogModelExecutor});
     if (conversation) params.set('conversation_id', conversation);
     if (cwd) params.set('cwd', cwd);
@@ -3777,10 +3929,12 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
     const models = demoMode ? demoCatalog[dialogModelExecutor] : catalog?.models;
     const rows = Array.isArray(models) ? models.map(row => row && typeof row.id === 'string' && !row.model
       ? {...row, model: row.id} : row).filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
-    if (typeof catalog?.configured === 'string') {
-      const configured = rows.find(row => row.model === catalog.configured);
+    const configuredModel = typeof catalog?.configured === 'string' ? catalog.configured
+      : catalog?.configured && typeof catalog.configured === 'object' ? catalog.configured.model : undefined;
+    if (typeof configuredModel === 'string') {
+      const configured = rows.find(row => row.model === configuredModel);
       if (configured) configured.configured = true;
-      else if (dialogModelExecutor === 'codex') unlistedConfiguredModel = catalog.configured;
+      else if (dialogModelExecutor === 'codex') unlistedConfiguredModel = configuredModel;
     }
     if (dialogModelExecutor === 'claude' && typeof catalog?.fallback === 'string' && !state.claude_fallback) {
       state.claude_fallback = catalog.fallback;
@@ -3796,11 +3950,20 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
       unlistedConfiguredModel = unlisted;
       syncEffortOptions();
     }
-    if (reply?.isError) throw new Error(tr("模型目录暂不可用"));
+    if (reply?.isError && dialogModelExecutor !== 'agy') throw new Error(tr("模型目录暂不可用"));
     if (!rows.length && dialogModelExecutor === 'claude') {
       status.textContent = typeof catalog?.reason === 'string' && catalog.reason ? catalog.reason : tr("模型目录暂不可用");
       catalogModels = [];
       syncEffortOptions();
+      toggleManualModel(true);
+      return;
+    }
+    if (!rows.length && dialogModelExecutor === 'agy') {
+      catalogModels = [];
+      status.textContent = catalog?.catalog_status === 'unavailable'
+        ? tr("目录暂不可用，可手动输入模型 ID") : tr("模型目录不完整");
+      syncEffortOptions();
+      appendModelOptions([]);
       toggleManualModel(true);
       return;
     }
@@ -3821,9 +3984,26 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
     catalogModels = rows;
     syncEffortOptions();
     appendModelOptions(rows);
-    status.textContent = '';
+    if (dialogModelExecutor === 'agy') {
+      const selected = editedModelSettings();
+      const missing = !selected.inherit && !!selected.model && !rows.some(row => row.model === selected.model);
+      status.textContent = catalog?.catalog_status === 'partial' ? tr("模型目录不完整")
+        : catalog?.catalog_status === 'stale' || catalog?.catalog_status === 'unavailable'
+          ? tr("目录暂不可用，可手动输入模型 ID")
+          : missing ? tr("当前目录未列出此模型") : '';
+    } else {
+      status.textContent = '';
+    }
   } catch (error) {
     if (!current()) return;
+    if (dialogModelExecutor === 'agy') {
+      catalogModels = [];
+      status.textContent = tr("目录暂不可用，可手动输入模型 ID");
+      syncEffortOptions();
+      appendModelOptions([]);
+      toggleManualModel(true);
+      return;
+    }
     status.textContent = isDshPanel && error instanceof Error ? error.message : tr("模型目录暂不可用");
     if (!settingsFor(dialogModelExecutor).requested && editedModelSettings().policy === 'allow_override') toggleManualModel(true);
   }
@@ -3889,7 +4069,9 @@ function wireModelSettings(): void {
   window.addEventListener('resize', alignMenus);
   settingsBody.addEventListener('scroll', alignMenus);
   const openSettings = (executor: ModelExecutor, pending = '', empty = false) => {
-    if (!modelSettingsEnabled() || choiceBusy || (empty ? !emptyModelExecutors().includes(executor) : !state.conversation_id)) return;
+    if (!modelSettingsEnabled() || choiceBusy
+        || (executor === 'agy' && state.capabilities?.agy_models !== true)
+        || (empty ? !emptyModelExecutors().includes(executor) : !state.conversation_id)) return;
     dialog.dataset.empty = String(empty);
     dialogModelExecutor = executor;
     dialog.dataset.executor = executor;
@@ -3919,6 +4101,8 @@ function wireModelSettings(): void {
   if (dshChoice) dshChoice.onclick = () => openSettings('dsh', state.pending_choice?.dispatch_id);
   const claudeChoice = document.getElementById('choice-claude-settings');
   if (claudeChoice) claudeChoice.onclick = () => openSettings('claude', state.pending_choice?.dispatch_id);
+  const agyChoice = document.getElementById('choice-agy-settings');
+  if (agyChoice) agyChoice.onclick = () => openSettings('agy', state.pending_choice?.dispatch_id);
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
     catalogRequest++;
@@ -3934,7 +4118,9 @@ function wireModelSettings(): void {
   });
   const openList = (fromEnd = false) => {
     if (choiceBusy) return;
-    const selected = modelOptions().findIndex(option => option.dataset.model === editedModelSettings().model);
+    const edit = editedModelSettings();
+    const selected = modelOptions().findIndex(option => dialogModelExecutor === 'agy' && edit.inherit
+      ? option.dataset.inherit === '1' : option.dataset.model === edit.model);
     setModelListOpen(true, selected >= 0 ? selected : fromEnd ? -1 : 0);
   };
   pickerButton.onclick = () => { if (list.hidden) openList(); else setModelListOpen(false); };
@@ -3967,7 +4153,15 @@ function wireModelSettings(): void {
   };
   list.addEventListener('click', event => {
     const option = (event.target as Element).closest<HTMLButtonElement>('[role="option"]');
-    if (option?.dataset.model !== undefined) selectModel(option.dataset.model);
+    if (!option) return;
+    if (option.dataset.inherit === '1') {
+      if (choiceBusy) return;
+      setModelListOpen(false);
+      pickerButton.focus();
+      editModelSettings({inherit: true});
+      return;
+    }
+    if (option.dataset.model !== undefined) selectModel(option.dataset.model);
   });
   const closeListOutside = (event: Event) => {
     if (!list.hidden && !picker.contains(event.target as Node)) setModelListOpen(false);
@@ -4029,6 +4223,30 @@ function wireModelSettings(): void {
     }
     input.setAttribute('aria-invalid', 'false');
     const {policy, model, effort, fallback, allow_subagents} = editedModelSettings();
+    if (dialogModelExecutor === 'agy' && !demoMode) {
+      const saved = settingsFor('agy');
+      const edit = editedModelSettings();
+      const dispatchId = dialog.dataset.pending || '';
+      const value = edit.inherit ? null : edit.model;
+      const changed = dispatchId ? value !== (saved.requested ?? null)
+        : (value || '') !== (saved.defaultModel || '');
+      if (changed) {
+        const args: Record<string, unknown> = {model: value};
+        if (dispatchId) args.dispatch_id = dispatchId;
+        const ok = await submitSetting('save_agy_model_settings', args);
+        if (!ok) return;
+      }
+      if (dispatchId && state.pending_choice?.dispatch_id === dispatchId) {
+        state.pending_choice.requested_agy_model = value;
+      } else if (!dispatchId) {
+        state.default_agy_model = (value as string) || null;
+      }
+      if (dialog.open) dialog.close();
+      lastFingerprint = '';
+      render();
+      if (isDshPanel) void pollNow();
+      return;
+    }
     if (dialogModelExecutor === 'claude' && !demoMode) {
       const saved = settingsFor('claude');
       const draft = modelDraft;
@@ -4094,6 +4312,14 @@ function wireModelSettings(): void {
         if (policy === 'allow_override') state.default_dsh_model = model;
         state.next_dsh_effort = effort;
         state.dsh_allow_subagents = allow_subagents;
+      } else if (dialogModelExecutor === 'agy') {
+        const edit = editedModelSettings();
+        const dispatchId = dialog.dataset.pending || '';
+        if (dispatchId && state.pending_choice?.dispatch_id === dispatchId) {
+          state.pending_choice.requested_agy_model = edit.inherit ? null : edit.model;
+        } else {
+          state.default_agy_model = edit.model || null;
+        }
       } else {
         state.codex_model_policy = policy;
         if (policy === 'allow_override') state.default_codex_model = model;
@@ -4651,7 +4877,8 @@ function wireControls(): void {
       render();
     };
     dialog.oncancel = (event) => { event.preventDefault(); later(); };
-    document.getElementById('defer-dsh-choice')!.onclick = later;
+    const defer = document.getElementById('defer-dsh-choice');
+    if (defer) defer.onclick = later;
     document.getElementById('cancel-pending')!.onclick = () => {
       if (state.pending_choice) void submitSetting('cancel_pending_dispatch', {dispatch_id: state.pending_choice.dispatch_id});
     };
@@ -4861,7 +5088,10 @@ async function boot(): Promise<void> {
   const params = pageParams;
   demoMode = params.get('demo') === '1';
   wireLanguage();
-  paintQuota = wireQuota();
+  paintQuota = wireQuota(() => {
+    forceAgyQuotaPending = true;
+    if (demoMode) render(); else void pollNow();
+  });
   wireControls();
   if (isDshPanel) {
     document.documentElement.dataset.dshPanel = 'true';

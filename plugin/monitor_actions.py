@@ -8,7 +8,8 @@ import model_catalog
 import routing
 
 
-CAPABILITIES = {"dispatch": True, "models": True, "delete": True}
+CAPABILITIES = {"dispatch": True, "models": True, "delete": True,
+                "agy_models": True, "agy_quota": True}
 
 
 def invoke(action, conversation, *args, **kwargs):
@@ -24,6 +25,7 @@ def invoke(action, conversation, *args, **kwargs):
         "codex_model": routing.save_model_settings,
         "dsh_model": routing.save_dsh_model_settings,
         "dsh_allow_subagents": routing.save_dsh_model_settings,
+        "agy_model": routing.save_agy_model_settings,
     }.get(action)
     if handler is None:
         raise ValueError(localize("无效的派单设置动作"))
@@ -31,32 +33,46 @@ def invoke(action, conversation, *args, **kwargs):
 
 
 def confirm(conversation, dispatch_id, executor, *, prompt=None, cwd="", mode="write", effort="medium",
-            codex_speed=None, conversation_speed=None, model=None, dsh_model=None, dsh_allow_subagents=None):
+            codex_speed=None, conversation_speed=None, model=None, dsh_model=None, dsh_allow_subagents=None,
+            agy_model=routing._UNSET):
     if executor not in routing.EXECUTORS:
         raise ValueError(localize("请选择 Codex、DSH、Claude Code 或 Antigravity"))
     if codex_speed is not None and (executor != "codex" or codex_speed not in routing.CODEX_SPEEDS):
         raise ValueError(localize("请仅为这笔 Codex 派单选择随配置、标准或 Fast"))
     routing.identity(dispatch_id)
+    # For confirmation, null means "no new override": keep any value already
+    # stored on the pending dispatch. Clearing is the settings action's job.
+    agy_supplied = agy_model is not routing._UNSET and agy_model is not None
     if prompt is not None:
         model = routing.normalize_model(model)
         dsh_model = routing.normalize_model(dsh_model)
+        if agy_supplied:
+            agy_model = routing.normalize_agy_model(agy_model)
         routing.normalize_bool_flag(dsh_allow_subagents)
         if (model and executor != "codex") or (dsh_model and executor != "dsh"):
             raise ValueError("The model override must match the selected executor")
+        if agy_supplied and agy_model is not None and executor != "agy":
+            raise ValueError("The model override must match the selected executor")
+        if agy_supplied and agy_model is not None and (model or dsh_model):
+            raise ValueError(localize("单次派单不能同时指定多个执行器模型"))
         if effort and effort not in routing.EFFORTS and not (
                 executor == "dsh" and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", effort)):
             raise ValueError(localize("无效的推理档位"))
         initial_effort = effort if effort in routing.EFFORTS else "medium"
         receipt = routing.prepare(conversation, dispatch_id, prompt, cwd, mode, initial_effort, codex_speed=codex_speed,
                                   codex_model=model, followup_mode="timer", dsh_model=dsh_model,
-                                  dsh_allow_subagents=dsh_allow_subagents, defer_start=True)
+                                  dsh_allow_subagents=dsh_allow_subagents,
+                                  agy_model=agy_model if agy_supplied else routing._UNSET,
+                                  defer_start=True)
         if receipt["status"] != "pending":
             return receipt
         return routing.choose(conversation, executor, dispatch_id, codex_speed=codex_speed,
                               replay_existing=True, effort=effort, model=model, dsh_model=dsh_model,
-                              dsh_allow_subagents=dsh_allow_subagents)
+                              dsh_allow_subagents=dsh_allow_subagents,
+                              agy_model=agy_model if agy_supplied else routing._UNSET)
     return routing.choose(conversation, executor, dispatch_id, codex_speed=codex_speed,
-                          conversation_speed=conversation_speed)
+                          conversation_speed=conversation_speed,
+                          agy_model=agy_model if agy_supplied else routing._UNSET)
 
 
 def _text_field(data, name, default=None):
@@ -70,11 +86,12 @@ def confirm_request(data):
     prompt = _text_field(data, "prompt")
     if prompt is None:
         raise ValueError("prompt must be a string")
+    extra = {"agy_model": data["agy_model"]} if "agy_model" in data else {}
     return invoke("confirm", data.get("conversation_id"), data.get("dispatch_id"), data.get("executor"),
                   prompt=prompt, cwd=_text_field(data, "cwd") or "", mode=_text_field(data, "mode", "write"),
                   effort=_text_field(data, "effort", "medium"), codex_speed=data.get("codex_speed"),
                   model=data.get("model"), dsh_model=data.get("dsh_model"),
-                  dsh_allow_subagents=data.get("dsh_allow_subagents"))
+                  dsh_allow_subagents=data.get("dsh_allow_subagents"), **extra)
 
 
 def settings_request(data):
@@ -104,6 +121,22 @@ def settings_request(data):
         if dispatch_id:
             settings["dispatch_id"] = dispatch_id
         routing.save_claude_settings(conversation, **settings)
+    elif action == "agy_model":
+        if not conversation:
+            raise ValueError(localize("请先选择对话再保存 Antigravity 设置"))
+        if "model" not in data:
+            raise ValueError(localize("请输入 Antigravity 模型 ID"))
+        model = _text_field(data, "model")
+        dispatch_id = _text_field(data, "dispatch_id") or ""
+        if dispatch_id:
+            if model is None:
+                routing.save_agy_model_settings(conversation, dispatch_id=dispatch_id, clear_override=True)
+            else:
+                routing.save_agy_model_settings(conversation, model=model, dispatch_id=dispatch_id)
+        else:
+            if model is None:
+                raise ValueError(localize("请输入 Antigravity 模型 ID"))
+            routing.save_agy_model_settings(conversation, model=model)
     elif action in ("codex_model", "dsh_model", "dsh_allow_subagents"):
         settings = {}
         if action != "dsh_allow_subagents":
@@ -148,7 +181,9 @@ async def models(executor, conversation="", cwd=""):
         return {"models": await asyncio.to_thread(model_catalog.dsh_models, conversation, cwd)}
     if executor == "claude":
         return await asyncio.to_thread(model_catalog.claude_models, conversation, cwd)
-    raise ValueError(localize("请选择 Codex、DSH 或 Claude Code"))
+    if executor == "agy":
+        return await asyncio.to_thread(model_catalog.agy_models, conversation, cwd)
+    raise ValueError(localize("请选择 Codex、DSH、Claude Code 或 Antigravity"))
 
 
 def configured_model(executor, conversation):
@@ -156,6 +191,10 @@ def configured_model(executor, conversation):
     if executor == "claude":
         return {"model": state["default_claude_model"], "effort": state["next_claude_effort"],
                 "fallback": state["claude_fallback"]}
+    if executor == "agy":
+        pending = state.get("pending_choice") or {}
+        return {"model": state["default_agy_model"],
+                "requested_model": pending.get("requested_agy_model")}
     configured = {"model": state[f"default_{executor}_model"], "policy": state[f"{executor}_model_policy"],
                   "effort": state[f"next_{executor}_effort"]}
     if executor == "codex":

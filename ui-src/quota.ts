@@ -15,6 +15,23 @@ export type CodexQuota = {
   age_ms?: number;
 };
 
+export type AgyQuotaWindow = {
+  remaining_percent: number | null;
+  window_minutes?: number | null;
+  resets_at_ms: number | null;
+};
+
+export type AgyQuota = {
+  status: 'idle' | 'loading' | 'fresh' | 'partial' | 'stale' | 'unavailable';
+  refreshing?: boolean;
+  updated_ms: number | null;
+  reason_code?: string | null;
+  groups?: {
+    gemini?: {five_hour?: AgyQuotaWindow | null; weekly?: AgyQuotaWindow | null};
+    claude_gpt?: {five_hour?: AgyQuotaWindow | null; weekly?: AgyQuotaWindow | null};
+  };
+};
+
 function countdown(ms: number): string {
   const seconds = Math.ceil(ms / 1000);
   const minutes = Math.floor(seconds / 60);
@@ -39,7 +56,10 @@ function windowName(minutes: number | null | undefined, index: number, detailed 
   return tr("{0}分钟", minutes);
 }
 
-export function wireQuota() {
+const AGY_WINDOW_NAMES: Record<string, string> = {five_hour: "5 小时窗口", weekly: "每周窗口"};
+const AGY_GROUP_NAMES: Record<string, string> = {gemini: "Gemini 模型", claude_gpt: "Claude 与 GPT 模型"};
+
+export function wireQuota(refreshAgy?: () => void) {
   const button = document.querySelector<HTMLButtonElement>('#codex-quota-btn');
   const card = document.querySelector<HTMLElement>('#codex-quota-card');
   if (!button || !card) return;
@@ -48,8 +68,23 @@ export function wireQuota() {
   const empty = card.querySelector<HTMLElement>('.quota-empty')!;
   const updated = card.querySelector<HTMLTimeElement>('.quota-updated')!;
   const source = updated.parentElement!;
-  const windows = Array.from(card.querySelectorAll<HTMLElement>('.quota-window'), row => ({
+  const codexSection = card.querySelector<HTMLElement>('#codex-quota-section')!;
+  const agySection = card.querySelector<HTMLElement>('#agy-quota-section')!;
+  const agyStatus = card.querySelector<HTMLElement>('#agy-quota-status')!;
+  const agyUpdated = card.querySelector<HTMLTimeElement>('.agy-quota-updated')!;
+  const agyGroupNodes = Array.from(card.querySelectorAll<HTMLElement>('[data-agy-group]'));
+  const windows = Array.from(codexSection.querySelectorAll<HTMLElement>('.quota-window'), row => ({
     row, value: row.querySelector<HTMLElement>('.quota-value')!,
+    name: row.querySelector<HTMLElement>('strong')!,
+    meter: row.querySelector<HTMLMeterElement>('meter')!,
+    reset: row.querySelector<HTMLElement>('.quota-reset')!,
+    time: row.querySelector<HTMLTimeElement>('time')!,
+  }));
+  const agyRows = agyGroupNodes.map(row => ({
+    row,
+    group: row.dataset.agyGroup || '',
+    window: row.dataset.agyWindow || '',
+    value: row.querySelector<HTMLElement>('.quota-value')!,
     name: row.querySelector<HTMLElement>('strong')!,
     meter: row.querySelector<HTMLMeterElement>('meter')!,
     reset: row.querySelector<HTMLElement>('.quota-reset')!,
@@ -80,6 +115,7 @@ export function wireQuota() {
   let date = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' });
   let previousPill = '';
   let lastQuota: CodexQuota | null = null;
+  let lastAgy: AgyQuota | null | undefined;
   let lastNow = Date.now();
   let lastNowAt = performance.now();
 
@@ -115,6 +151,7 @@ export function wireQuota() {
       updated.title = date.format(quota.updated_ms);
     }
     source.hidden = !quota;
+    codexSection.hidden = !quota;
     windows.forEach(({ row, name, value, meter, reset, time }, i) => {
       const detail = details[i];
       row.hidden = !detail;
@@ -134,11 +171,88 @@ export function wireQuota() {
     });
   }
 
+  function agyUsable(quota: AgyQuota | null | undefined): boolean {
+    return quota !== undefined && !(quota && quota.status === 'unavailable'
+      && quota.reason_code === 'cli_missing' && quota.updated_ms == null);
+  }
+
+  function paintAgy(quota: AgyQuota | null | undefined, now: number) {
+    agySection.hidden = !agyUsable(quota);
+    if (!agyUsable(quota)) {
+      agyRows.forEach(({ row }) => { row.hidden = true; });
+      return;
+    }
+    const available = !!quota && (quota.status === 'fresh' || quota.status === 'partial' || quota.status === 'stale');
+    const status = quota?.status;
+    const refreshButton = card.querySelector<HTMLButtonElement>('#agy-quota-refresh');
+    if (refreshButton) refreshButton.disabled = !!quota?.refreshing;
+    if (status === 'loading' || quota?.refreshing) {
+      agyStatus.textContent = tr("正在查询 Antigravity 额度…");
+    } else if (status === 'idle') {
+      agyStatus.textContent = tr("暂无法读取 Antigravity 额度");
+    } else if (status === 'partial') {
+      agyStatus.textContent = tr("部分额度暂无数据");
+    } else if (status === 'stale') {
+      agyStatus.textContent = quota?.updated_ms
+        ? tr("暂无法读取 Antigravity 额度") + ' · ' + tr("上次记录 {0}", date.format(quota.updated_ms))
+        : tr("暂无法读取 Antigravity 额度");
+    } else if (status === 'unavailable' || !quota) {
+      agyStatus.textContent = tr("暂无法读取 Antigravity 额度");
+    } else {
+      agyStatus.textContent = quota?.refreshing ? tr("正在查询 Antigravity 额度…") : '';
+    }
+    const updatedAt = quota?.updated_ms;
+    agyUpdated.parentElement!.hidden = updatedAt == null || !available;
+    agyRows.forEach(({ row, group, window, name, value, meter, reset, time }) => {
+      name.textContent = tr(AGY_WINDOW_NAMES[window] || window);
+      const item = quota?.groups?.[group as 'gemini' | 'claude_gpt']?.[window as 'five_hour' | 'weekly'] || null;
+      const remaining = item?.remaining_percent;
+      if (!item || remaining == null) {
+        row.hidden = false;
+        row.dataset.tone = 'muted';
+        row.dataset.empty = 'true';
+        value.textContent = tr("暂无数据");
+        meter.hidden = true;
+        reset.textContent = tr("重置时间未知");
+        time.hidden = true;
+        return;
+      }
+      row.hidden = false;
+      delete row.dataset.empty;
+      meter.hidden = false;
+      const resetAt = item.resets_at_ms;
+      const passed = resetAt != null && resetAt <= now;
+      const staleRow = quota?.status === 'stale' || passed;
+      const tone = staleRow ? 'muted' : remaining < 15 ? 'low' : remaining <= 30 ? 'warn' : 'normal';
+      const formatted = percent.format(remaining / 100);
+      row.dataset.tone = tone;
+      value.textContent = staleRow ? tr("上次记录 {0}", formatted) : tr("剩余 {0}", formatted);
+      meter.value = remaining;
+      reset.textContent = resetAt == null ? tr("重置时间未知")
+        : passed ? tr("已过重置时间 · 待刷新") : tr("距重置 {0}", countdown(resetAt - now));
+      time.hidden = resetAt == null;
+      if (resetAt != null) {
+        time.dateTime = new Date(resetAt).toISOString();
+        time.textContent = tr("本地重置时间：{0}", date.format(resetAt));
+      }
+    });
+    if (updatedAt != null && available) {
+      agyUpdated.dateTime = new Date(updatedAt).toISOString();
+      agyUpdated.textContent = tr("最近更新：{0}", date.format(updatedAt));
+      agyUpdated.title = date.format(updatedAt);
+    }
+  }
+
+  card.querySelector<HTMLButtonElement>('#agy-quota-refresh')?.addEventListener('click', () => {
+    refreshAgy?.();
+  });
+
   card.addEventListener('beforetoggle', (event) => {
     if ((event as ToggleEvent).newState === 'open') {
       const now = lastNow + (performance.now() - lastNowAt);
       syncFormats();
       paintCard(lastQuota, now, [describe(lastQuota?.primary, 0, now), describe(lastQuota?.secondary, 1, now)]);
+      paintAgy(lastAgy, now);
     }
   });
   card.addEventListener('toggle', () => {
@@ -150,15 +264,17 @@ export function wireQuota() {
     if (card.matches(':popover-open')) position();
   });
 
-  return (quota: CodexQuota | null | undefined, now: number) => {
+  return (quota: CodexQuota | null | undefined, agy: AgyQuota | null | undefined, now: number) => {
     lastQuota = quota?.primary || quota?.secondary ? quota : null;
+    lastAgy = agy;
     lastNow = now;
     lastNowAt = performance.now();
     syncFormats();
     const details = [describe(lastQuota?.primary, 0, now), describe(lastQuota?.secondary, 1, now)];
     const pills = details.filter(item => item !== null);
-    const label = pills.map(item => item.label).join(' · ') || tr("额度暂无");
-    const pillKey = [language, label, ...pills.map(item => item.tone)].join('|');
+    const agyEnabled = agyUsable(agy);
+    const label = pills.map(item => item.label).join(' · ') || (agyEnabled ? tr("额度") : tr("额度暂无"));
+    const pillKey = [language, label, agyEnabled, ...pills.map(item => item.tone)].join('|');
     if (pillKey !== previousPill) {
       previousPill = pillKey;
       const segments = pills.map(({ tone, label }) => {
@@ -168,11 +284,12 @@ export function wireQuota() {
         return segment;
       });
       summary.replaceChildren(segments[0] ?? label, ...(segments.length > 1 ? [' · ', segments[1]] : []));
-      button.setAttribute('aria-label', tr("Codex 剩余额度：{0}", label));
+      button.setAttribute('aria-label', agyEnabled ? tr("额度") : tr("Codex 剩余额度：{0}", label));
     }
 
     if (!card.matches(':popover-open')) return;
     paintCard(lastQuota, now, details);
+    paintAgy(lastAgy, now);
     position();
   };
 }

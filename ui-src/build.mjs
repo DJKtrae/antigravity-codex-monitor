@@ -956,22 +956,58 @@ ${dshLicense}
         </button>
         <section id="codex-quota-card" popover="auto" role="dialog" aria-labelledby="codex-quota-heading">
           <div class="quota-head">
-            <h2 id="codex-quota-heading">Codex 剩余额度</h2>
+            <h2 id="codex-quota-heading">额度</h2>
             <button type="button" class="quota-close" popovertarget="codex-quota-card" popovertargetaction="hide" aria-label="关闭额度详情" autofocus>×</button>
           </div>
-          <div class="quota-plan" hidden></div>
-          <div class="quota-empty">本机 Codex 日志中暂无额度记录。</div>
-          <div class="quota-window" hidden>
-            <div class="quota-window-head"><strong id="quota-primary-label">主窗口</strong><span class="quota-value"></span></div>
-            <meter min="0" max="100" aria-labelledby="quota-primary-label"></meter>
-            <div class="quota-reset"></div><time></time>
-          </div>
-          <div class="quota-window" hidden>
-            <div class="quota-window-head"><strong id="quota-secondary-label">次窗口</strong><span class="quota-value"></span></div>
-            <meter min="0" max="100" aria-labelledby="quota-secondary-label"></meter>
-            <div class="quota-reset"></div><time></time>
-          </div>
-          <div class="quota-source" hidden><time class="quota-updated"></time></div>
+          <section id="codex-quota-section">
+            <div class="quota-plan" hidden></div>
+            <div class="quota-empty">本机 Codex 日志中暂无额度记录。</div>
+            <div class="quota-window" hidden>
+              <div class="quota-window-head"><strong id="quota-primary-label">主窗口</strong><span class="quota-value"></span></div>
+              <meter min="0" max="100" aria-labelledby="quota-primary-label"></meter>
+              <div class="quota-reset"></div><time></time>
+            </div>
+            <div class="quota-window" hidden>
+              <div class="quota-window-head"><strong id="quota-secondary-label">次窗口</strong><span class="quota-value"></span></div>
+              <meter min="0" max="100" aria-labelledby="quota-secondary-label"></meter>
+              <div class="quota-reset"></div><time></time>
+            </div>
+            <div class="quota-source" hidden><time class="quota-updated"></time></div>
+          </section>
+          <section id="agy-quota-section" hidden>
+            <div class="quota-head quota-subhead">
+              <h3 id="agy-quota-heading">Antigravity</h3>
+              <button id="agy-quota-refresh" class="quota-refresh" type="button" aria-label="刷新 Antigravity 额度">刷新</button>
+            </div>
+            <div id="agy-quota-status" class="quota-status" role="status"></div>
+            <div class="agy-quota-group" role="group" aria-labelledby="agy-group-gemini">
+              <strong id="agy-group-gemini">Gemini 模型</strong>
+              <div class="quota-window" data-agy-group="gemini" data-agy-window="five_hour">
+                <div class="quota-window-head"><strong id="agy-gemini-five-label">5 小时窗口</strong><span class="quota-value"></span></div>
+                <meter min="0" max="100" aria-labelledby="agy-gemini-five-label"></meter>
+                <div class="quota-reset"></div><time></time>
+              </div>
+              <div class="quota-window" data-agy-group="gemini" data-agy-window="weekly">
+                <div class="quota-window-head"><strong id="agy-gemini-weekly-label">每周窗口</strong><span class="quota-value"></span></div>
+                <meter min="0" max="100" aria-labelledby="agy-gemini-weekly-label"></meter>
+                <div class="quota-reset"></div><time></time>
+              </div>
+            </div>
+            <div class="agy-quota-group" role="group" aria-labelledby="agy-group-claude">
+              <strong id="agy-group-claude">Claude 与 GPT 模型</strong>
+              <div class="quota-window" data-agy-group="claude_gpt" data-agy-window="five_hour">
+                <div class="quota-window-head"><strong id="agy-claude-five-label">5 小时窗口</strong><span class="quota-value"></span></div>
+                <meter min="0" max="100" aria-labelledby="agy-claude-five-label"></meter>
+                <div class="quota-reset"></div><time></time>
+              </div>
+              <div class="quota-window" data-agy-group="claude_gpt" data-agy-window="weekly">
+                <div class="quota-window-head"><strong id="agy-claude-weekly-label">每周窗口</strong><span class="quota-value"></span></div>
+                <meter min="0" max="100" aria-labelledby="agy-claude-weekly-label"></meter>
+                <div class="quota-reset"></div><time></time>
+              </div>
+            </div>
+            <div class="quota-source"><time class="agy-quota-updated"></time></div>
+          </section>
         </section>
         <span class="update-anchor">
           <button id="check-update-btn" class="icon-btn" type="button" title="检查插件更新" hidden>检查更新</button>
@@ -1180,6 +1216,7 @@ ${dshLicense}
         <button id="choice-effort" type="button" aria-haspopup="dialog" aria-controls="model-settings">${slidersIcon}<span id="choice-effort-label">设置 Codex 思考强度</span></button>
         <button id="choice-dsh-settings" type="button" data-executor="dsh" aria-haspopup="dialog" aria-controls="model-settings" hidden>${slidersIcon}<span id="choice-dsh-settings-label">设置 DSH 思考强度</span></button>
         <button id="choice-claude-settings" type="button" data-executor="claude" aria-haspopup="dialog" aria-controls="model-settings" hidden>${slidersIcon}<span id="choice-claude-settings-label">设置 Claude Code 思考强度</span></button>
+        <button id="choice-agy-settings" type="button" data-executor="agy" aria-haspopup="dialog" aria-controls="model-settings" hidden>${slidersIcon}<span id="choice-agy-settings-label">设置 Antigravity 模型</span></button>
         ${fastControl("本单 Codex Fast")}
       </div>
       <p class="choice-note">本对话会记住选择，之后可在顶栏改派。</p>

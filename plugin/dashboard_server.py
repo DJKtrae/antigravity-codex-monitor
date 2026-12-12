@@ -1,4 +1,5 @@
 from monitor_language import active_language, localize, preferred_language, save_language
+import agy_cli
 import conversation_delete
 import manual_compaction
 import codex_context
@@ -1944,7 +1945,7 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
         workspace_names.apply_titles(sessions, sync=False)
         def matches(s):
             fields = [s.get(k) for k in ("session_id", "project", "display_title", "cwd", "model")]
-            fields.extend(t.get(k) for t in s["turns"] for k in ("prompt", "final_message", "dispatch_id", "model", "launch_codex_model"))
+            fields.extend(t.get(k) for t in s["turns"] for k in ("prompt", "final_message", "dispatch_id", "model", "launch_codex_model", "launch_agy_model"))
             return any(query in str(v).casefold() for v in fields if v)
         sessions = [s for s in sessions if matches(s)]
     hidden_keys = _hidden_project_keys()
@@ -2037,16 +2038,21 @@ def _launcher_snapshot(path, stamp):
     return dispatch_workspace.load_codex_dispatches(path) if stamp else []
 
 
-def conversation_fingerprint(conversation, session_id="", dispatch_id="", *, force_scan=False):
+def agy_quota_state(*, force=False, want=False):
+    """Read or schedule the process-local agy quota snapshot."""
+    return agy_cli.quota(force=force, want=want)
+
+
+def conversation_fingerprint(conversation, session_id="", dispatch_id="", *, force_scan=False, agy_quota=None):
     # Keep global discovery for old records without a known native session.
     routing.reap_interrupted(conversation)
     legacy = legacy_dispatch.conversation_launches(conversation)
     if any(not item.session for item in legacy):
-        return compute_fingerprint(session_id, dispatch_id)
+        return compute_fingerprint(session_id, dispatch_id, agy_quota=agy_quota)
     with routing.connection() as db:
         version = db.execute("PRAGMA user_version").fetchone()[0] if db is not None else 0
         if db is not None and version < 9:
-            return compute_fingerprint(session_id, dispatch_id)
+            return compute_fingerprint(session_id, dispatch_id, agy_quota=agy_quota)
         compact = "json_extract(context_action,'$.state')" if version >= 16 else "NULL"
         rows = db.execute(f"""SELECT id,executor,status,updated,attempt_id,cancel_requested,interaction_revision,
             native_rollout_path,coalesce(native_session_id,json_extract(trace,'$.session_id'),resume),native_turn_id,
@@ -2083,12 +2089,15 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id="", *, for
         *(native_paths[row[0]] for row in ordered),
         *(pathlib.Path(th["rollout_path"]) for th in threads if th["rollout_path"]),
     ])
-    return (int(time.time() // 60), [tuple(row) for row in rows], launches,
-            [(str(path), run_models.signature(path)) for path in sorted(paths)],
-            _quota_fingerprint(latest_codex_quota(islice(quota_paths, _QUOTA_HOT_PATH_LIMIT), force_scan=force_scan)))
+    result = (int(time.time() // 60), [tuple(row) for row in rows], launches,
+              [(str(path), run_models.signature(path)) for path in sorted(paths)],
+              _quota_fingerprint(latest_codex_quota(islice(quota_paths, _QUOTA_HOT_PATH_LIMIT), force_scan=force_scan)))
+    if agy_quota is not None:
+        result += (agy_cli.quota_fingerprint(agy_quota),)
+    return result
 
 
-def compute_fingerprint(include_session_id="", include_dispatch_id="", *, force_scan=False):
+def compute_fingerprint(include_session_id="", include_dispatch_id="", *, force_scan=False, agy_quota=None):
     # Quiet native sessions can cross the inactivity threshold without another file write.
     parts = [str(routing.fingerprint()), str(int(time.time() // 60))]
     quota_paths = {}
@@ -2147,6 +2156,8 @@ def compute_fingerprint(include_session_id="", include_dispatch_id="", *, force_
             except OSError:
                 pass
     parts.append(json.dumps(_quota_fingerprint(latest_codex_quota(quota_paths, force_scan=force_scan)), sort_keys=True))
+    if agy_quota is not None:
+        parts.append(json.dumps(agy_cli.quota_fingerprint(agy_quota), sort_keys=True))
     return "|".join(parts)
 
 
@@ -2306,7 +2317,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 conversation = context.get("conversation_id", "")
                 if conversation:
                     add_conversation_tasks(state, conversation, 25)
-                state.update(context, capabilities=monitor_actions.CAPABILITIES, language=preferred_language(), changed=True)
+                state.update(context, capabilities=monitor_actions.CAPABILITIES, language=preferred_language(),
+                             agy_quota=agy_quota_state(), changed=True)
                 result = {"ok": True, "state": _fit_state(state, MAX_PAYLOAD_BYTES)}
             elif action == "compact":
                 result = manual_compaction.request(data.get("conversation_id"), data.get("dispatch_id"),
@@ -2322,10 +2334,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     owner = db.execute("SELECT conversation FROM jobs WHERE id=?", (parent,)).fetchone() if db else None
                 if not owner or data.get("conversation_id", owner[0]) != owner[0]:
                     raise ValueError(localize("当前对话找不到该父派单"))
+                agy_extra = {"agy_model": data.get("agy_model")} if "agy_model" in data else {}
                 receipt = monitor_actions.invoke("continue", owner[0], parent, data.get("dispatch_id"), data.get("reply"),
                     expected_parent_revision=data.get("expected_parent_revision", ""), origin="panel",
                     effort=data.get("effort"), codex_speed=data.get("codex_speed"), codex_model=data.get("codex_model"),
-                    dsh_model=data.get("dsh_model"), dsh_allow_subagents=data.get("dsh_allow_subagents"))
+                    dsh_model=data.get("dsh_model"), dsh_allow_subagents=data.get("dsh_allow_subagents"), **agy_extra)
                 result = {"dispatch_receipt": receipt, "requested": True}
             elif action == "steer":
                 target = routing.identity(data.get("dispatch_id"))
@@ -2397,6 +2410,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 configured = monitor_actions.configured_model(executor, conversation)
                 if "unlistedConfiguredModel" in catalog:
                     configured["unlistedConfiguredModel"] = catalog["unlistedConfiguredModel"]
+                if executor == "agy":
+                    self.update_json({"models": catalog["models"], "configured": configured,
+                                      "catalog_status": catalog.get("catalog_status", "unavailable"),
+                                      "reason_code": catalog.get("reason_code")})
+                    return
                 self.update_json({"models": catalog["models"], "configured": configured})
             except (ValueError, OSError, sqlite3.Error, asyncio.TimeoutError, subprocess.TimeoutExpired) as exc:
                 self.update_json({"error": str(exc) or localize("模型目录暂不可用")})
@@ -2432,7 +2450,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 language = preferred_language()
                 preview = get("preview") == "1"
                 force_scan = get("quota") == "force"
-                files = compute_fingerprint(sid, did, force_scan=force_scan)
+                agy_quota_mode = get("agy_quota")
+                agy_snapshot = agy_quota_state(force=agy_quota_mode == "force",
+                                               want=agy_quota_mode == "want")
+                files = compute_fingerprint(sid, did, force_scan=force_scan, agy_quota=agy_snapshot)
                 fp = hashlib.sha256(json.dumps(
                     [language, query, sid, did, selected, preview, history_scope, files]).encode()).hexdigest()
                 if not force_scan and fp == get("last_fingerprint"):
@@ -2460,7 +2481,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             add_conversation_tasks(data, selected, 25, sid, did, preview_history=preview)
                     data.update(language=language, changed=True, fingerprint=fp, history_query=query,
                                 conversation_id=selected or "", history_scope=history_scope,
-                                supports_history_scope=True, capabilities=monitor_actions.CAPABILITIES)
+                                supports_history_scope=True, capabilities=monitor_actions.CAPABILITIES,
+                                agy_quota=agy_snapshot)
                     if monitor_context.resolve()["host"] == "dsh":
                         data.update(monitor_actions.panel_context(selected or ""))
                     data["supports_history_previews"] = True

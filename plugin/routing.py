@@ -24,8 +24,9 @@ ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh", "claude", "agy")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_UNSET = object()
 
 
 def now_ms():
@@ -345,6 +346,17 @@ def _ensure_schema(db):
             if name not in columns:
                 db.execute(f"ALTER TABLE jobs ADD COLUMN {name} TEXT")
         db.execute("PRAGMA user_version=19")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 20:
+        db.execute("""CREATE TABLE IF NOT EXISTS agy_settings (
+            conversation TEXT PRIMARY KEY, model TEXT, updated_ms INTEGER NOT NULL DEFAULT 0)""")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        for name in ("requested_agy_model", "launch_agy_model"):
+            if name not in columns:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {name} TEXT")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch_inputs'").fetchone() and \
+                "agy_model" not in {row["name"] for row in db.execute("PRAGMA table_info(dispatch_inputs)")}:
+            db.execute("ALTER TABLE dispatch_inputs ADD COLUMN agy_model TEXT")
+        db.execute("PRAGMA user_version=20")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
@@ -654,6 +666,17 @@ def normalize_model(value):
     return value
 
 
+def normalize_agy_model(value):
+    """agy uses an empty string for an explicit CLI-default override."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(localize("无效的 Antigravity 模型"))
+    if not value.strip(" "):
+        return ""
+    return normalize_model(value)
+
+
 def normalize_bool_flag(value):
     if value is None:
         return None
@@ -679,6 +702,19 @@ def dsh_conversation_settings(db, conversation):
     cols = "policy,model,effort,allow_subagents" if version >= 15 else "policy,model,effort,1"
     row = db.execute(f"SELECT {cols} FROM dsh_settings WHERE conversation=?", (conversation,)).fetchone()
     return tuple(row) if row else ("inherit_only", None, None, 1)
+
+
+def agy_conversation_model(db, conversation):
+    if db is None:
+        return None
+    try:
+        if db.execute("PRAGMA user_version").fetchone()[0] < 20 or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='agy_settings'").fetchone():
+            return None
+        row = db.execute("SELECT model FROM agy_settings WHERE conversation=?", (conversation,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row and row[0] else None
 
 
 def require_dsh_override(policy):
@@ -758,6 +794,22 @@ def start_job(db, job_id, executor, *, retry=False, handing_off="", effort_overr
         raise ValueError(localize("Antigravity 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
     policy, panel_model, effort, speed = conversation_settings(db, job["conversation"])
     freeze_model(db, job, executor, retry, policy, panel_model)
+    requested_agy = job["requested_agy_model"] if "requested_agy_model" in job.keys() else None
+    if requested_agy is not None and executor != "agy":
+        raise ModelPolicyError("model_requires_agy",
+            localize("本单指定了 Antigravity 模型，请切换到 Antigravity 或移除模型参数。"))
+    if executor == "agy" and not retry:
+        if requested_agy:
+            if job["resume"]:
+                raise ValueError(localize("更换模型请新开任务"))
+            launch_agy = requested_agy
+        elif requested_agy == "":
+            launch_agy = None
+        else:
+            # A native continuation keeps the CLI session's model; the chat
+            # preset applies only to fresh tasks.
+            launch_agy = None if job["resume"] else agy_conversation_model(db, job["conversation"])
+        db.execute("UPDATE jobs SET launch_agy_model=? WHERE id=?", (launch_agy, job_id))
     requested_dsh = job["requested_dsh_model"] if "requested_dsh_model" in job.keys() else None
     dsh_policy, dsh_panel_model, dsh_panel_effort, dsh_panel_allow = dsh_conversation_settings(db, job["conversation"])
     if requested_dsh:
@@ -887,18 +939,18 @@ class ParentRevisionError(ValueError):
 
 def continue_dispatch(conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                       origin="agent", effort=None, codex_speed=None, codex_model=None,
-                      dsh_model=None, dsh_allow_subagents=None):
+                      dsh_model=None, dsh_allow_subagents=None, agy_model=None):
     reap_interrupted()
     with connection(True) as db:
         return _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply,
             expected_parent_revision=expected_parent_revision, origin=origin, effort=effort,
             codex_speed=codex_speed, codex_model=codex_model,
-            dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents)
+            dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents, agy_model=agy_model)
 
 
 def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                              origin="agent", effort=None, codex_speed=None, codex_model=None,
-                             dsh_model=None, dsh_allow_subagents=None, from_question=False):
+                             dsh_model=None, dsh_allow_subagents=None, agy_model=None, from_question=False):
     import dispatch_status
     identity(conversation)
     identity(parent_dispatch_id)
@@ -913,6 +965,8 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         raise ValueError(localize("无效的 Codex 速度"))
     codex_model = normalize_model(codex_model)
     dsh_model = normalize_model(dsh_model)
+    if agy_model is not None:
+        raise ValueError(localize("更换模型请新开任务"))
     dsh_allow_flag = normalize_bool_flag(dsh_allow_subagents)
     if codex_model and dsh_model:
         raise ValueError(localize("单次派单不能同时指定 Codex 和 DSH 模型"))
@@ -1555,7 +1609,7 @@ def failed_before_launch(raw_trace):
     return message.startswith("Command '['git', '-C', ") and "'worktree', 'add', '--detach'" in message
 
 
-def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, defer_start=False):
+def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, agy_model=_UNSET, defer_start=False):
     import event_followup
     identity(conversation)
     identity(job_id)
@@ -1568,9 +1622,13 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
                 return _prepared_receipt(db, conversation, job_id, old[0])
     codex_model = normalize_model(codex_model)
     dsh_model = normalize_model(dsh_model)
+    agy_supplied = agy_model is not _UNSET
+    agy_model = normalize_agy_model(agy_model) if agy_supplied else None
     dsh_allow_flag = normalize_bool_flag(dsh_allow_subagents)
     if codex_model and dsh_model:
         raise ValueError(localize("单次派单不能同时指定 Codex 和 DSH 模型"))
+    if agy_supplied and agy_model is not None and (codex_model or dsh_model):
+        raise ValueError(localize("单次派单不能同时指定多个执行器模型"))
     if codex_speed is not None and codex_speed not in CODEX_SPEEDS:
         raise ValueError(localize("无效的 Codex 速度"))
     if resume:
@@ -1601,10 +1659,12 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         if old:
             if defer_start:
                 return _prepared_receipt(db, conversation, job_id, old["conversation"])
-            input_speed = db.execute("SELECT speed FROM dispatch_inputs WHERE id=?", (job_id,)).fetchone()
+            input_speed = db.execute("SELECT speed,agy_model FROM dispatch_inputs WHERE id=?", (job_id,)).fetchone()
             speed_changed = (input_speed[0] != codex_speed if input_speed is not None else
                              codex_speed is not None and old["requested_speed"] != codex_speed)
-            if old["parent_dispatch_id"] or tuple(old[:len(spec)]) != spec or speed_changed:
+            input_agy = input_speed["agy_model"] if input_speed is not None else None
+            agy_changed = input_agy != (agy_model if agy_supplied else None)
+            if old["parent_dispatch_id"] or tuple(old[:len(spec)]) != spec or speed_changed or agy_changed:
                 raise ValueError(localize("该派单 ID 已用于其他任务；提交新一轮时请生成新的 dispatch_id"))
             if old["status"] == "failed" and failed_before_launch(old["trace"]):
                 if old["executor"] not in available:
@@ -1616,9 +1676,11 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         else:
             snapshot_model_settings(db, conversation)
             stamp = now_ms()
-            db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,status,created,updated,requested_speed)
-                          VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
-            db.execute("INSERT INTO dispatch_inputs(id,speed) VALUES (?,?)", (job_id, codex_speed))
+            db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,requested_agy_model,status,created,updated,requested_speed)
+                          VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""",
+                       (job_id, *spec, agy_model if agy_supplied else None, stamp, stamp, codex_speed))
+            db.execute("INSERT INTO dispatch_inputs(id,speed,agy_model) VALUES (?,?,?)",
+                       (job_id, codex_speed, agy_model if agy_supplied else None))
             if event_followup.requested_mode(followup_mode) in ("auto", "event"):
                 event_followup.register_in_transaction(db, conversation, job_id)
         if defer_start:
@@ -1696,7 +1758,7 @@ def cancel_pending(conversation, job_id, *, reason=""):
 
 
 def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_speed=None, replay_existing=False,
-           effort=None, model=None, dsh_model=None, dsh_allow_subagents=None):
+           effort=None, model=None, dsh_model=None, dsh_allow_subagents=None, agy_model=_UNSET):
     identity(conversation)
     if executor not in EXECUTORS:
         raise ValueError(localize("请选择 Codex、DSH、Claude Code 或 Antigravity"))
@@ -1708,11 +1770,13 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
     reap_interrupted()
     with launch_transaction(job_id) as db:
         if job_id:
-            job = db.execute("SELECT status,executor FROM jobs WHERE conversation=? AND id=?",
+            job = db.execute("SELECT status,executor,requested_agy_model FROM jobs WHERE conversation=? AND id=?",
                              (conversation, identity(job_id))).fetchone()
             if not job:
                 raise ValueError(localize("找不到该对话的待派任务"))
             if job["status"] != "pending":
+                if agy_model is not _UNSET and normalize_agy_model(agy_model) != job["requested_agy_model"]:
+                    raise ValueError(localize("该任务已经派出；重放时不能更换 Antigravity 模型，请使用新的 dispatch_id"))
                 if job["executor"] != executor and not replay_existing:
                     raise ValueError(localize("该任务已经派出"))
                 return _dispatch_receipt(db, conversation, job_id, replayed=True)
@@ -1727,11 +1791,18 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
                 db.execute("UPDATE jobs SET requested_speed=? WHERE id=?", (codex_speed, job_id))
             if conversation_speed is not None:
                 _write_speed(db, conversation, conversation_speed)
+            agy_supplied = agy_model is not _UNSET
+            agy_model = normalize_agy_model(agy_model) if agy_supplied else None
+            if agy_supplied and agy_model is not None and executor != "agy":
+                raise ModelPolicyError("model_requires_agy",
+                    localize("本单指定了 Antigravity 模型，请切换到 Antigravity 或移除模型参数。"))
             if model is not None or dsh_model is not None or dsh_allow_subagents is not None:
                 db.execute("""UPDATE jobs SET requested_codex_model=coalesce(?,requested_codex_model),
                     requested_dsh_model=coalesce(?,requested_dsh_model),
                     requested_dsh_allow_subagents=coalesce(?,requested_dsh_allow_subagents) WHERE id=?""",
                            (normalize_model(model), normalize_model(dsh_model), normalize_bool_flag(dsh_allow_subagents), job_id))
+            if agy_supplied:
+                db.execute("UPDATE jobs SET requested_agy_model=? WHERE id=?", (agy_model, job_id))
             start_selected(db, conversation, executor, job_id, effort_override=effort)
             return _dispatch_receipt(db, conversation, job_id, replayed=False)
         db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
@@ -1860,6 +1931,36 @@ def save_claude_settings(conversation, *, model=None, effort=None, fallback=None
                 raise ValueError(localize("这笔任务已经派出或不属于当前对话"))
 
 
+def save_agy_model_settings(conversation, *, model=None, dispatch_id="", clear_override=False):
+    """Persist the conversation preset and optionally a pending dispatch override.
+
+    A conversation value of ``None`` or ``""`` means "use the CLI default".
+    For a pending dispatch, ``clear_override=True`` removes the one-off choice
+    (inherit the conversation model), while ``model=""`` keeps an explicit
+    CLI-default override for that task only.
+    """
+    identity(conversation)
+    if dispatch_id:
+        identity(dispatch_id)
+    if model is not None:
+        model = normalize_agy_model(model)
+    with connection(True) as db:
+        if dispatch_id:
+            if not clear_override and model is None:
+                raise ValueError(localize("请输入 Antigravity 模型 ID"))
+            changed = db.execute(
+                "UPDATE jobs SET requested_agy_model=? WHERE id=? AND conversation=? AND status='pending'",
+                (None if clear_override else model, dispatch_id, conversation))
+            if not changed.rowcount:
+                raise ValueError(localize("这笔任务已经派出或不属于当前对话"))
+            return
+        if model is None:
+            raise ValueError(localize("请输入 Antigravity 模型 ID"))
+        db.execute("""INSERT INTO agy_settings(conversation,model,updated_ms) VALUES (?,?,?)
+                      ON CONFLICT(conversation) DO UPDATE SET model=excluded.model,updated_ms=excluded.updated_ms""",
+                   (conversation, model or None, now_ms()))
+
+
 def save_new_chat_models(executor, *, policy=None, model=None, effort=None, allow_subagents=None):
     if executor not in ("codex", "dsh"):
         raise ValueError(localize("请选择 Codex 或 DSH"))
@@ -1930,6 +2031,7 @@ def context_with_cli(conversation):
         dsh_policy, dsh_model, dsh_effort, dsh_allow_subagents = dsh or ("inherit_only", None, None, 1)
         claude_model, claude_effort, claude_fallback = claude_conversation_settings(
             db if version >= 19 else None, conversation) if conversation else (None, None, None)
+        agy_model = agy_conversation_model(db if version >= 20 else None, conversation) if conversation else None
         if version >= 14:
             # No settings row yet: preview exactly what the first dispatch will snapshot.
             allow_col = ",allow_subagents" if version >= 15 else ",1"
@@ -1972,7 +2074,8 @@ def context_with_cli(conversation):
             claude_model_field = "requested_claude_model" if version >= 19 else "NULL"
             claude_effort_field = "requested_claude_effort" if version >= 19 else "NULL"
             claude_fallback_field = "requested_claude_fallback" if version >= 19 else "NULL"
-            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model, {dsh_sub_field} AS requested_dsh_allow_subagents, {claude_model_field} AS requested_claude_model, {claude_effort_field} AS requested_claude_effort, {claude_fallback_field} AS requested_claude_fallback, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
+            agy_model_field = "requested_agy_model" if version >= 20 else "NULL"
+            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model, {dsh_sub_field} AS requested_dsh_allow_subagents, {agy_model_field} AS requested_agy_model, {claude_model_field} AS requested_claude_model, {claude_effort_field} AS requested_claude_effort, {claude_fallback_field} AS requested_claude_fallback, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
     executors, cli = _availability_with_cli()
     available = [key for key, info in executors.items() if info["available"]]
@@ -1981,7 +2084,7 @@ def context_with_cli(conversation):
             "dsh_model_policy": dsh_policy, "default_dsh_model": dsh_model, "next_dsh_effort": dsh_effort,
             "dsh_allow_subagents": bool(dsh_allow_subagents),
             "default_claude_model": claude_model, "next_claude_effort": claude_effort,
-            "claude_fallback": claude_fallback,
+            "claude_fallback": claude_fallback, "default_agy_model": agy_model,
             "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
             "default_codex_model": default_model, "route_executor": effective_executor(route, available),
             "pending_choice": dict(pending) if pending else None, "executors": executors}, cli
@@ -2109,6 +2212,11 @@ def turn_worker_fields(row, trace):
         run = trace.get("dsh_control") or {}
         if row["status"] == "running" and lease_path(database(), run):
             fields.setdefault("cancel_token", run["run_token"])
+    elif row["executor"] == "agy":
+        if "launch_agy_model" in row.keys() and row["launch_agy_model"]:
+            fields["launch_agy_model"] = row["launch_agy_model"]
+        if "requested_agy_model" in row.keys() and row["requested_agy_model"]:
+            fields["requested_agy_model"] = row["requested_agy_model"]
     elif "codex_model_source" in row.keys() and row["codex_model_source"]:
         fields.update({key: row[key] for key in ("requested_codex_model", "launch_codex_model", "codex_model_source") if row[key]})
     elif row["executor"] == "codex" and trace.get("model"):
@@ -2163,6 +2271,8 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                 columns += ",native_session_id,native_turn_id"
             if version >= 16:
                 columns += ",context_action"
+            if version >= 20:
+                columns += ",requested_agy_model,launch_agy_model"
             columns += "," + lineage_columns(version)
         # Opening history is read-only. Before the first post-upgrade write,
         # registered turns are already actionable but have no compaction state.

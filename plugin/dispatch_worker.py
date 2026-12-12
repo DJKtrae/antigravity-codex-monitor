@@ -369,6 +369,12 @@ def project_agy_event(job, trace, record, stamp):
         session = record.get("conversation_id") or init.get("conversation_id")
         if not routing.is_identity(session) or (job["resume"] and session != job["resume"]):
             raise ValueError(localize("Antigravity 返回的原生会话与派单不符"))
+        reported = init.get("model") or record.get("model")
+        if isinstance(reported, str) and reported:
+            trace["reported_model"] = reported
+            display = init.get("model_display") or init.get("modelDisplayName")
+            if isinstance(display, str) and display:
+                trace["reported_model_display"] = display
         if trace.get("session_id") != session:
             publish_session(job, trace, session)
         return True
@@ -380,6 +386,9 @@ def project_agy_event(job, trace, record, stamp):
         if not isinstance(result, dict):
             return False
         _agy_usage(trace, result.get("usage"))
+        reported = result.get("model")
+        if isinstance(reported, str) and reported:
+            trace["reported_model"] = reported
         status = str(result.get("status") or "").upper()
         response = result.get("response")
         response = response if isinstance(response, str) else None
@@ -410,10 +419,15 @@ def run_agy(job, trace, diagnostics):
             "Antigravity 提示词需作为命令行参数传递，当前长度 {0} 字符，超过 Windows 约 32,000 字符的限制。请缩短提示词或改用其他执行器。",
             len(job["prompt"])))
     args = [cli, "--print", job["prompt"], "--output-format", "stream-json", "--mode", mode]
+    launch_model = job["launch_agy_model"] if "launch_agy_model" in job.keys() else None
+    if launch_model:
+        args += ["--model", launch_model]
     if job["resume"]:
         args += ["--conversation", job["resume"]]
     env = routing.codex_environment()
     trace.update(transport_kind="agy_stream_json", sending_prompt=True)
+    if launch_model:
+        trace.update(model=launch_model, model_source="specified")
     save(job, trace)
     with dsh_control.live_run() as (_, flag):
         with subprocess.Popen(dsh_control.command(args, flag), cwd=job["cwd"], env=env,

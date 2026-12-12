@@ -200,7 +200,8 @@ class MonitorActionTests(unittest.TestCase):
 
                 status, state = call("/api/state")
                 self.assertEqual((status, state["capabilities"]),
-                                 (200, {"dispatch": True, "models": True, "delete": True}))
+                                 (200, {"dispatch": True, "models": True, "delete": True,
+                                        "agy_models": True, "agy_quota": True}))
                 status, state = call("/api/state?last_fingerprint=" + state["fingerprint"])
                 self.assertEqual((status, state["changed"]), (200, False))
                 self.assertTrue(state["capabilities"]["dispatch"])
