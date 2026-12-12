@@ -54,8 +54,10 @@ Switching to DeepSeek Harness shifts the panel into its signature blue palette w
   Warm amber for Codex, signature blue for DSH. Pace adapts dynamically from the task description, similar completed runs, and live work. With **Auto-follow** enabled, the progress bar stays pinned above growing command logs and brightens on completion before revealing the summary.
 - **Live Commands, Highlighted Diffs & Token Breakdown**<br>
   Expand live shell/PowerShell output, syntax-highlighted source & Markdown reads, and red/green diffs. Audit the real dispatcher and executor models, reasoning effort, and input/output/cached token totals at a glance—and page through truncated long prompts or replies inline.
-- **Codex context usage**<br>
-  Expand the meter above the task to see tokens used, remaining space, the window size, the last update time and compactions this turn. Monitor uses the latest usage and window size reported by Codex. It highlights 70% and 85% usage. Codex determines when to compact. If the window size is missing, the usual token breakdown stays available.
+- **Codex context and manual compaction**<br>
+  Expand **Context** above a task to see the latest reported tokens used, remaining space, window size, update time and compaction count. Monitor highlights 70% and 85% usage. Codex decides when to compact automatically.<br>
+  In the latest Monitor dispatch for a Codex thread, choose **Compact context** and confirm. Codex summarizes older context and may use quota. During a task you can queue compaction for the end of a successful turn or cancel before it starts. Monitor skips the request if Codex compacts first. Use the original client for standalone threads.<br>
+  The task list collapses once all tasks finish successfully. Expand the task heading to see the list, or open **Steer this turn** or **Reply and continue** to write a message. Folding the editor preserves drafts.
 - **Conversation-Scoped Focus & Global History Search**<br>
   Opens on the current chat's tasks by default; switch to **All History** to search across projects or inspect standalone Codex runs started in your terminal (even in narrow side panes).
 

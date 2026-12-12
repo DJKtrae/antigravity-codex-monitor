@@ -466,6 +466,7 @@ class Turn:
         result = self.startup("turn/start", dict(threadId=self.thread, input=text_input(job["prompt"]), effort=job["effort"]))
         self.turn = result["turn"]["id"]
         self.trace["_ack_forwarded"] = True
+        self.trace["can_queue_compaction"] = True
         self.persist(native_turn_id=self.turn)
         if not job["resume"]:
             codex_sidebar.group_unassigned(thread, self.startup, self.path.with_name("antigravity-monitor-section.lock"))

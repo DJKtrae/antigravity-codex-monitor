@@ -1,4 +1,34 @@
 """Per-turn Codex context snapshots shared by the live worker and rollout reader."""
+import json
+
+from monitor_language import localize
+
+
+# A bounded reservation survives closing the panel. A crashed worker must
+# never prevent a later dispatch or deletion indefinitely.
+ACTION_TTL_MS = 240_000
+
+
+def require_idle(db, sid, now):
+    if db.execute("""SELECT 1 FROM jobs WHERE executor='codex' AND native_session_id=?
+            AND json_extract(context_action,'$.state')='running'
+            AND json_extract(context_action,'$.updated_ms')>?""", (sid, now - ACTION_TTL_MS)).fetchone():
+        raise ValueError(localize("正在压缩此会话，请稍后再试"))
+
+
+def action_fields(fields, row, trace, now):
+    action = json.loads(row["context_action"]) if row["context_action"] else {}
+    state = action.get("state", "idle")
+    if state == "running" and now - action["updated_ms"] >= ACTION_TTL_MS:
+        state = "failed"
+        action["error"] = localize("压缩超时，请刷新会话后重试")
+    if state == "queued" and row["status"] != "running":
+        state = "idle"
+    if row["status"] == "running" and not trace.get("can_queue_compaction"):
+        return
+    fields["compact_action"] = dict(state=state, turn_id=row["native_turn_id"], error=action.get("error", ""))
+    if action.get("context"):
+        trace["codex_context"] = action["context"]
 
 
 def record_usage(turn, used, window, stamp):

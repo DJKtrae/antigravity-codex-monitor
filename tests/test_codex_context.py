@@ -87,6 +87,75 @@ class ContextPanelTests(unittest.TestCase):
         self.assertEqual(exercise_panel(ROOT / "plugin/ui/app.html", host + CONTEXT_PAGE), "passed")
 
 
+    def test_manual_controls_are_scoped_cancellable_and_folded(self):
+        host = PAGE.split("async function run(){", 1)[0].replace("  const name=data.params?.name;", """
+  const name=data.params?.name;
+  if (name==='compact_codex_context') {
+    const args=data.params.arguments;
+    sent.push(args);
+    if(fail) return reply(data.id,{error:'retry later'});
+    t.compact_action.state=({queue:'queued',cancel:'idle',start:'running'})[args.action];
+    return reply(data.id,{state:t.compact_action.state});
+  }
+""")
+        self.assertEqual(exercise_panel(ROOT / "plugin/ui/app.html", host + MANUAL_PAGE), "passed")
+
+
+MANUAL_PAGE = r"""
+const sent=[];let fail=false;
+async function run(){
+  t.native_session_id='native';t.compact_action={state:'idle',turn_id:'native-turn'};
+  t.codex_context={used:224808,window:258400,updated_ms:Date.now()};
+  frame.src='panel.html';
+  await until(()=>q('#chat-feed .round-pair'),'initial panel');
+  const bar=q('#codex-context'), summary=bar.querySelector('summary'), btn=q('#ctx-compact'),cancel=q('#ctx-dismiss');
+  check(!bar.open && bar.clientHeight<=summary.offsetHeight+1,'action folded');
+  summary.click();
+  for(const width of [300,320,360,420,421,780,781,1200]){
+    frame.style.width=width+'px';
+    for(const language of ['zh-CN','en']){
+      state.language=language;push();
+      const en=language==='en', label=width+' '+language;
+      await until(()=>btn.textContent===(en?'Compact context':'手动压缩') && !btn.hidden,'action '+label);
+      const checkButton=el=>{
+        const b=el.getBoundingClientRect();
+        check(b.height>0 && b.left>=0 && b.right<=width && doc().elementFromPoint(b.left+b.width/2,b.top+b.height/2)===el,
+          'button covered '+el.textContent+' '+label);
+      };
+      checkButton(btn);
+      btn.click();
+      check(!cancel.hidden && btn.textContent===(en?'Queue compaction':'确认排队'),'queue confirmation '+label);
+      checkButton(btn);checkButton(cancel);
+      check(bar.scrollWidth<=bar.clientWidth+1, 'overflow '+label);
+      cancel.click();
+      check(cancel.hidden && sent.length===0,'dismiss '+label);
+    }
+  }
+  btn.click();summary.click();await wait(40);summary.click();
+  check(cancel.hidden && !sent.length,'folding dismisses confirmation');
+  btn.click();btn.click();btn.click();
+  await until(()=>btn.textContent==='Cancel queue' && !btn.disabled,'queued');
+  check(sent.length===1 && sent[0].action==='queue' && sent[0].dispatch_id==='first'
+    && sent[0].session_id==='native' && sent[0].turn_id==='native-turn' && sent[0].conversation_id==='chat', 'request scope');
+  btn.click();
+  await until(()=>btn.textContent==='Compact context' && sent.length===2,'cancelled queue');
+  check(sent[1].action==='cancel','cancel scope');
+  t.status=first.status='completed';t.can_continue=true;push();await wait(80);
+  fail=true;btn.click();
+  check(btn.textContent==='Confirm','compact confirmation');
+  btn.click();
+  await until(()=>bar.innerText.includes('retry later') && !btn.disabled,'retry after error');
+  fail=false;btn.click();btn.click();
+  await until(()=>bar.innerText.includes('Compacting…') && btn.hidden, 'compacting');
+  check(sent.length===4 && sent[3].action==='start','manual start');
+  t.compact_action.state='completed';t.codex_context={used:35400,window:258400,compactions:1};push();
+  await until(()=>bar.innerText.includes('13.7%') && btn.hidden,'manual completion');
+  t.executor='dsh';push();await until(()=>bar.hidden,'hide for DSH');
+}
+run().then(()=>document.body.dataset.result='passed',e=>document.body.dataset.result=String(e.stack));
+</script>"""
+
+
 CONTEXT_PAGE = r"""async function run(){
   frame.src='panel.html';
   await until(()=>q('#chat-feed .round-pair'),'initial panel');

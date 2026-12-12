@@ -19,6 +19,7 @@ import event_followup
 from followup_hook import receipt_filename
 import model_catalog
 import conversation_delete
+import manual_compaction
 import routing
 import updates
 import cli_updates
@@ -580,6 +581,30 @@ def cancel_monitor_dispatch(
         return CallToolResult(content=[TextContent(type="text", text=localize("已请求中止该任务"))], structuredContent=result)
     except (OSError, ValueError) as exc:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], structuredContent={"error": str(exc)}, isError=True)
+
+
+@mcp.tool(
+    name="compact_codex_context",
+    title="压缩 Codex 上下文 / Compact Codex context",
+    description=("Panel-UI-only tool (visibility=['app']). Compact a selected Codex thread on user request, "
+                 "or queue or withdraw compaction at the end of the current dispatch."),
+    meta=APP_ONLY_META,
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+)
+async def compact_codex_context(
+    conversation_id: Annotated[str, Field(description="Antigravity conversation that owns the selected task.")],
+    dispatch_id: Annotated[str, Field(description="Monitor dispatch ID of the latest task for this Codex thread.")],
+    session_id: Annotated[str, Field(description="Native Codex thread ID from the selected task.")],
+    turn_id: Annotated[str, Field(description="Expected native Codex turn ID to reject stale actions.")],
+    action: Annotated[Literal["start", "queue", "cancel"], Field(
+        description="Start on an idle thread, queue until the running task finishes, or cancel a queued request.")],
+) -> CallToolResult:
+    try:
+        result = await asyncio.to_thread(manual_compaction.request, conversation_id, dispatch_id, session_id, turn_id, action)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        result = {"error": str(exc)}
+    return CallToolResult(content=[TextContent(type="text", text=result.get("error") or localize("已处理压缩请求"))],
+                          structuredContent=result, isError="error" in result)
 
 
 @mcp.tool(

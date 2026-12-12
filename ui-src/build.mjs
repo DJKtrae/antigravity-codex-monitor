@@ -994,9 +994,17 @@ ${dshLicense}
       <summary>
         <span class="ctx-label"></span><strong></strong>
         <meter min="0" max="100" aria-label="上下文占用"></meter>
-        <span class="ctx-size"></span><span class="ctx-hint"></span>
+        <span class="ctx-hint"></span>
       </summary>
-      <div class="ctx-details"><div class="ctx-counts"></div><div class="ctx-info"></div></div>
+      <div class="ctx-details">
+        <div class="ctx-counts"></div>
+        <div class="ctx-info" role="status"></div>
+        <div class="ctx-actions">
+          <span class="ctx-meta"></span>
+          <button type="button" id="ctx-dismiss" hidden>取消</button>
+          <button type="button" id="ctx-compact" hidden>手动压缩</button>
+        </div>
+      </div>
     </details>
 
     <div id="empty-model-actions" role="group" aria-labelledby="empty-model-label" hidden>
@@ -1013,7 +1021,7 @@ ${dshLicense}
     </div>
 
     <section id="multi-task-deck" aria-labelledby="mt-heading" hidden>
-      <div class="mt-deck-head"><strong id="mt-heading">本对话任务</strong><span id="multi-deck-summary"></span>
+      <div class="mt-deck-head"><button type="button" id="mt-heading" aria-controls="multi-deck-list" aria-expanded="true">本对话任务</button><span id="multi-deck-summary"></span>
         <button id="mt-expand-btn" type="button" aria-controls="multi-deck-list" aria-expanded="false" hidden>展开全部</button>
         <button id="mt-history-btn" type="button" aria-controls="task-picker" aria-expanded="false">历史 ▾</button>
       </div>

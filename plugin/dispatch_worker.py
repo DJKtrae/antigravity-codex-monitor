@@ -62,6 +62,7 @@ def save(job, trace, status="running", *, native_session=None):
     data = {k: v for k, v in trace.items() if k not in ("_text_question", "_ack_forwarded")}
     attempt = job["attempt_id"]
     stamp = routing.now_ms()
+    compact = None
     if isinstance(events, EventJournal):
         data = {k: v for k, v in data.items() if k not in ("events", "pending_files", "files")}
         data["event_store"] = True
@@ -93,11 +94,18 @@ def save(job, trace, status="running", *, native_session=None):
                     kind="text_question", source="text", source_event_key="final-text",
                     reply_route="continue_session", payload=[candidate])
             routing.finish_question_attempt(db, job["id"], attempt)
+            if trace.get("can_queue_compaction"):
+                import manual_compaction
+                compact = manual_compaction.take_queued(db, job["id"], attempt, trace)
         if isinstance(events, EventJournal):
             events.persist(db, job["id"])
     if isinstance(events, EventJournal):
         events.saved_length = len(events)
         events.changed.clear()
+    if compact:
+        # The original app-server has closed and the job is committed before
+        # the independent compaction turn starts. Its result cannot fail the job.
+        manual_compaction.run(job["id"], compact)
 
 
 def current_assistant_message(trace, record, item=None):
