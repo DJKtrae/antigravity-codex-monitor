@@ -93,8 +93,13 @@ def main():
         emit("item/completed", item=dict(id="file", type="fileChange", status="completed",
              changes=[dict(path="x", kind=dict(type="add"), diff="+hello"),
                       dict(path="old.txt", kind=dict(type="update", move_path="new.txt"), diff="-before\n+after")]))
-        emit("thread/tokenUsage/updated", tokenUsage=dict(last=dict(totalTokens=6, inputTokens=3,
-             cachedInputTokens=1, outputTokens=3, reasoningOutputTokens=0)))
+        emit("thread/tokenUsage/updated", tokenUsage=dict(modelContextWindow=100, last=dict(totalTokens=92)))
+        item = dict(id="compaction", type="contextCompaction")
+        emit("item/started", item=item)
+        emit("thread/tokenUsage/updated", tokenUsage=dict(modelContextWindow=100, total=dict(totalTokens=8000),
+             last=dict(totalTokens=6, inputTokens=3, cachedInputTokens=1, outputTokens=3, reasoningOutputTokens=0)))
+        emit("item/completed", item=item)
+        emit("thread/compacted")
         emit("item/completed", item=message("note", question, phase="commentary"))
         completed(items=[message("final", "OK")])
     elif case in ("steer", "race", "buffered"):

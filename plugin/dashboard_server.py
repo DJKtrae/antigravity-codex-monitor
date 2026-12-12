@@ -1,5 +1,7 @@
 from monitor_language import active_language, localize, preferred_language, save_language
 import conversation_delete
+import manual_compaction
+import codex_context
 import routing
 import updates
 import cli_updates
@@ -498,7 +500,8 @@ def collect_exec_threads(limit=30, include_session_ids=(), scan_sessions=True, *
     return threads
 
 
-def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_lookahead=0, focus_session_id="", owned=None):
+def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_lookahead=0, focus_session_id="", owned=None,
+                          retry=True):
     if owned is None:
         launches = routing.native_launches("", "", limit)
         for sid in include_session_ids:
@@ -512,6 +515,7 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
     if state_db.is_file():
         try:
             with closing(sqlite3.connect(_sqlite_ro_uri(state_db), uri=True)) as con:
+                con.execute("BEGIN")  # Keep the index snapshot across the global and per-thread queries.
                 query = """
                     SELECT id, rollout_path, cwd, created_at, updated_at, model, reasoning_effort, tokens_used, source
                     FROM threads
@@ -558,6 +562,11 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
                     "tokens_used": r[7] or 0,
                 }
         except sqlite3.OperationalError as exc:
+            # The last Codex writer may close its WAL as a panel poll opens it on Windows.
+            if retry and str(exc) in ("disk I/O error", "database is locked"):
+                time.sleep(.04)
+                return _collect_exec_threads(limit, include_session_ids, scan_sessions, db_lookahead=db_lookahead,
+                                             focus_session_id=focus_session_id, owned=owned, retry=False)
             if "no such table" not in str(exc) and "no such column" not in str(exc):
                 raise
 
@@ -679,7 +688,8 @@ def rollout_lines(stream, summary_only):
         if not summary_only or any(marker in line for marker in (
                 '"turn_context"', '"task_started"', '"task_complete"', '"turn_aborted"',
                 '"thread_settings_applied"', '"UserMessage"', '"AgentMessage"', '"session_meta"',
-                '"user_message"', '"agent_message"', '"message"', '"token_count"')):
+                '"user_message"', '"agent_message"', '"message"', '"token_count"',
+                '"compacted"', '"context_compacted"', '"ContextCompaction"', '"contextCompaction"')):
             yield line
 
 
@@ -861,6 +871,11 @@ def _parse_rollout(path_str, stream, *, summary_only=False, checkpoint=None, reu
         ts = obj.get("timestamp")
         pl = obj["payload"]
 
+        if t == "compacted":
+            if current:
+                codex_context.compaction(current, "replaced", to_epoch_ms(ts))
+            continue
+
         if t == "session_meta":
             paginated = pl.get("history_mode") == "paginated"
             continue
@@ -919,6 +934,9 @@ def _parse_rollout(path_str, stream, *, summary_only=False, checkpoint=None, reu
                 tr = ensure_turn(tid, ts, new=anonymous_turn and not tid and
                                  (current["status"] != "running" or bool(current["prompt"] and current["final_message"])))
                 tr["started_at"] = ts
+                codex_context.record_usage(tr, None, pl.get("model_context_window"), to_epoch_ms(ts))
+            elif sub == "context_compacted" and current:
+                codex_context.compaction(current, "legacy", to_epoch_ms(ts))
             elif sub == "thread_settings_applied":
                 ts_obj = pl.get("thread_settings") or {}
                 model = ts_obj.get("model")
@@ -937,6 +955,11 @@ def _parse_rollout(path_str, stream, *, summary_only=False, checkpoint=None, reu
                     current["effort"] = last_effort
             elif sub in ("item_started", "item_completed"):
                 item = pl.get("item") or {}
+                if item.get("type") in ("ContextCompaction", "contextCompaction"):
+                    if current and (not pl.get("turn_id") or pl.get("turn_id") == current["turn_id"]):
+                        codex_context.compaction(current, "started" if sub == "item_started" else "completed",
+                                                 to_epoch_ms(ts), item.get("id"))
+                    continue
                 if sub == "item_started" and (item.get("type") != "CommandExecution" or not item.get("id")):
                     continue
                 tr = ensure_turn(pl.get("turn_id"), ts)
@@ -1038,14 +1061,18 @@ def _parse_rollout(path_str, stream, *, summary_only=False, checkpoint=None, reu
                     cached = usage.get("cached_input_tokens", 0) or 0
                     out = usage.get("output_tokens", 0) or 0
                     reas = usage.get("reasoning_output_tokens", 0) or 0
-                    tot = usage.get("total_tokens", inp + out) or 0
+                    tot = usage.get("total_tokens")
+                    if tot is None and type(usage.get("input_tokens")) is int and type(out) is int:
+                        tot = inp + out
+                    if info.get("last_token_usage"):
+                        codex_context.record_usage(current, tot, info.get("model_context_window"), to_epoch_ms(ts))
                     current["tokens"] = {
                         "scope": "request" if info.get("last_token_usage") else "session",
                         "input": inp,
                         "cached": cached,
                         "output": out,
                         "reasoning": reas,
-                        "total": tot,
+                        "total": tot if tot is not None else inp + out,
                     }
             elif sub in ("task_complete", "turn_aborted"):
                 tid = (pl.get("turn_attribution") or {}).get("turn_id") or pl.get("turn_id")
@@ -1670,11 +1697,13 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
     if any(not item.session for item in legacy):
         return compute_fingerprint(session_id, dispatch_id)
     with routing.connection() as db:
-        if db is not None and db.execute("PRAGMA user_version").fetchone()[0] < 9:
+        version = db.execute("PRAGMA user_version").fetchone()[0] if db is not None else 0
+        if db is not None and version < 9:
             return compute_fingerprint(session_id, dispatch_id)
+        compact = "json_extract(context_action,'$.state')" if version >= 16 else "NULL"
         rows = db.execute(f"""SELECT id,executor,status,updated,attempt_id,cancel_requested,interaction_revision,
             native_rollout_path,coalesce(native_session_id,json_extract(trace,'$.session_id'),resume),native_turn_id,
-            {routing.followup_mode_column(db)} FROM jobs WHERE conversation=? ORDER BY id""", (conversation,)).fetchall() if db else []
+            {routing.followup_mode_column(db)},{compact} FROM jobs WHERE conversation=? ORDER BY id""", (conversation,)).fetchall() if db else []
     ids = {r[0] for r in rows} | {item.dispatch for item in legacy}
     sessions = {r[8] for r in rows if r[1] == "codex" and r[8]} | {item.session for item in legacy}
     ledger = _launcher_snapshot(DISPATCH_LOG, _dispatch_log_stat())
@@ -1880,7 +1909,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         action = {"/api/language": "language", "/api/conversation/delete": "delete", "/api/dispatch/stop": "stop",
                   "/api/dispatch/continue": "continue", "/api/dispatch/steer": "steer",
-                  "/api/dispatch/question/reply": "question_reply",
+                  "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
                   "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update"}.get(self.path)
         reply_action = action in ("continue", "question_reply", "steer")
         if not action:
@@ -1911,6 +1940,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 raise ValueError(localize("无效的请求"))
             if action == "language":
                 result = save_language(data.get("language"))
+            elif action == "compact":
+                result = manual_compaction.request(data.get("conversation_id"), data.get("dispatch_id"),
+                    data.get("session_id"), data.get("turn_id"), data.get("action"))
             elif action == "question_reply":
                 receipt = routing.submit_question_reply(data.get("conversation_id"), data.get("dispatch_id"),
                     data.get("question_id"), data.get("reply_id"), data.get("answers"), attempt_id=data.get("attempt_id", ""),

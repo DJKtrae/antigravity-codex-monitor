@@ -104,6 +104,12 @@ class LiveTransports(unittest.TestCase):
         self.assertEqual(set(self.replies().values()), {"delivered"})
         self.assertEqual(trace["final_message"], "OK")
         self.assertEqual(trace["tokens"]["total"], 6)
+        context = trace["codex_context"]
+        self.assertEqual((context["used"], context["window"], context["compactions"]), (6, 100, 1))
+        self.assertFalse(context.get("compacting"))
+        sessions = []
+        routing.merge_sessions(sessions, 10, ["test"], lambda cwd: ("project", cwd, "dir", ""), str, "chat")
+        self.assertEqual(sessions[0]["turns"][0]["codex_context"], context)
         with routing.connection() as db:
             saved = routing.job_trace(db, job)
         events = saved["events"]

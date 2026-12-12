@@ -388,7 +388,8 @@ def module_manifest(repo):
     return git(repo, "hash-object", "--", ".gitmodules").stdout.decode("ascii").strip()
 
 
-def prepare_submodules(repo, target, base, scope, covered, previous=None, *, migrate=False, module_clone=False):
+def prepare_submodules(repo, target, base, scope, covered, previous=None, *, migrate=False, module_clone=False,
+                       newly_visible=()):
     # Git's registration is repository-wide, even when only a subdirectory is selected.
     desired = module_entries(repo)
     current = module_entries(target)
@@ -432,7 +433,7 @@ def prepare_submodules(repo, target, base, scope, covered, previous=None, *, mig
     # Only seed registrations we own. A module removed or staged differently by a worker stays that way.
     to_seed = {name: entry for name, entry in desired.items()
                if current.get(name) == entry or original.get(name) != entry}
-    seed_submodules(repo, target, scope, covered, to_seed, migrate=migrate)
+    seed_submodules(repo, target, scope, covered, to_seed, migrate=migrate, newly_visible=newly_visible)
     if removals or additions:
         git(target, "update-index", "-z", "--index-info", input_data=b"".join(removals + additions))
     if update_manifest:
@@ -452,12 +453,12 @@ def prepare_submodules(repo, target, base, scope, covered, previous=None, *, mig
     return {"index": desired, "manifest": manifest}
 
 
-def seed_submodules(repo, target, scope, covered, entries, *, migrate):
+def seed_submodules(repo, target, scope, covered, entries, *, migrate, newly_visible):
     for name, registration in entries.items():
         relative = Path(name)
         if not registration.startswith("160000 "):
             continue
-        visited = any(relative.is_relative_to(old) for old in covered)
+        visited = relative not in newly_visible and any(relative.is_relative_to(old) for old in covered)
         if (visited and not migrate) or (not visited and not relative.is_relative_to(scope)):
             continue
         source = repo / relative
@@ -566,7 +567,84 @@ def prior_scopes(target, conversation):
         return {path.relative_to(target) for path in paths if path.is_relative_to(target)}
 
 
-def extend_checkout(repo, target, scope, covered, base):
+def expand_sparse_scope(repo, target, scope):
+    """Widen an existing worktree without resetting its index or narrowing worker selections."""
+    current = sparse_checkout_patterns(target)
+    if not current:
+        return set()
+    source = sparse_checkout_patterns(repo)
+    source_rules = source.read_bytes() if source else None
+    if source_rules == current.read_bytes():
+        return set()
+
+    # Include local additions as well as tracked files. Keep collapsed, excluded
+    # trees out of the path list, particularly on Windows with illegal names.
+    listing = git(repo, "--literal-pathspecs", "ls-files", "--sparse", "-t", "-z", "--cached",
+                  "--others", "--exclude-standard", "--", scope).stdout
+    paths = {row[2:] for row in listing.split(b"\0") if row.startswith((b"H ", b"? "))}
+    # Staged removals are no longer in ls-files. Materialize their base so
+    # the subsequent source patch can apply the deletion normally.
+    removed = git(repo, "--literal-pathspecs", "diff", "--cached", "--no-renames",
+                  "--diff-filter=D", "--name-only", "-z", "--", scope).stdout
+    paths.update(p for p in removed.split(b"\0") if p)
+    if not paths:
+        return set()
+    prior = git(target, "sparse-checkout", "check-rules", "-z", check=False,
+                input_data=b"\0".join(paths) + b"\0")
+    if prior.returncode == 0:
+        new = paths.difference(prior.stdout.split(b"\0"))
+    elif prior.returncode == 129:
+        # Older Git releases predate check-rules. Trust only explicit skip-worktree entries.
+        index = git(target, "--literal-pathspecs", "ls-files", "-t", "-z", "--", scope).stdout
+        new = paths.intersection(row[2:] for row in index.split(b"\0") if row.startswith(b"S "))
+    else:
+        raise ValueError(prior.stderr.decode("utf-8", "replace").strip())
+    if not new:
+        return set()
+
+    cone = git_bool(target, "core.sparseCheckoutCone")
+    if not source and scope == Path(".") and git_bool(target, "extensions.worktreeConfig"):
+        # In cone mode adding "." only selects top-level files. Follow a
+        # full source checkout only for root dispatches with private settings.
+        git(target, "sparse-checkout", "disable")
+    elif cone and (not source or git_bool(repo, "core.sparseCheckoutCone")):
+        # Feed Git its own quoted directory list. 'add' respects previously
+        # selected paths and the worker's staged, modified and deleted files.
+        dirs = git(repo, "-c", "core.quotePath=false", "sparse-checkout", "list").stdout if source else b".\n"
+        if scope != Path("."):
+            # Leave unrelated newly included siblings for their own first dispatch.
+            prefix = os.fsencode(scope.as_posix())
+            selected = []
+            for raw in dirs.splitlines():
+                if raw.startswith(b'"') or raw == prefix or raw.startswith(prefix + b"/"):
+                    selected.append(raw)
+                elif raw == b"." or prefix.startswith(raw + b"/"):
+                    selected.append(prefix)
+            dirs = b"".join(d + b"\n" for d in selected)
+        if not dirs:
+            return set()
+        git(target, "sparse-checkout", "add", "--stdin", input_data=dirs)
+    else:
+        # A non-cone pattern can also exclude paths. Add literal inclusions
+        # only, so a change in the source cannot evict files from the worker.
+        if any(b"\n" in path or b"\r" in path for path in new):
+            raise ValueError(localize("工作区包含无效路径"))
+        rules = b"".join(b"/" + re.sub(rb"([\\*?\[\] ])", rb"\\\1", path) + b"\n" for path in sorted(new))
+        if not cone and source_rules:
+            # Keep ordinary whole-directory inclusions usable for new worker files too.
+            prefix = b"/" + os.fsencode(scope.as_posix()) + b"/"
+            patterns = source_rules.splitlines()
+            if prefix in patterns and not re.search(rb"[*?\\\[]", prefix) and not any(p.startswith(b"!") for p in patterns):
+                rules = prefix + b"\n"
+        if cone:
+            git(target, "sparse-checkout", "set", "--no-cone", "--stdin",
+                input_data=current.read_bytes() + b"\n" + rules)
+        else:
+            git(target, "sparse-checkout", "add", "--stdin", input_data=rules)
+    return {Path(os.fsdecode(path)) for path in new}
+
+
+def extend_checkout(repo, target, scope, covered, base, newly_visible):
     # Build the newly selected scope off to the side. Git applies the combined tracked/untracked
     # delta in one operation, leaving the live checkout untouched if the patch does not apply.
     def names(tree, *args):
@@ -584,7 +662,8 @@ def extend_checkout(repo, target, scope, covered, base):
             # create_checkout already filtered ignored files using the source project's rules.
             git(snapshot, "--literal-pathspecs", "add", "-f", "-A", "--", scope)
             candidates = names(snapshot, "diff", "--cached", *diff_names, base)
-            keep = [p for p in candidates if p in dirty or any(p.is_relative_to(old) for old in covered)]
+            keep = [p for p in candidates if p in dirty or (
+                p not in newly_visible and any(p.is_relative_to(old) for old in covered))]
             if keep:
                 # Reset protected paths only in the disposable index. NUL input handles arbitrary names.
                 subprocess.run(["git", "-C", str(snapshot), "--literal-pathspecs", "restore", "--staged",
@@ -745,8 +824,11 @@ def working_directory(job, resume_directory=None, *, plan=None):
                 covered = prior_scopes(target, job["conversation"])
         if not base:
             covered.add(Path("."))  # An unborn checkout is seeded from the full working tree.
-        if not fresh and not plan.managed and not any(relative.is_relative_to(old) for old in covered):
-            extend_checkout(repo, target, relative, covered, base)
+        newly_visible = set()
+        if not fresh and not plan.managed and base:
+            newly_visible = expand_sparse_scope(repo, target, relative)
+            if newly_visible or not any(relative.is_relative_to(old) for old in covered):
+                extend_checkout(repo, target, relative, covered, base, newly_visible)
         if not workdir.exists():
             workdir.parent.mkdir(parents=True, exist_ok=True)
             if relative in covered or (base and git(target, "--literal-pathspecs", "ls-tree", base, "--", relative).stdout):
@@ -764,10 +846,11 @@ def working_directory(job, resume_directory=None, *, plan=None):
         module_scopes = {Path(row[0]) for row in lock.execute(
             "SELECT scope FROM submodule_scopes WHERE target=?", (str(target),))}
         saved = lock.execute("SELECT layout FROM submodule_layouts WHERE target=?", (str(target),)).fetchone()
-        if saved is None or not any(relative.is_relative_to(old) for old in module_scopes):
+        if newly_visible or saved is None or not any(relative.is_relative_to(old) for old in module_scopes):
             try:
                 layout = prepare_submodules(repo, target, base, relative, module_scopes,
-                                            json.loads(saved[0]) if saved else None, migrate=saved is None)
+                                            json.loads(saved[0]) if saved else None, migrate=saved is None,
+                                            newly_visible=newly_visible)
             except (OSError, ValueError):
                 # The parent snapshot is already published. Only retry the unfinished module copies.
                 lock.commit()

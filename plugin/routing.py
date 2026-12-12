@@ -15,6 +15,7 @@ from executables import cached_codex_version, executable as discover_executable,
 from codex_paths import codex_home, codex_environment
 from dispatch_log import lease_path, worker_alive
 from interaction_io import answer_items
+import codex_context
 import legacy_dispatch
 import run_models
 
@@ -22,7 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 
 def now_ms():
@@ -285,6 +286,10 @@ def _ensure_schema(db):
         db.execute("""CREATE INDEX IF NOT EXISTS pending_steers
             ON dispatch_steers(dispatch_id,attempt_id,created_ms) WHERE state='accepted'""")
         db.execute("PRAGMA user_version=15")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 16:
+        if "context_action" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
+            db.execute("ALTER TABLE jobs ADD COLUMN context_action TEXT")
+        db.execute("PRAGMA user_version=16")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
@@ -394,6 +399,8 @@ def active_leases(db, kind, job_id, handing_off=""):
 def claim_session(db, job, session, handing_off=""):
     if db.execute("SELECT 1 FROM deleting_sessions WHERE executor=? AND native=?", (job["executor"], session)).fetchone():
         raise ValueError(localize("正在删除这段原生会话，请等待删除完成"))
+    if job["executor"] == "codex":
+        codex_context.require_idle(db, session, now_ms())
     key = f"session:{job['executor']}:{session}"
     conflicts = [dict(row) for row in active_leases(db, "session", job["id"], handing_off) if row["resource_key"] == key]
     if conflicts:
@@ -618,8 +625,10 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
                           ON CONFLICT(id) DO UPDATE SET effort=excluded.effort""", (job_id, job["effort"]))
             db.execute("UPDATE jobs SET effort=? WHERE id=?", (effort, job_id))
     if retry:
+        if job["executor"] == "codex" and job["native_session_id"]:
+            codex_context.require_idle(db, job["native_session_id"], now_ms())
         db.execute("DELETE FROM job_events WHERE job_id=?", (job_id,))
-        db.execute("UPDATE jobs SET native_session_id=NULL,native_rollout_path=NULL,native_turn_id=NULL,transport_kind=NULL WHERE id=?", (job_id,))
+        db.execute("UPDATE jobs SET native_session_id=NULL,native_rollout_path=NULL,native_turn_id=NULL,transport_kind=NULL,context_action=NULL WHERE id=?", (job_id,))
     stamp = now_ms()
     attempt = uuid.uuid4().hex
     db.execute("""UPDATE jobs SET executor=?,status='running',started=?,updated=?,attempt_id=?,
@@ -1875,7 +1884,9 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             if version >= 6:
                 columns += ",attempt_id,ended_ms"
             if version >= 9:
-                columns += ",native_session_id"
+                columns += ",native_session_id,native_turn_id"
+            if version >= 16:
+                columns += ",context_action"
             columns += "," + lineage_columns(version)
         columns += "," + followup_mode_column(db)
         rows = {r["id"]: r for r in db.execute(f"""SELECT {columns} FROM jobs WHERE {where}
@@ -1920,6 +1931,8 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                           native_session_id=sid)
             fields.update(interaction_snapshot(db, did, row["attempt_id"] if version >= 6 else "", version))
             continuation[did] = fields
+            if version >= 16 and row["executor"] == "codex" and sid and row["native_turn_id"]:
+                codex_context.action_fields(fields, row, traces[did], now_ms())
             workdir = _resolve_lineage_workdir(db, row, traces[did])
             if (not resolve_continuations or not sid or row["status"] not in ("completed", "aborted", "failed")
                     or not workdir):
@@ -1928,7 +1941,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             if key not in heads:
                 heads[key] = native_session_head(db, *key)
             if heads[key] and heads[key]["id"] == did:
-                fields["can_continue"] = True
+                fields["can_continue"] = fields.get("compact_action", {}).get("state") != "running"
                 fields["continue_revision"] = dispatch_status.summary(row["conversation"], did, db=db)["revision"]
     for s in sessions:
         for t in s["turns"]:
@@ -1947,6 +1960,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                     t.setdefault("codex_speed", row["codex_speed"])
                     if trace.get("tokens"):
                         t["tokens"] = trace["tokens"]
+                    codex_context.merge_snapshot(t, trace)
                     # CLI item IDs cover the full command lifecycle. Rollouts also
                     # report the same completed commands, often with different IDs.
                     commands = [e for e in trace.get("events", []) if e["kind"] == "command"]
@@ -1997,6 +2011,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             finish_turn(turn, end or updated, format_time)
         if row["executor"] == "codex" and "codex_speed" in row.keys():
             turn["codex_speed"] = row["codex_speed"]
+            codex_context.merge_snapshot(turn, trace)
         turn.update(turn_worker_fields(row, trace))
         turn.update(continuation[did])
         turn.update(run_models.labels(row, trace))

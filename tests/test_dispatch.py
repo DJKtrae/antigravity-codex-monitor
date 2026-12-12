@@ -2013,6 +2013,105 @@ class GitWorkspaceTests(unittest.TestCase):
             self.assertIn(f"160000 {v2} 0\texcluded_pkg/child".encode("ascii"),
                           git(checkout, "ls-files", "--stage", "-z", "--", "excluded_pkg/child").stdout)
 
+    def test_sparse_growth_keeps_other_directories_pending_and_initializes_new_gitlinks(self):
+        git = dispatch_workspace.git
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",
+                GIT_ALLOW_PROTOCOL="file", ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+            root = Path(tmp).resolve()
+            repo, lib = root / "repo", root / "lib"
+            for folder in (lib, repo):
+                folder.mkdir()
+                git(folder, "init", "-q")
+                for name in ("app", "docs", "tools"):
+                    (folder / name).mkdir()
+                    (folder / name / "file").write_bytes(b"base")
+                if folder == repo:
+                    git(repo, "submodule", "add", "-q", lib, "tools/lib")
+                git(folder, "add", ".")
+                git(folder, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+            git(repo, "submodule", "deinit", "-f", "tools/lib")
+            git(repo, "sparse-checkout", "set", "--cone", "--sparse-index", "app")
+            job = dict(id="first", conversation="room", executor="codex", cwd=str(repo), mode="write", resume="")
+            checkout = dispatch_workspace.working_directory(job)
+            git(repo, "sparse-checkout", "add", "docs", "tools")
+            git(repo, "submodule", "update", "--init", "tools/lib")
+            (repo / "tools/file").write_bytes(b"local tools")
+            (repo / "tools/lib/app/file").write_bytes(b"local module")
+            docs = dispatch_workspace.working_directory(dict(job, id="second", cwd=str(repo / "docs")))
+            self.assertEqual((docs / "file").read_bytes(), b"base")
+            self.assertFalse((checkout / "tools/file").exists())
+            tools = dispatch_workspace.working_directory(dict(job, id="third", cwd=str(repo / "tools")))
+            self.assertEqual((tools / "file").read_bytes(), b"local tools")
+            self.assertEqual((tools / "lib/app/file").read_bytes(), b"local module")
+            self.assertEqual(git(tools / "lib", "remote").stdout, b"")
+
+    def test_sparse_scope_growth_in_reused_checkout(self):
+        git = dispatch_workspace.git
+        for cone, initial in ((True, "app"), (False, "."), (True, ".")):
+            with self.subTest(cone=cone, initial=initial), tempfile.TemporaryDirectory() as tmp, patch.dict(
+                    os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0", ANTIGRAVITY_SCRATCH_DIR=str(Path(tmp) / "scratch")):
+                repo = Path(tmp).resolve() / "project"
+                for rel in ("app/code", "app/deleted", "docs/guide", "docs/staged", "docs/removed",
+                            "docs/worker", "docs/nested/指南 [1].txt", "docs/gone", "private/secret"):
+                    p = repo / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"base")
+                git(repo, "init", "-q")
+                git(repo, "add", ".")
+                git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+                options = ("--cone", "--sparse-index", "app") if cone else ("--no-cone", "/app/")
+                git(repo, "sparse-checkout", "set", *options)
+                job = dict(id="first", conversation="same", executor="codex", cwd=str(repo / initial),
+                           mode="write", resume="")
+                output = dispatch_workspace.working_directory(job)
+                checkout = output.parent if initial == "app" else output
+                self.assertFalse((checkout / "docs").exists())
+                (checkout / "app/code").write_bytes(b"staged by worker")
+                git(checkout, "add", "app/code")
+                (checkout / "app/code").write_bytes(b"worker")
+                (checkout / "app/deleted").unlink()
+                (checkout / "docs").mkdir()
+                (checkout / "docs/worker").write_bytes(b"worker")
+                git(repo, "sparse-checkout", "add", "docs" if cone else "/docs/")
+                (repo / "docs/staged").write_bytes(b"source")
+                git(repo, "add", "docs/staged")
+                (repo / "docs/removed").unlink()
+                git(repo, "rm", "-q", "docs/gone")
+                (repo / "docs/new").write_bytes(b"new")
+                (repo / "docs/worker").write_bytes(b"source")
+                before = git(repo, "status", "--porcelain", "-z").stdout
+                second = dict(job, id="second", cwd=str(repo / "docs"))
+                docs = dispatch_workspace.working_directory(second)
+                self.assertEqual(docs, checkout / "docs")
+                self.assertEqual((docs / "guide").read_bytes(), b"base")
+                self.assertEqual((docs / "nested/指南 [1].txt").read_bytes(), b"base")
+                self.assertEqual((docs / "staged").read_bytes(), b"source")
+                self.assertEqual((docs / "new").read_bytes(), b"new")
+                self.assertFalse((docs / "removed").exists())
+                self.assertFalse((docs / "gone").exists())
+                self.assertEqual((docs / "worker").read_bytes(), b"worker")
+                self.assertFalse((checkout / "private/secret").exists())
+                self.assertEqual((checkout / "app/code").read_bytes(), b"worker")
+                self.assertEqual(git(checkout, "show", ":app/code").stdout, b"staged by worker")
+                self.assertFalse((checkout / "app/deleted").exists())
+                self.assertIn(b"H docs/guide\0", git(checkout, "ls-files", "-t", "-z").stdout)
+                (docs / "guide").unlink()
+                (docs / "new").unlink()
+                self.assertEqual(dispatch_workspace.working_directory(second), docs)
+                self.assertFalse((docs / "guide").exists())
+                self.assertFalse((docs / "new").exists())
+                self.assertEqual(git(repo, "status", "--porcelain", "-z").stdout, before)
+                if cone and initial == ".":
+                    git(repo, "sparse-checkout", "disable")
+                    (repo / "private/secret").write_bytes(b"full source")
+                    full = dispatch_workspace.working_directory(dict(job, id="full", cwd=str(repo)))
+                    self.assertEqual(full, checkout)
+                    self.assertEqual((full / "private/secret").read_bytes(), b"full source")
+                    self.assertFalse((docs / "guide").exists())
+                    self.assertFalse((docs / "new").exists())
+                    self.assertEqual((full / "app/code").read_bytes(), b"worker")
+                    self.assertEqual(git(full, "show", ":app/code").stdout, b"staged by worker")
+
     def test_sparse_main_repo_create_and_extend_checkout(self):
         git = dispatch_workspace.git
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp, GIT_CONFIG_COUNT="0",

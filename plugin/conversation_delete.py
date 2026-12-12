@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import dispatch_log
+import codex_context
 import dsh_control
 from executables import codex_command
 from interaction_io import stdout_queue
@@ -286,6 +287,9 @@ def deletion_plan(db, path, dispatch_id, session_id, scope):
     if native:
         family.update(r[0] for r in db.execute("""SELECT native FROM deleting_sessions WHERE executor=? AND revision=(
             SELECT revision FROM deleting_sessions WHERE executor=? AND native=?)""", (executor, executor, native)))
+    if executor == "codex" and db.execute("PRAGMA user_version").fetchone()[0] >= 16:
+        for sid in family:
+            codex_context.require_idle(db, sid, routing.now_ms())
     group = {did: entry for did, entry in records.items() if did == dispatch_id
              or (entry.executor == executor and entry.native in family)}
     if any(entry.executor is None and entry.native in family and entry.status == "pending" for entry in records.values()):

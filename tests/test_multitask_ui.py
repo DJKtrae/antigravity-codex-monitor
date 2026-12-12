@@ -357,6 +357,15 @@ async function run(){
   check(q('.side-item[data-sid="foreign"]') && !card('foreign'),'all-history scope only changes history');
   ct.status=codex.status='completed'; ct.duration_s=30; await refresh();
   check(qa('.mt-card').length===2,'completed wave');
+  check(!q('#multi-deck-list').hidden, 'keep aborted task visible');
+  dt.status=dsh.status='completed'; await refresh();
+  check(q('#multi-deck-list').hidden, 'completed tasks folded');
+  q('#mt-heading').click();
+  check(!q('#multi-deck-list').hidden,'reopen completed tasks');
+  q('#mt-heading').click();await refresh();
+  check(q('#multi-deck-list').hidden,'preserve folded deck on refresh');
+  q('#mt-heading').click();
+  dt.status=dsh.status='aborted'; await refresh();
   card(codex.session_id).click();
   for(const detail of qa('#chat-feed details')) detail.open=true;
   await until(()=>q('.step-out')?.textContent.includes('output line'),'expanded command body');
@@ -433,7 +442,11 @@ async function run(){
   await refresh();
   const form=()=>q('form[data-parent]'), input=()=>form()?.querySelector('textarea');
   const type=text=>{input().value=text;input().dispatchEvent(new Event('input',{bubbles:true}));};
-  card('left').click(); type('left draft'); input().focus(); input().setSelectionRange(2,4);
+  card('left').click();
+  const replyDrawer=()=>form().closest('.reply-drawer');
+  check(!replyDrawer().open, 'steer form starts folded');
+  replyDrawer().querySelector('summary').click();
+  type('left draft'); input().focus(); input().setSelectionRange(2,4);
   const originalInput=input();
   const button=()=>form().querySelector('button');
   check(!input().disabled && !input().readOnly && !button().disabled && button().textContent==='插队发送' &&
@@ -446,6 +459,8 @@ async function run(){
   check(input()===originalInput && doc().activeElement===input() && input().selectionStart===2 &&
     input().selectionEnd===4 && input().value==='left draft','preserve editor, cursor and draft');
   card('right').click(); check(!input().value && !button().disabled,'terminal turn ready with an empty draft');
+  check(!replyDrawer().open,'continuation starts folded');
+  replyDrawer().querySelector('summary').click();
   button().click(); check(!input().validity.valid && replies.length===0,'empty reply requires text');
   type('right draft'); card('left').click();
   check(input().value==='left draft' && doc().activeElement===input() && input().selectionStart===2 && input().selectionEnd===4,'restore parent draft and selection');

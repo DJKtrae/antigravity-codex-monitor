@@ -289,6 +289,7 @@ class ContinueTests(unittest.TestCase):
             throw Error('Panel timed out: '+document.querySelector('#chat-feed').textContent);
           };
           const form=await until(()=>document.querySelector('form[data-parent=first]'));
+          form.closest('details').querySelector('summary').click();
           const input=form.querySelector('textarea');
           input.value='reply from standalone';
           input.dispatchEvent(new Event('input',{bubbles:true}));

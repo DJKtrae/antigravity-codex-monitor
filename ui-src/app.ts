@@ -77,6 +77,9 @@ type Turn = {
   files: FileSummary[];
   cmd_count: number;
   tokens: TokenStats | null;
+  native_session_id?: string;
+  compact_action?: {state: 'idle' | 'queued' | 'running' | 'completed' | 'failed'; turn_id: string; error?: string};
+  codex_context?: {used?: number; window?: number; updated_ms?: number; compacting?: boolean; compactions?: number};
 };
 type Session = {
   history_preview?: boolean;
@@ -274,6 +277,7 @@ let feedUpdateDeferred = false;
 const taskScrollPositions = new Map<string, number>();
 const taskLogDetails = new Map<string, {open: string[]; inner: Map<string, number>}>();
 let deckExpanded = false;
+let deckFolded: boolean | undefined;
 
 function cardId(s: Session): string {
   return s.dispatch_ids?.[0] || s.session_id;
@@ -943,6 +947,131 @@ function fmtCompactTok(n: number): string {
   return String(n);
 }
 
+type CompactOperation = 'start' | 'queue' | 'cancel';
+const compactPending = new Set<string>();
+let confirmCompact = '';
+let compactError = '';
+
+async function requestCompact(turn: Turn, operation: CompactOperation, key: string): Promise<void> {
+  if (!turn.compact_action || compactPending.has(key)) return;
+  compactPending.add(key);
+  confirmCompact = compactError = '';
+  const args = {dispatch_id:turn.dispatch_id, conversation_id:turn.conversation_id,
+    session_id:turn.native_session_id, turn_id:turn.compact_action.turn_id, action:operation};
+  renderContext(turn, 'codex');
+  try {
+    let result: {state?:string; error?:string} | undefined;
+    if (isWebMode) {
+      const response = await fetch('/api/dispatch/compact', {method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'compact'}, body:JSON.stringify(args)});
+      result = await response.json();
+    } else if (app && connected) {
+      const reply = await app.callServerTool({name:'compact_codex_context', arguments:args});
+      result = reply.structuredContent as typeof result;
+    }
+    if (!result?.state || result.error) throw Error(result?.error || tr("请重新加载 Monitor MCP 后重试"));
+    if (turn.compact_action && ['queued','running','idle'].includes(result.state)) {
+      turn.compact_action.state = result.state as 'queued' | 'running' | 'idle';
+      turn.compact_action.error = '';
+    }
+  } catch (error) {
+    if (document.getElementById('codex-context')?.dataset.turn === key) {
+      compactError = error instanceof Error ? error.message : tr("压缩请求失败，请重试");
+    }
+  } finally {
+    compactPending.delete(key);
+    lastFingerprint = '';
+    quietPolls = 0;
+    render();
+    void pollNow();
+  }
+}
+
+function renderContext(turn?: Turn, executor?: Executor): void {
+  const bar = document.getElementById('codex-context') as HTMLDetailsElement | null;
+  if (!bar) return;
+  const context = executor === 'codex' ? turn?.codex_context : undefined;
+  const {used, window: limit, updated_ms, compactions = 0} = context || {};
+  const action = executor === 'codex' && turn?.dispatch_id && turn.native_session_id && turn.conversation_id
+    && (!hostConversation || turn.conversation_id === hostConversation) && !demoMode ? turn.compact_action : undefined;
+  const running = turn?.status === 'running' || !!turn?.worker_running;
+  const compacting = action?.state === 'running' || (context?.compacting && running);
+  const queued = action?.state === 'queued';
+  const canCompact = !!action && !compacting && action.state !== 'completed' && (queued || running || turn?.can_continue);
+  const measured = !compacting && typeof used === 'number' && Number.isSafeInteger(used) && used >= 0
+    && typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0;
+  bar.hidden = !measured && !compacting && !compactions && !canCompact;
+  const key = bar.hidden ? '' : JSON.stringify([turn?.dispatch_id || turn?.turn_id, action?.turn_id]);
+  if (bar.dataset.turn !== key) {
+    bar.open = false;
+    bar.dataset.turn = key;
+    confirmCompact = compactError = '';
+    delete bar.dataset.revision;
+  }
+  if (bar.hidden || !turn) return;
+  const operation: CompactOperation = queued ? 'cancel' : running ? 'queue' : 'start';
+  const busy = compactPending.has(key);
+  if (!canCompact || confirmCompact !== key + operation) confirmCompact = '';
+  const confirming = !!confirmCompact;
+  const revision = JSON.stringify([language, used, limit, updated_ms, compacting, compactions, action, canCompact,
+    operation, busy, confirming, compactError]);
+  if (bar.dataset.revision === revision) return;
+  bar.dataset.revision = revision;
+  const percent = measured ? Math.min(100, 100 * used / limit) : 0;
+  const high = percent >= 85;
+  const warn = percent >= 70;
+  bar.dataset.tone = high ? 'high' : warn ? 'warn' : 'normal';
+  bar.querySelector('.ctx-label')!.textContent = tr("上下文");
+  bar.querySelector('summary')!.title = tr("按 Codex 最新上报的用量估算。达到 70% 和 85% 时提醒，自动压缩时机由 Codex 决定。");
+  bar.querySelector('strong')!.textContent = compacting ? tr("正在压缩…") :
+    measured ? Number(percent.toFixed(1)) + '%' : compactions ? tr("已压缩") : tr("待上报");
+  const meter = bar.querySelector('meter')!;
+  meter.hidden = !measured;
+  meter.value = percent;
+  bar.querySelector('.ctx-hint')!.textContent = compacting ? '' : queued ? tr("已排队") :
+    action?.state === 'failed' ? tr("压缩失败") : high ? tr("建议压缩") : warn ? tr("留意余量") :
+    compactions && measured ? tr("已压缩 {0} 次", compactions) : '';
+  const counts = measured ? [
+    tr("已用 {0}", used.toLocaleString('en-US')), tr("剩余 {0}", Math.max(0, limit - used).toLocaleString('en-US')),
+    tr("上限 {0} tokens", limit.toLocaleString('en-US')),
+  ] : [];
+  bar.querySelector('.ctx-counts')!.innerHTML = counts.map(label => '<span>' + esc(label) + '</span>').join('');
+  const meta: string[] = [];
+  if (compactions) meta.push(tr("本轮压缩 {0} 次", compactions));
+  if (updated_ms && !compacting) meta.push(tr("更新于 {0}", new Date(updated_ms).toLocaleTimeString(
+    language === 'en' ? 'en-US' : 'zh-CN', {hour12:false})));
+  bar.querySelector('.ctx-meta')!.textContent = meta.join(' · ');
+  const info = bar.querySelector<HTMLElement>('.ctx-info')!;
+  const error = compactError || action?.error;
+  info.classList.toggle('ctx-error', !!error && !confirming);
+  info.textContent = confirming ? (running ? tr("本轮正常结束后生成摘要，可能消耗额度。已自动压缩则跳过。") :
+    tr("Codex 将用摘要替换较早的上下文，可能消耗额度。")) :
+    error || (compacting ? tr("Codex 正在整理对话，完成后将更新用量。") :
+    queued ? tr("本轮结束后压缩，不打断当前任务。") :
+    !measured ? (compactions ? tr("等待 Codex 上报压缩后的用量。") : tr("等待 Codex 上报上下文用量。")) :
+    !action && !turn.dispatch_id && !demoMode ? tr("独立会话请在原 Codex 客户端压缩。") :
+    high ? tr("继续同一任务时可以压缩上下文，切换任务时建议新建会话。") : '');
+  const btn = bar.querySelector<HTMLButtonElement>('#ctx-compact')!;
+  const dismiss = bar.querySelector<HTMLButtonElement>('#ctx-dismiss')!;
+  dismiss.hidden = !confirming;
+  btn.hidden = !canCompact;
+  btn.disabled = busy;
+  btn.classList.toggle('confirm', confirming);
+  btn.textContent = busy ? tr("提交中…") : queued ? tr("取消排队") : confirming ?
+    (running ? tr("确认排队") : tr("确认压缩")) : tr("手动压缩");
+  const reset = () => { confirmCompact = ''; renderContext(turn, executor); };
+  dismiss.onclick = () => { reset(); btn.focus(); };
+  bar.ontoggle = () => { if (!bar.open && confirmCompact) reset(); };
+  btn.onclick = () => {
+    if (!bar.open || bar.dataset.turn !== key || busy || !canCompact) return;
+    if (queued || confirming) void requestCompact(turn, operation, key);
+    else {
+      confirmCompact = key + operation;
+      renderContext(turn, executor);
+    }
+  };
+}
+
 function usageSummary(tokens: TokenStats): string {
   const percent = typeof tokens.input === 'number' && tokens.input > 0 && typeof tokens.cached === 'number'
     ? tr(" · 缓存 ") + Math.round(tokens.cached / tokens.input * 100) + '%' : '';
@@ -1516,14 +1645,17 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
   document.getElementById('chat-pane')?.classList.toggle('is-multitask', active);
   const deck = document.getElementById('multi-task-deck');
   const list = document.getElementById('multi-deck-list');
-  if (cohort.length < 4) deckExpanded = false;
+  const folded = deckFolded ?? cohort.every(s => s.status === 'completed' && !s.turns.some(t => t.pending_questions?.length));
+  if (cohort.length < 4 || folded) deckExpanded = false;
+  if (list) list.hidden = folded;
+  document.getElementById('mt-heading')?.setAttribute('aria-expanded', String(!folded));
   if (deck) {
     deck.hidden = !active;
     deck.classList.toggle('is-deck-expanded', deckExpanded);
   }
   const expand = document.getElementById('mt-expand-btn');
   if (expand) {
-    expand.hidden = cohort.length < 4;
+    expand.hidden = folded || cohort.length < 4;
     expand.setAttribute('aria-expanded', String(deckExpanded));
     expand.textContent = deckExpanded ? tr("收起") : tr("展开全部");
   }
@@ -1798,6 +1930,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     return saved;
   };
   if (sess?.history_preview) {
+    renderContext();
     // Selection triggers an immediate full read. Never render a partial log as complete.
     if (lastRenderedSid !== sess.session_id) {
       if (scroller && lastRenderedSid) taskScrollPositions.set(lastRenderedSid, prevScrollTop);
@@ -1830,6 +1963,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
   const currentFollowup = document.getElementById('followup-current');
   if (!sess) {
+    renderContext();
     if (currentFollowup) currentFollowup.textContent = followupLabel(state.pending_choice?.followup_mode ?? (demoMode ? state.followup_mode : undefined));
     for (const key of turnMeters.keys()) if (!retainedMeters.has(key)) turnMeters.delete(key);
     lastRenderedSid = null;
@@ -1855,6 +1989,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   if (currentFollowup) currentFollowup.textContent = followupLabel(activeTurn?.followup_mode ?? sess.followup_mode);
   const activeExecutor = activeTurn?.executor || sess.executor || 'codex';
   syncRouteUi(activeExecutor, activeTurn?.status || sess.status, cohort.length >= 2);
+  renderContext(activeTurn, activeExecutor);
   const tok = activeTurn?.tokens;
 
   if (metaEl) {
@@ -2189,10 +2324,12 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
         (received === latest && (received.worker_running || received.status === 'running')) || replyDrafts.has(parent));
       return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}"${received.origin ? ` data-origin="${esc(received.origin)}"` : ''}>${agBubble}${codexBubble}
         ${parent && received.conversation_id ? questionCards(received, !!owned) : ''}
-        ${composing ? `<form class="reply-compose" data-parent="${esc(parent)}">
+        ${composing ? `<details class="reply-drawer" data-key="${esc(tKey)}:reply" ${expandedKeys.has(tKey + ':reply') ? 'open' : ''}>
+          <summary><span>${canSteer(received) ? tr("插队补充") : tr("回复并继续")}</span><small></small></summary>
+          <form class="reply-compose" data-parent="${esc(parent)}">
           <textarea rows="2" required data-editor="reply:${esc(parent)}" maxlength="1000000" aria-label="${tr("回复本轮")}" placeholder="${tr("写下给执行器的回复…")}"></textarea>
           <div class="reply-actions"><small></small><button type="submit">${tr("回复并继续")}</button></div>
-          <p role="alert" hidden></p></form>` : ''}</div>`;
+          <p role="alert" hidden></p></form></details>` : ''}</div>`;
     });
 
   for (const key of turnMeters.keys()) if (!retainedMeters.has(key)) turnMeters.delete(key);
@@ -2335,7 +2472,7 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
   }
   const conversation = next.conversation_id || '';
   const reset = conversation !== (state.conversation_id || '');
-  if (reset) deckExpanded = false;
+  if (reset) { deckExpanded = false; deckFolded = undefined; }
   const cohort = computeMultiTaskCohort(sessions, conversation);
   let migrated = false;
   if (!reset) {
@@ -2553,7 +2690,7 @@ function schedulePoll() {
   if (!panelStarted || panelSuspended || paneDisposed) return;
   window.clearTimeout(pollTimer);
   const active = state.pending_choice || choiceChecks.size || state.sessions?.some(s =>
-    s.status === 'running' || s.turns.some(t => t.worker_running || t.status === 'running'));
+    s.status === 'running' || s.turns.some(t => t.worker_running || t.status === 'running' || t.compact_action?.state === 'running'));
   const delay = active || quietPolls < 2 ? 800 : Math.min(4800, quietPolls * 800);
   pollTimer = window.setTimeout(() => { void pollNow(); }, delay);
 }
@@ -3423,6 +3560,11 @@ function syncReply(form: HTMLFormElement): void {
   const draft = replyDrafts.get(parent);
   const input = form.querySelector('textarea')!;
   const text = draft?.text || '';
+  const drawer = form.closest<HTMLDetailsElement>('.reply-drawer');
+  if (drawer) {
+    drawer.querySelector('summary small')!.textContent = text ? tr("草稿") : '';
+    if (draft?.error) drawer.open = true;
+  }
   if (input.value !== text) input.value = text;
   input.readOnly = !!draft?.sending;
   input.setCustomValidity(text.trim() ? '' : tr("请先填写回复。"));
@@ -3583,7 +3725,15 @@ function wireControls(): void {
   }
   feed?.addEventListener('click', event => {
     const detail = (event.target as Element).closest('summary')?.parentElement as HTMLDetailsElement | null;
-    if (detail && !detail.open) fillDisclosure(detail);
+    if (detail && !detail.open) {
+      fillDisclosure(detail);
+      if (detail.classList.contains('reply-drawer')) requestAnimationFrame(() => {
+        if (detail.open && detail.isConnected) {
+          detail.querySelector('textarea')?.focus({preventScroll:true});
+          detail.scrollIntoView({block:'nearest'});
+        }
+      });
+    }
   });
   feed?.addEventListener('toggle', event => {
     const detail = event.target as HTMLDetailsElement;
@@ -3651,6 +3801,10 @@ function wireControls(): void {
     const form = event.target as HTMLFormElement;
     if (form.dataset.question) void sendQuestion(form);
     else void sendReply(form);
+  });
+  document.getElementById('mt-heading')?.addEventListener('click', () => {
+    deckFolded = !document.getElementById('multi-deck-list')?.hidden;
+    render();
   });
   document.getElementById('mt-expand-btn')?.addEventListener('click', () => {
     deckExpanded = !deckExpanded;
@@ -4035,6 +4189,7 @@ async function boot(): Promise<void> {
         ],
         files: [{ path: 'src/auth/token_refresh.ts', kind: 'update' }],
         cmd_count: 1,
+        codex_context: {used: 18320, window: 128000, updated_ms: now},
         tokens: { input: 15200, cached: 12400, output: 3120, reasoning: 640, total: 18320, scope: 'turn' },
       }],
     };
