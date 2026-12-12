@@ -40,6 +40,16 @@ class ReopenRequiredError(ValueError):
 
     code = "reopen_required"
 
+    def __init__(self, message, reason=""):
+        super().__init__(message)
+        self.reason = reason or None
+
+
+def _failure(message, reason=""):
+    error = ValueError(message)
+    error.reason = reason or None
+    return error
+
 
 MONITOR_ONLY_MODES = ("monitor_only",)
 MONITOR_ONLY_CONFIRM_TTL_MS = 120_000
@@ -297,7 +307,7 @@ def deletion_plan(db, path, dispatch_id, session_id, scope, *, monitor_only=Fals
     # Releases predating the job database may only have a native ID in the host's launch receipt.
     selected = records.get(dispatch_id)
     if selected and scope and selected.owner and selected.owner != scope:
-        raise ValueError(localize("这条派发记录不属于当前对话"))
+        raise _failure(localize("这条派发记录不属于当前对话"), "scope_mismatch")
     if not selected or (not selected.owner and scope) or (not selected.native and session_id != dispatch_id):
         history = legacy_dispatch.conversation_launches(scope) if scope else legacy_dispatch.history()
         proof = next((item for item in history if item.dispatch == dispatch_id and
@@ -322,11 +332,15 @@ def deletion_plan(db, path, dispatch_id, session_id, scope, *, monitor_only=Fals
             codex_context.require_idle(db, sid, routing.now_ms())
     group = {did: entry for did, entry in records.items() if did == dispatch_id
              or (entry.executor == executor and entry.native in family)}
+    if monitor_only and any(entry.owner != scope for entry in group.values()):
+        # A native family can merge jobs from different owners. Never let one
+        # owner's confirmation delete another owner's dispatch history.
+        raise _failure(localize("任务归属已变化，请刷新历史并重新选择"), "scope_mismatch")
     if any(entry.executor is None and entry.native in family and entry.status == "pending" for entry in records.values()):
-        raise ValueError(localize("这段对话还有待派任务，请等任务结束再删除"))
+        raise _failure(localize("这段对话还有待派任务，请等任务结束再删除"), "active")
     if any(entry.status not in ("completed", "failed", "aborted") for entry in group.values()) or any(
             launch_by_id.get(did, {}).get("status") == "running" for did in group):
-        raise ValueError(localize("这段对话仍有未结束的派单，请等任务结束再删除"))
+        raise _failure(localize("这段对话仍有未结束的派单，请等任务结束再删除"), "active")
     if executor not in routing.EXECUTORS:
         raise ValueError(localize("无法确定这段对话使用的执行器"))
     revision = hashlib.sha256(json.dumps(sorted(group.items()), ensure_ascii=True).encode()).hexdigest()
@@ -396,8 +410,9 @@ def monitor_only_deletion(dispatch_id, session_id, conversation_id="", confirmat
                 "mode": "monitor_only", "executor": executor, "native": bool(native),
                 "expires_ms": expires}
     if not isinstance(confirmation, str) or not confirmation or len(confirmation) > 256:
-        raise ReopenRequiredError(localize("确认已失效，请重新打开删除菜单确认"))
+        raise ReopenRequiredError(localize("确认已失效，请重新打开删除菜单确认"), "expired")
     rejection = ""
+    reason = ""
     with dispatch_log.locked(path.with_suffix(".deletion.lock")):
         with routing.connection(True) as db, dispatch_log.locked(path.with_suffix(".json.os-lock")):
             now = routing.now_ms()
@@ -405,12 +420,15 @@ def monitor_only_deletion(dispatch_id, session_id, conversation_id="", confirmat
                                 FROM deletion_tokens WHERE token=?""", (confirmation,)).fetchone()
             if row is None:
                 rejection = localize("确认已失效，请重新打开删除菜单确认")
+                reason = "expired"
             elif row["expires_ms"] <= now:
                 db.execute("DELETE FROM deletion_tokens WHERE token=?", (confirmation,))
                 rejection = localize("确认已过期，请重新打开删除菜单确认")
+                reason = "expired"
             elif (row["scope"] != scope or row["dispatch_id"] != dispatch_id or row["session_id"] != session_id):
                 db.execute("DELETE FROM deletion_tokens WHERE token=?", (confirmation,))
                 rejection = localize("确认与当前对话不匹配，请重新打开删除菜单确认")
+                reason = "scope_mismatch"
             else:
                 try:
                     launches, group, executor, native, family, revision, title = deletion_plan(
@@ -419,17 +437,19 @@ def monitor_only_deletion(dispatch_id, session_id, conversation_id="", confirmat
                     # Activity, ownership or record changes invalidate the preview.
                     db.execute("DELETE FROM deletion_tokens WHERE token=?", (confirmation,))
                     rejection = str(exc)
+                    reason = getattr(exc, "reason", None) or ""
                 else:
                     if revision != row["revision"]:
                         db.execute("DELETE FROM deletion_tokens WHERE token=?", (confirmation,))
                         rejection = localize("这段对话已有变化，请重新打开删除菜单确认")
+                        reason = "revision_changed"
                     else:
                         db.execute("DELETE FROM deletion_tokens WHERE token=?", (confirmation,))
                         finish_monitor_deletion(db, group, launches, scope, native)
         if not rejection:
             recover_launcher_cleanup(path)
     if rejection:
-        raise ReopenRequiredError(rejection)
+        raise ReopenRequiredError(rejection, reason)
     return {"deleted": True, "mode": "monitor_only", "dispatch_ids": list(group)}
 
 
@@ -440,6 +460,8 @@ def monitor_only_result(**args):
         result = {"error": str(exc)}
         if getattr(exc, "code", None):
             result["code"] = exc.code
+        if getattr(exc, "reason", None):
+            result["reason"] = exc.reason
         return result
 
 

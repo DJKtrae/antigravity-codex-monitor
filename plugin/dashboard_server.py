@@ -1525,6 +1525,31 @@ def dispatch_session_ids(dispatches, session_id, dispatch_id):
 _state_reads = {}
 _state_reads_lock = threading.Lock()
 
+HISTORY_SCOPES = ("all", "current")
+
+
+def history_scope_request(opts):
+    """Validate the optional /api/state history scope and its conversation ID.
+
+    A missing parameter keeps the historical all-history behaviour. ``current``
+    must name a valid conversation so a panel never silently searches globally.
+    """
+    get = lambda key: opts.get(key, [""])[0]
+    scope = get("history_scope")
+    selected = opts.get("conversation_id", [None])[0]
+    if scope in ("", None):
+        return "all", selected
+    if scope not in HISTORY_SCOPES:
+        raise ValueError(localize("历史范围无效，请刷新面板后重试"))
+    if scope == "current":
+        if not selected:
+            raise ValueError(localize("缺少当前对话，无法筛选历史"))
+        try:
+            selected = routing.identity(selected)
+        except ValueError:
+            raise ValueError(localize("当前对话无效，请刷新面板后重试")) from None
+    return scope, selected
+
 
 def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conversation="", query="", selection=None, preview_history=False):
     if selection is not None:
@@ -2381,9 +2406,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             get = lambda key: opts.get(key, [""])[0]
             query = get("query")[:240]
             sid, did = get("session_id")[:128], get("dispatch_id")[:128]
+            try:
+                history_scope, selected = history_scope_request(opts)
+            except ValueError as exc:
+                self.update_json({"error": str(exc), "code": "history_scope_invalid"})
+                return
             if url.path == "/api/text":
                 try:
-                    data = turn_text_page(build_state(1, sid, did), sid, get("turn_id"), did, get("field"),
+                    scoped = build_state(1, sid, did, conversation=selected or "") if history_scope == "current" else build_state(1, sid, did)
+                    data = turn_text_page(scoped, sid, get("turn_id"), did, get("field"),
                                           get("revision"), int(get("start")), MAX_PAYLOAD_BYTES)
                 except ValueError:
                     self.send_error(400)
@@ -2391,37 +2422,47 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif url.path == "/api/history":
                 try:
                     before = int(get("before"))
-                    data = event_page(build_state(1, sid, did), sid, get("turn_id"), before, MAX_PAYLOAD_BYTES)
+                    scoped = build_state(1, sid, did, conversation=selected or "") if history_scope == "current" else build_state(1, sid, did)
+                    data = event_page(scoped, sid, get("turn_id"), before, MAX_PAYLOAD_BYTES)
                 except ValueError:
                     self.send_error(400)
                     return
             else:
                 # An explicit empty ID selects standalone Codex history.
-                selected = opts.get("conversation_id", [None])[0]
                 language = preferred_language()
                 preview = get("preview") == "1"
                 force_scan = get("quota") == "force"
                 files = compute_fingerprint(sid, did, force_scan=force_scan)
-                fp = hashlib.sha256(json.dumps([language, query, sid, did, selected, preview, files]).encode()).hexdigest()
+                fp = hashlib.sha256(json.dumps(
+                    [language, query, sid, did, selected, preview, history_scope, files]).encode()).hexdigest()
                 if not force_scan and fp == get("last_fingerprint"):
                     data = {"language": language, "changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms(),
+                            "history_scope": history_scope, "supports_history_scope": True,
+                            "conversation_id": selected or "",
                             "capabilities": monitor_actions.CAPABILITIES}
                 else:
-                    data = build_state(25, sid, did, query=query, preview_history=preview)
-                    if selected is None:
-                        initial = build_state(25) if query.strip() else data
-                        selected = next((row["conversation_id"] for row in initial["sessions"] if row.get("conversation_id")), "")
-                    if selected:
-                        try:
-                            routing.identity(selected)
-                        except ValueError:
-                            self.send_error(400)
-                            return
+                    if history_scope == "current":
+                        # The conversation filter runs before the query and the
+                        # result window, so current scope never shows other chats.
+                        data = build_state(25, sid, did, conversation=selected, query=query, preview_history=preview)
                         add_conversation_tasks(data, selected, 25, sid, did, preview_history=preview)
-                    data.update(language=language, changed=True, fingerprint=fp, history_query=query, conversation_id=selected,
-                                capabilities=monitor_actions.CAPABILITIES)
+                    else:
+                        data = build_state(25, sid, did, query=query, preview_history=preview)
+                        if selected is None:
+                            initial = build_state(25) if query.strip() else data
+                            selected = next((row["conversation_id"] for row in initial["sessions"] if row.get("conversation_id")), "")
+                        if selected:
+                            try:
+                                routing.identity(selected)
+                            except ValueError:
+                                self.send_error(400)
+                                return
+                            add_conversation_tasks(data, selected, 25, sid, did, preview_history=preview)
+                    data.update(language=language, changed=True, fingerprint=fp, history_query=query,
+                                conversation_id=selected or "", history_scope=history_scope,
+                                supports_history_scope=True, capabilities=monitor_actions.CAPABILITIES)
                     if monitor_context.resolve()["host"] == "dsh":
-                        data.update(monitor_actions.panel_context(selected))
+                        data.update(monitor_actions.panel_context(selected or ""))
                     data["supports_history_previews"] = True
                     if preview and not did:
                         history_previews(data, sid)

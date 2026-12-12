@@ -907,6 +907,7 @@ ${dshLicense}
     </div>
     <div class="side-head">
       <select data-history-scope class="history-scope" aria-label="历史范围"><option value="current">当前对话</option><option value="all">全部历史</option></select>
+      <span class="history-scope-hint" data-history-scope-hint role="status" hidden></span>
       <div class="search-field">
         <svg class="search-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="M13.5 13.5L17 17" stroke-linecap="round"/></svg>
         <input id="side-search" class="ctrl-input" type="search" placeholder="搜索对话..." />
@@ -917,23 +918,26 @@ ${dshLicense}
 
   <section id="chat-pane" class="chat-pane">
     <header class="chat-header">
-      <div id="route-wide"><div class="route-control" id="route-control" hidden>
+      <div id="route-wide" class="header-route"><div class="route-control" id="route-control" hidden>
         <span class="route-label">下一个派发任务给</span><div class="route-options" id="route-options" role="group" aria-label="选择下一个派发任务的执行器">
           <button type="button" data-route-pick="codex" aria-pressed="false"><span id="route-codex-icon" aria-hidden="true"></span>Codex</button><button type="button" data-route-pick="dsh" aria-pressed="false" title="DeepSeek Harness"><svg class="route-dsh-icon" viewBox="100 140 900 790" aria-hidden="true"><path fill="currentColor" d="${dshSilhouette}"/></svg>DSH</button><button type="button" data-route-pick="claude" aria-pressed="false">Claude</button><button type="button" data-route-pick="agy" aria-pressed="false" title="Antigravity CLI"><span id="route-agy-icon" aria-hidden="true"></span>Antigravity</button>
         </div>
-        <span id="route-fast" hidden><span class="fast-group">
-          <button type="button" class="fast-switch" role="switch" aria-label="派发给 Codex 的任务速度" aria-checked="false" data-fast>
-            <span class="fast-word">Fast</span>${fastTrack()}
-          </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置">随配置</button>
-        </span></span>
-        <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
-          <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="m10 2 7 4v8l-7 4-7-4V6Zm-7 4 7 4 7-4m-7 4v8"/></svg>
-          <span class="model-entry-label"><span class="model-entry-brand" id="model-entry-brand">Codex </span>模型</span><span id="model-entry-value">跟随配置</span>
-          <span id="model-entry-effort">智能分档</span>
-        </button>
       </div></div>
-      <button type="button" id="dsh-dispatch-settings-btn" aria-haspopup="dialog" aria-controls="dsh-dispatch-settings" hidden>派单设置</button>
-      <div id="thread-meta" class="thread-meta"></div>
+      <div class="header-detail">
+        <div id="thread-meta" class="thread-meta"></div>
+        <div class="header-config">
+          <button id="model-settings-btn" type="button" aria-haspopup="dialog" aria-controls="model-settings" hidden>
+            <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="m10 2 7 4v8l-7 4-7-4V6Zm-7 4 7 4 7-4m-7 4v8"/></svg>
+            <span class="model-entry-label"><span class="model-entry-brand" id="model-entry-brand">Codex </span>模型</span><span id="model-entry-value">跟随配置</span>
+            <span id="model-entry-effort">智能分档</span>
+          </button>
+          <span id="route-fast" hidden><span class="fast-group">
+            <button type="button" class="fast-switch" role="switch" aria-label="派发给 Codex 的任务速度" aria-checked="false" data-fast>
+              <span class="fast-word">Fast</span>${fastTrack()}
+            </button><button type="button" class="speed-reset" data-reset-speed hidden title="随配置">随配置</button>
+          </span></span>
+        </div>
+      </div>
       <div class="dispatch-followup" id="dispatch-followup">
         <div class="followup-caption"><span id="followup-current"></span><button type="button" id="followup-help" aria-label="跟进方式说明" aria-describedby="followup-tip" aria-controls="followup-tip" aria-expanded="false"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6.6"/><path d="M6.15 6.1a1.86 1.86 0 0 1 3.7.3c0 1.35-1.85 1.55-1.85 3"/><circle cx="8" cy="11.3" r=".75" fill="currentColor" stroke="none"/></svg></button></div>
         <p id="followup-tip" role="tooltip" popover="manual" hidden>派单时优先使用事件通知，任务有结果或需要你回答时，会通知原对话。事件通知不可用时，改用定时跟进。</p>
@@ -1021,7 +1025,7 @@ ${dshLicense}
     <div class="compact-switcher">
       <details id="task-picker" class="task-picker">
         <summary id="task-trigger" aria-label="切换查看的任务"></summary>
-        <div class="task-options"><div class="history-tools"><select data-history-scope class="history-scope" aria-label="历史范围"><option value="current">当前对话</option><option value="all">全部历史</option></select><input id="picker-search" class="ctrl-input" type="search" aria-label="搜索历史" placeholder="搜索历史任务" /></div><div id="task-options"></div></div>
+        <div class="task-options"><div class="history-tools"><select data-history-scope class="history-scope" aria-label="历史范围"><option value="current">当前对话</option><option value="all">全部历史</option></select><span class="history-scope-hint" data-history-scope-hint role="status" hidden></span><input id="picker-search" class="ctrl-input" type="search" aria-label="搜索历史" placeholder="搜索历史任务" /></div><div id="task-options"></div></div>
       </details>
     </div>
 
@@ -1065,7 +1069,7 @@ ${dshLicense}
     <div id="service-update" class="route-notice" role="status" hidden>监控服务仍在使用旧版。重新加载 Monitor MCP 或重启 Antigravity 即可启用对话隔离和历史搜索。</div>
     <div id="mixed-route" class="mixed-route" hidden></div>
     <button type="button" id="reopen-choice" class="reopen-choice" hidden>待派任务 · 选择执行器</button>
-    <div id="conversation-menu" role="menu" aria-label="对话操作" hidden>
+    <div id="conversation-menu" role="menu" aria-label="对话操作" popover="manual" hidden>
       <button type="button" role="menuitem" data-menu-stop disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="4.5" y="4.5" width="11" height="11" rx="2"/></svg><span data-stop-label>中止本单</span></button>
       <button type="button" role="menuitem" data-menu-delete>${trashIcon}<span data-delete-label>永久删除此对话</span></button>
       <p data-stop-error role="alert" hidden></p>
@@ -1083,23 +1087,18 @@ ${dshLicense}
       </div>
       <p id="language-error" role="alert"></p>
     </dialog>
-    <dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-title delete-detail">
+    <dialog id="delete-dialog" class="governance-dialog" aria-labelledby="delete-heading" aria-describedby="delete-title delete-detail">
       <h2 id="delete-heading">永久删除此对话？</h2>
       <p id="delete-title" data-delete-title></p><p id="delete-detail" data-delete-detail></p>
       <p data-delete-error role="alert" hidden></p>
-      <div class="delete-actions"><button type="button" data-delete-cancel autofocus>取消</button><button type="button" data-delete-confirm disabled>永久删除</button></div>
+      <p data-delete-status role="status" hidden></p>
+      <div class="delete-actions"><button type="button" data-delete-review hidden>重新核对</button><button type="button" data-delete-cancel autofocus>取消</button><button type="button" data-delete-confirm disabled>永久删除</button></div>
     </dialog>
-    <dialog id="project-dialog" aria-labelledby="project-heading" aria-describedby="project-title project-detail">
+    <dialog id="project-dialog" class="governance-dialog" aria-labelledby="project-heading" aria-describedby="project-title project-detail">
       <h2 id="project-heading">隐藏项目？</h2>
       <p id="project-title" data-project-title></p><p id="project-detail" data-project-detail></p>
       <p data-project-error role="alert" hidden></p>
       <div class="delete-actions"><button type="button" data-project-cancel autofocus>取消</button><button type="button" data-project-confirm disabled>隐藏项目</button></div>
-    </dialog>
-    <dialog id="dsh-dispatch-settings" class="choice" aria-labelledby="dsh-dispatch-title">
-      <div class="choice-head"><h2 id="dsh-dispatch-title">派单设置</h2>
-        <form method="dialog"><button class="choice-later">关闭</button></form></div>
-      <div id="route-narrow"></div>
-      <p id="dsh-dispatch-notice" class="choice-notice" role="status" hidden></p>
     </dialog>
     <dialog id="model-settings" class="choice" aria-labelledby="model-title">
       <div class="choice-head"><h2 id="model-title" tabindex="-1" autofocus>Codex 模型</h2>

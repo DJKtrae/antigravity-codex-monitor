@@ -360,5 +360,9 @@
   "缺少当前对话，无法删除 Monitor 记录": "The current conversation is required to delete Monitor records.",
   "确认已失效，请重新打开删除菜单确认": "This confirmation is no longer valid. Reopen the delete menu to confirm.",
   "确认已过期，请重新打开删除菜单确认": "This confirmation has expired. Reopen the delete menu to confirm.",
-  "确认与当前对话不匹配，请重新打开删除菜单确认": "This confirmation does not match the current conversation. Reopen the delete menu to confirm."
+  "确认与当前对话不匹配，请重新打开删除菜单确认": "This confirmation does not match the current conversation. Reopen the delete menu to confirm.",
+  "历史范围无效，请刷新面板后重试": "Invalid history scope. Refresh the panel and try again.",
+  "缺少当前对话，无法筛选历史": "The current conversation is required to filter history.",
+  "当前对话无效，请刷新面板后重试": "The current conversation is invalid. Refresh the panel and try again.",
+  "任务归属已变化，请刷新历史并重新选择": "The task's conversation changed. Refresh history and select it again."
 }

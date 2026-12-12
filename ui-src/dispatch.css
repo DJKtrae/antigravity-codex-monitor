@@ -3,32 +3,31 @@
 [data-route=dsh],[data-executor=dsh]{--action:var(--clay);--provider:var(--clay);--secondary:var(--ink-2);--history:var(--clay-soft);--neutral-tag:var(--surface-warm)}
 [data-theme=dark][data-route=dsh],[data-theme=dark] [data-executor=dsh]{--action:var(--clay);--secondary:var(--ink-2);--history:var(--clay-soft);--on-action:#0f1520}
 #route-options {
-  position: relative; isolation: isolate; display: inline-grid; grid-template-columns: repeat(3, 1fr);
-  justify-self: start; width: max-content;
+  position: relative; isolation: isolate; display: inline-grid;
+  grid-template-columns: repeat(4, minmax(var(--monitor-route-min, 5rem), 1fr));
+  gap: var(--monitor-route-gap, 4px);
+  justify-self: start; width: max-content; max-width: 100%; min-width: 0;
+  overflow-x: auto; overflow-y: hidden; overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
 }
-#route-options::before {
-  content: ''; position: absolute; z-index: -1; inset: 3px auto 3px 3px;
-  width: calc((100% - 10px) / 3); border-radius: inherit; pointer-events: none;
-  background-color: #b5532f; box-shadow: 0 1px 4px #0002; opacity: 0;
-}
-#route-options[data-slide=codex]::before, #route-options[data-slide=dsh]::before, #route-options[data-slide=claude]::before { opacity: 1; }
-#route-options[data-slide=dsh]::before { transform: translateX(calc(100% + 2px)); background-color: #2563eb; }
-[data-theme=dark] #route-options[data-slide=dsh]::before { background-color: #4d8bff; }
-#route-options[data-slide=claude]::before { transform: translateX(calc(200% + 4px)); background-color: #663e91; }
+/* Four equal cells paint their own selection; there is no three-cell slider. */
+#route-options::before { display: none; content: none; }
 #route-options button {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  min-width: 0; white-space: nowrap;
   color: var(--ink-2); background: transparent; box-shadow: none; font-weight: 550;
 }
-#route-options[data-slide=codex] [data-route-pick=codex],
-#route-options[data-slide=dsh] [data-route-pick=dsh],
-#route-options[data-slide=claude] [data-route-pick=claude] { color: white; }
-[data-theme=dark] #route-options[data-slide=dsh] [data-route-pick=dsh] { color: #0f1520; }
+#route-options button[aria-pressed=true] { font-weight: 650; }
+#route-options button[data-route-pick=codex][aria-pressed=true] { color: #fff; background: #b5532f; box-shadow: 0 1px 4px #0002; }
+#route-options button[data-route-pick=dsh][aria-pressed=true] { color: #fff; background: #2563eb; box-shadow: 0 1px 4px #0002; }
+#route-options button[data-route-pick=claude][aria-pressed=true] { color: #fff; background: #663e91; box-shadow: 0 1px 4px #0002; }
+#route-options button[data-route-pick=agy][aria-pressed=true] { color: #fff; background: var(--ag-accent, #5268a8); box-shadow: 0 1px 4px #0002; }
+[data-theme=dark] #route-options button[data-route-pick=dsh][aria-pressed=true] { color: #0f1520; background: #4d8bff; }
 #route-options button:disabled { opacity: 1; }
 #route-options button[data-unavailable=true] { opacity: .55; }
 @media (prefers-reduced-motion:no-preference) {
-  #route-options::before { transition: transform 310ms cubic-bezier(.22,1,.36,1), background-color 270ms ease, opacity 140ms ease; }
   #route-options { transition: background-color 270ms ease; }
-  #route-options button { transition: color 180ms ease; }
+  #route-options button { transition: color 180ms ease, background-color 180ms ease; }
 }
 .claude-icon { font-weight: 750; line-height: 1; }
 [data-route=claude], [data-executor=claude] { --provider: #663e91; }
@@ -864,22 +863,140 @@ html[lang="en"] #model-settings[data-executor="dsh"] {
   .pulse-dot, .header-run-dot, .status-dot.running, .typing-dots span, .spinner { animation:none; }
 }
 #route-wide { display: contents; }
-#dsh-dispatch-settings-btn { display: none; }
 #model-status { flex: none; max-height: 25%; overflow: auto; overflow-wrap: anywhere; }
 
 @media (max-width: 780px) {
-  #dsh-dispatch-settings-btn:not([hidden]) {
-    display: inline-flex; align-items: center; min-height: 34px; padding: 5px 9px;
-    border: 1px solid var(--border); border-radius: 8px; color: var(--ink);
-    background: var(--surface); font: 600 12px/1.35 var(--sans); cursor: pointer;
-  }
   [data-dsh-panel] .choice { width: calc(100% - 16px); max-height: calc(100% - 16px); }
   [data-dsh-panel] #model-settings { width: calc(100% - 16px); }
-  #route-narrow .route-control { display: flex; flex-direction: column; align-items: stretch; gap: 12px; white-space: normal; }
-  #route-narrow .route-label { padding: 0; font-size: 13px; }
-  #route-narrow .route-options button { min-height: 34px; }
-  #route-narrow #route-fast .speed-reset:not([hidden]) { display: inline-block !important; min-height: 32px; }
-  #route-narrow #model-settings-btn { max-width: 100%; min-height: 34px; justify-self: start; }
   [data-dsh-panel] #model-options [role="option"],
   [data-dsh-panel] #model-picker-value { white-space: normal; overflow-wrap: anywhere; }
 }
+
+/* ---------------------------------------------------------------------------
+   DSH sidebar header: four equal executor cells, then project/model details,
+   then panel actions. Shared hosts keep their original header rules.
+--------------------------------------------------------------------------- */
+[data-dsh-panel] {
+  --monitor-header-gap: 8px;
+  --monitor-hit-size: 44px;
+  --monitor-route-gap: 4px;
+  --monitor-route-min: clamp(5rem, 10vw, 6.25rem);
+  --monitor-menu-inset: 8px;
+  --monitor-menu-gap: 6px;
+  --monitor-dialog-inset: 12px;
+  --monitor-dialog-max: 420px;
+}
+[data-dsh-panel] #route-wide { display: flex; }
+[data-dsh-panel] .chat-pane > .chat-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  grid-template-areas: "route actions" "detail detail" "follow follow";
+  align-items: center;
+  column-gap: var(--monitor-header-gap);
+  row-gap: var(--monitor-header-gap);
+  flex-wrap: nowrap;
+  padding: 10px 20px;
+}
+[data-dsh-panel] .chat-header > .header-route { grid-area: route; min-width: 0; display: flex; }
+[data-dsh-panel] .chat-header > .header-detail {
+  grid-area: detail; display: grid; grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center; gap: var(--monitor-header-gap); min-width: 0;
+}
+[data-dsh-panel] .chat-header > .dispatch-followup { grid-area: follow; justify-self: start; min-width: 0; }
+[data-dsh-panel] .chat-header > .header-controls {
+  grid-area: actions; justify-content: flex-end; flex-wrap: wrap; margin-left: 0; min-width: 0;
+}
+[data-dsh-panel] .chat-header .thread-meta { display: block; flex: initial; min-width: 0; overflow: visible; }
+[data-dsh-panel] .chat-header .route-control { display: flex; width: 100%; min-width: 0; gap: var(--monitor-header-gap); }
+[data-dsh-panel] .chat-header .route-control > .route-label { display: none; }
+[data-dsh-panel] .chat-header .route-control > .route-options {
+  flex: 1; min-width: 0; width: auto; max-width: 100%;
+  overflow-x: auto; overflow-y: hidden; overscroll-behavior-inline: contain;
+}
+[data-dsh-panel] .chat-header #route-options button {
+  min-height: var(--monitor-hit-size); padding-inline: 4px; font-size: 12px;
+}
+[data-dsh-panel] .chat-header .header-config {
+  display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap;
+  gap: 6px; min-width: 0;
+}
+[data-dsh-panel] .chat-header #model-settings-btn {
+  min-height: var(--monitor-hit-size); min-inline-size: 0; max-inline-size: 100%;
+  flex-wrap: wrap; white-space: normal;
+}
+[data-dsh-panel] .chat-header #model-entry-value {
+  max-inline-size: none; min-inline-size: 0; overflow-wrap: anywhere; white-space: normal;
+}
+[data-dsh-panel] .chat-header #route-fast { display: inline-flex; align-items: center; }
+[data-dsh-panel] .chat-header .thread-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+[data-dsh-panel] .chat-header .thread-name { min-width: 0; overflow-wrap: anywhere; }
+[data-dsh-panel] .chat-header .thread-sub {
+  display: flex; flex-wrap: wrap; gap: 2px 8px; white-space: normal; overflow: visible; text-overflow: clip;
+}
+[data-dsh-panel] .chat-header .thread-sub .who { flex: none; }
+[data-dsh-panel] .chat-header .thread-sub .info {
+  display: flex; flex-wrap: wrap; gap: 2px 8px; min-width: 0; overflow: visible; text-overflow: clip;
+}
+[data-dsh-panel] .chat-header .thread-sub .info > span { margin-inline-start: 0; overflow-wrap: anywhere; }
+[data-dsh-panel] .history-scope { min-height: var(--monitor-hit-size); }
+.history-scope-hint { display: block; margin: 2px 0 5px; color: var(--ink-3); font: 11px/1.4 var(--sans); }
+.history-scope-hint[hidden] { display: none; }
+.history-tools .history-scope-hint { flex-basis: 100%; margin: 0; }
+
+/* Middle widths: executor row first; actions move under project details. */
+@media (max-width: 1099px) {
+  [data-dsh-panel] .chat-pane > .chat-header {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "route" "detail" "follow" "actions";
+  }
+  [data-dsh-panel] .chat-header > .header-detail { grid-template-columns: minmax(0, 1fr); }
+  [data-dsh-panel] .chat-header .header-config { justify-content: flex-start; }
+  [data-dsh-panel] .chat-header > .header-controls { justify-content: flex-start; }
+}
+/* Narrow sidebar: full executor names, two-line project, model on its own row. */
+@media (max-width: 380px) {
+  [data-dsh-panel] .chat-pane > .chat-header { padding-inline: 8px; }
+  [data-dsh-panel] .chat-header #route-options { gap: 3px; padding: 3px 2px; }
+  [data-dsh-panel] .chat-header #route-options button { padding-inline: 2px; font-size: 12px; }
+  [data-dsh-panel] .chat-header #route-options svg,
+  [data-dsh-panel] .chat-header #route-options .mini-icon { display: none !important; }
+  [data-dsh-panel] .chat-header .header-config {
+    display: grid; grid-template-columns: minmax(0, 1fr); justify-items: stretch; width: 100%;
+  }
+  [data-dsh-panel] .chat-header #model-settings-btn { width: 100%; justify-content: flex-start; }
+  [data-dsh-panel] .chat-header #route-fast { justify-self: start; }
+  [data-dsh-panel] .chat-header #route-fast .fast-word { display: inline !important; font-size: 11px; }
+  [data-dsh-panel] .chat-header .thread-name {
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    white-space: normal; overflow-wrap: anywhere;
+  }
+  [data-dsh-panel] .chat-header #language-btn,
+  [data-dsh-panel] .chat-header #theme-btn,
+  [data-dsh-panel] .chat-header #refresh-btn,
+  [data-dsh-panel] .chat-header #check-update-btn { display: none !important; }
+  [data-dsh-panel] .chat-header #more-wrap { display: block; }
+  [data-dsh-panel] .chat-header > .header-controls { gap: 6px; }
+}
+/* Keep DSH project metadata visible even when the shared header hides it. */
+@media (max-width: 780px) {
+  [data-dsh-panel] .chat-header:has(.route-control:not([hidden])) .thread-meta { display: block; }
+  [data-dsh-panel] .chat-header:has(.route-control:not([hidden])) .thread-meta:has(.question-badge) {
+    display: block; order: initial; grid-column: auto; grid-row: auto; min-width: 0; flex-basis: auto;
+  }
+}
+
+/* Shared hosts keep their original flat header flow through the new wrappers. */
+.chat-header > .header-detail, .chat-header .header-config { display: contents; }
+
+/* The shared model-button :has() rules use an ID and outrank the layout
+   block above. Restate the DSH grid with the same specificity. */
+[data-dsh-panel] .chat-header:has(#model-settings-btn:not([hidden])) .route-control { display: flex; }
+[data-dsh-panel] .chat-header:has(#model-settings-btn:not([hidden])) > .header-controls { grid-area: actions; margin-left: 0; }
+@media (max-width: 1099px) {
+  [data-dsh-panel] .chat-header:has(#model-settings-btn:not([hidden])) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+  }
+}
+
+.is-scope-pending { pointer-events: none; opacity: .6; }

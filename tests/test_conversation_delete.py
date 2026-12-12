@@ -28,11 +28,12 @@ class ConversationDeletionTests(unittest.TestCase):
         history.start()
         self.addCleanup(history.stop)
 
-    def job(self, did, native, status="completed", *, executor="dsh", resume="", handoff="", cwd=""):
+    def job(self, did, native, status="completed", *, executor="dsh", resume="", handoff="", cwd="", owner="owner"):
         with routing.connection(True) as db:
             db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,executor,status,
-                          created,started,updated,trace) VALUES(?,'owner','same title',?,'read-only','low',?,?,?,
-                          1,1,1,?)""", (did, cwd, resume, executor, status, json.dumps({"session_id":native, "handoff_from":handoff})))
+                          created,started,updated,trace) VALUES(?,?,'same title',?,'read-only','low',?,?,?,
+                          1,1,1,?)""", (did, owner, cwd, resume, executor, status,
+                                         json.dumps({"session_id":native, "handoff_from":handoff})))
             db.execute("INSERT INTO job_events VALUES(?,1,'{}')", (did,))
 
     def call(self, did, token="", scope="owner"):
@@ -86,6 +87,7 @@ class ConversationDeletionTests(unittest.TestCase):
             db.execute("UPDATE deletion_tokens SET expires_ms=0 WHERE token=?", (plan["confirmation"],))
         expired = self.monitor_call("expiring", sid, plan["confirmation"])
         self.assertEqual(expired.get("code"), "reopen_required")
+        self.assertEqual(expired.get("reason"), "expired")
         self.assertIn("过期", expired["error"])
         with routing.connection() as db:
             self.assertTrue(db.execute("SELECT 1 FROM jobs WHERE id='expiring'").fetchone())
@@ -106,8 +108,21 @@ class ConversationDeletionTests(unittest.TestCase):
             db.execute("UPDATE jobs SET status='running' WHERE id='activity'")
         changed = self.monitor_call("activity", sid, plan["confirmation"])
         self.assertEqual(changed.get("code"), "reopen_required")
+        self.assertEqual(changed.get("reason"), "active")
         with routing.connection() as db:
             self.assertTrue(db.execute("SELECT 1 FROM jobs WHERE id='activity'").fetchone())
+            self.assertEqual(db.execute("SELECT count(*) FROM deletion_tokens").fetchone()[0], 0)
+
+    def test_monitor_only_rejects_a_family_with_another_owner(self):
+        sid = "session-shared-family"
+        self.job("mine", sid)
+        self.job("foreign", sid, owner="other")
+        plan = self.monitor_call("mine", sid)
+        self.assertIn("error", plan)
+        self.assertEqual(plan.get("reason"), "scope_mismatch")
+        with routing.connection() as db:
+            self.assertEqual({row[0] for row in db.execute("SELECT id FROM jobs")}, {"mine", "foreign"})
+            self.assertFalse(db.execute("SELECT 1 FROM deleted_monitor_associations").fetchone())
             self.assertEqual(db.execute("SELECT count(*) FROM deletion_tokens").fetchone()[0], 0)
 
     def test_auto_hide_empty_probe_from_workspace_registry(self):

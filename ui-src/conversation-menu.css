@@ -33,30 +33,55 @@
 .conversation-row .task-tick:empty { display: none; }
 .task-section .conversation-more { right: 4px; bottom: 50%; transform: translateY(50%); width: 27px; height: 32px; }
 #conversation-menu {
-  position: fixed; z-index: 30; width: max-content; max-width: calc(100vw - 16px); padding: 4px;
+  position: fixed; z-index: 30; inset: auto; margin: 0; width: max-content;
+  max-inline-size: calc(100vw - var(--monitor-menu-inset, 8px) * 2);
+  max-block-size: calc(100vh - var(--monitor-menu-inset, 8px) * 2);
+  overflow: auto; overscroll-behavior: contain; padding: 4px;
   border: 1px solid var(--border); border-radius: 11px; background: var(--surface);
   box-shadow: 0 7px 23px #15130f22, 0 2px 4px #15130f0c;
 }
+#conversation-menu:popover-open { display: block; }
+[data-dsh-panel] .conversation-row { display: flex; align-items: stretch; gap: 4px; }
+[data-dsh-panel] .conversation-row > .side-item,
+[data-dsh-panel] .conversation-row > .task-option { flex: 1; min-width: 0; }
+[data-dsh-panel] .conversation-row .conversation-more {
+  position: static; inset: auto; transform: none; flex: none; align-self: center;
+  width: var(--monitor-hit-size); height: auto; min-height: var(--monitor-hit-size);
+}
+[data-dsh-panel] .conversation-row .side-item { padding-right: 9px; }
+[data-dsh-panel] .conversation-row .task-option { padding-right: 9px; }
+[data-dsh-panel] .conversation-row .side-item-head .status-dot { position: static; }
+[data-dsh-panel] .task-section .conversation-more { right: auto; bottom: auto; transform: none; height: auto; }
 #conversation-menu button { width: 100%; display: flex; gap: 9px; align-items: center; padding: 7px 10px; cursor: pointer;
   color: var(--crimson); background: transparent; border: 0; border-radius: 7px; font: 500 12px/1.5 var(--sans); }
 #conversation-menu button:enabled:hover { background: var(--crimson-soft); }
 #conversation-menu button:disabled { color: var(--ink-2); opacity: .55; cursor: default; }
 #conversation-menu [data-stop-error] { max-width: 230px; margin: 4px 10px; color: var(--crimson); font-size: 12px; }
 #conversation-menu svg { width: 15px; height: 15px; }
-#delete-dialog, #project-dialog { box-sizing: border-box; width: min(354px,calc(100% - 28px)); max-height: calc(100% - 28px);
-  padding: 23px; overflow: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--border);
-  border-radius: 17px; box-shadow: 0 16px 60px #16130d33; font: 13px/1.65 var(--sans); }
-#delete-dialog::backdrop, #project-dialog::backdrop { background: #17150f52; backdrop-filter: blur(2px); }
-#delete-dialog h2, #project-dialog h2 { margin: 0; font-size: 18px; line-height: 1.4; font-weight: 650; }
-#delete-dialog [data-delete-title], #project-dialog [data-project-title] { margin: 14px 0 9px; padding-inline-start: 10px; border-inline-start: 2px solid var(--border);
-  font-weight: 550; overflow-wrap: anywhere; max-height: 24vh; overflow: auto; }
-#delete-dialog [data-delete-detail], #delete-dialog [data-delete-error],
-#project-dialog [data-project-detail], #project-dialog [data-project-error] { margin: 8px 0; color: var(--ink-2); }
-#delete-dialog [data-delete-error], #project-dialog [data-project-error] { color: var(--crimson); }
-.delete-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 21px; }
-.delete-actions button { min-height: 33px; border-radius: 8px; padding: 5px 13px; font: 550 12px var(--sans); cursor: pointer;
+.governance-dialog, #delete-dialog, #project-dialog {
+  box-sizing: border-box;
+  width: min(var(--monitor-dialog-max, 420px), calc(100% - var(--monitor-dialog-inset, 12px) * 2));
+  max-height: calc(100% - var(--monitor-dialog-inset, 12px) * 2);
+  padding: 23px; overflow: auto; overscroll-behavior: contain;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 17px; box-shadow: 0 16px 60px #16130d33; font: 13px/1.65 var(--sans);
+}
+.governance-dialog::backdrop, #delete-dialog::backdrop, #project-dialog::backdrop { background: #17150f52; backdrop-filter: blur(2px); }
+.governance-dialog h2, #delete-dialog h2, #project-dialog h2 { margin: 0; font-size: 18px; line-height: 1.4; font-weight: 650; }
+.governance-dialog [data-delete-title], #delete-dialog [data-delete-title], #project-dialog [data-project-title] {
+  margin: 14px 0 9px; padding-inline-start: 10px; border-inline-start: 2px solid var(--border);
+  font-weight: 550; overflow-wrap: anywhere; max-height: 24vh; overflow: auto;
+}
+.governance-dialog [data-delete-detail], .governance-dialog [data-delete-error], .governance-dialog [data-delete-status],
+#delete-dialog [data-delete-detail], #delete-dialog [data-delete-error], #delete-dialog [data-delete-status],
+#project-dialog [data-project-detail], #project-dialog [data-project-error] { margin: 8px 0; color: var(--ink-2); overflow-wrap: anywhere; }
+.governance-dialog [data-delete-error], #delete-dialog [data-delete-error], #project-dialog [data-project-error] { color: var(--crimson); }
+.governance-dialog [data-delete-status], #delete-dialog [data-delete-status] { color: var(--ink); }
+.delete-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 21px; }
+.delete-actions button { min-height: var(--monitor-hit-size, 44px); border-radius: 8px; padding: 5px 13px; font: 550 12px var(--sans); cursor: pointer;
   border: 1px solid var(--border); background: var(--surface); color: var(--ink); }
 .delete-actions button:hover { background: var(--surface-warm); }
+.delete-actions [data-delete-review] { margin-inline-end: auto; color: var(--accent-text, var(--clay)); border-color: color-mix(in srgb, var(--clay) 36%, var(--border)); }
 .delete-actions [data-delete-confirm], .delete-actions [data-project-confirm] { color: white; background: #a53c35; border-color: transparent; }
 .delete-actions [data-delete-confirm]:hover, .delete-actions [data-project-confirm]:hover { background: #90312b; }
 .delete-actions :disabled { opacity: .52; cursor: default; }

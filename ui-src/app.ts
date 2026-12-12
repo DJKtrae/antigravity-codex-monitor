@@ -3,7 +3,7 @@ import {
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
 import { bindShell, language, tr, type Language } from './language';
-import { wireConversationMenu, type DeleteReply, type StopTarget } from './conversation-menu';
+import { wireConversationMenu, type DeleteReply, type StopTarget, type Target } from './conversation-menu';
 import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
 import { wireQuota, type CodexQuota } from './quota';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
@@ -110,6 +110,8 @@ type DashboardState = {
   capabilities?: {dispatch?: boolean; models?: boolean; delete?: boolean};
   hidden_projects?: HiddenProject[];
   supports_history_previews?: boolean;
+  supports_history_scope?: boolean;
+  history_scope?: 'all' | 'current';
   new_chat_defaults?: boolean;
   language?: Language;
   pending_questions?: QuestionNotice[];
@@ -228,6 +230,10 @@ let connecting = false;
 let retryAfter = 0;
 let retryDelay = 500;
 let allHistory = isWebMode;
+let lastGoodHistoryScope = allHistory;
+let historyScopePending = false;
+let historyScopeFailed = '';
+let historyScopeBaselineReset = false;
 let refreshExecutors = false;
 let forceQuotaPending = false;
 let searchTimer = 0;
@@ -476,12 +482,128 @@ function conversationGovernanceEnabled(): boolean {
     : typeof readOnly === 'undefined' || !readOnly;
 }
 
+// A legacy row may only borrow Session.conversation_id when a single dispatch
+// maps one-to-one to it. Never fill an owner from the page's current chat.
+function turnOwner(session: Session, turn: Turn): string {
+  if (turn.conversation_id) return turn.conversation_id;
+  const ids = (session.dispatch_ids || []).filter(Boolean);
+  if (!session.conversation_id || !turn.dispatch_id || !ids.includes(turn.dispatch_id)) return '';
+  // Legacy snapshots may omit turn owners entirely. Only borrow the row's own
+  // Session.conversation_id when the row has no competing owner information
+  // (one dispatch, or no turn anywhere carries a conversation).
+  const unambiguous = ids.length === 1
+    || (session.turns || []).every(t => !t.dispatch_id || !t.conversation_id);
+  return unambiguous ? session.conversation_id : '';
+}
+
+function conversationHasDeleteTarget(session: Session): boolean {
+  if (!session.dispatch_ids?.length) return false;
+  const turns = session.turns || [];
+  const last = turns.at(-1);
+  if (last?.dispatch_id && !turnOwner(session, last)) return false;
+  return turns.some(t => !!t.dispatch_id && !!turnOwner(session, t));
+}
+
 function conversationRow(session: Session, list: string, selectButton: string): string {
-  if (!session.dispatch_ids?.length || !conversationGovernanceEnabled()) return selectButton;
+  if (!conversationGovernanceEnabled() || !conversationHasDeleteTarget(session)) return selectButton;
   return `<div class="conversation-row">${selectButton}<button type="button" class="conversation-more"
     data-more-session="${esc(session.session_id)}" data-list="${list}" aria-label="${tr("{0} · 更多操作", esc(taskTitle(session)))}"
     aria-haspopup="menu" aria-controls="conversation-menu" aria-expanded="false" title="${tr("更多操作")}">
     <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="3" r="1.35"/><circle cx="8" cy="8" r="1.35"/><circle cx="8" cy="13" r="1.35"/></svg></button></div>`;
+}
+
+function historyScopeConversation(): string {
+  return viewedConversation || state.conversation_id || '';
+}
+
+function historyScopeSupported(): boolean {
+  if (!isDshPanel) return true;
+  // Unknown until the first response. The request itself is harmless for old
+  // services; a missing echo then locks the panel back to all history.
+  return state.supports_history_scope !== false;
+}
+
+function syncHistoryScopeBusy(): void {
+  for (const id of ['side-list', 'task-options']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.setAttribute('aria-busy', String(historyScopePending));
+    el.classList.toggle('is-scope-pending', historyScopePending);
+  }
+}
+
+function syncHistoryScopeControls(): void {
+  const scopes = [...document.querySelectorAll<HTMLSelectElement>('[data-history-scope]')];
+  const supported = historyScopeSupported();
+  const hasCurrent = !!historyScopeConversation();
+  if (isDshPanel && (!supported || !hasCurrent)) allHistory = true;
+  let hint = '';
+  if (isDshPanel) {
+    if (!supported) hint = tr("历史范围暂不可用");
+    else if (!hasCurrent) hint = tr("选择一个有关联的任务后可查看当前对话");
+    else if (historyScopeFailed) hint = historyScopeFailed;
+  }
+  for (const scope of scopes) {
+    const current = scope.querySelector<HTMLOptionElement>('option[value="current"]');
+    if (isDshPanel) {
+      scope.disabled = !supported;
+      scope.value = allHistory ? 'all' : 'current';
+      if (current) current.disabled = !supported || !hasCurrent;
+      scope.title = hint || tr("历史范围");
+    } else {
+      scope.value = allHistory ? 'all' : 'current';
+      scope.disabled = isWebMode;
+      if (current) current.disabled = false;
+      scope.title = tr("历史范围");
+    }
+  }
+  for (const note of document.querySelectorAll<HTMLElement>('[data-history-scope-hint]')) {
+    note.textContent = hint;
+    note.hidden = !hint;
+  }
+  syncHistoryScopeBusy();
+}
+
+function changeHistoryScope(select: HTMLSelectElement): void {
+  const next = select.value === 'current' ? 'current' : 'all';
+  if (choiceBusy || (isDshPanel && (!historyScopeSupported() || (next === 'current' && !historyScopeConversation())))) {
+    syncHistoryScopeControls();
+    return;
+  }
+  if ((next === 'all') === allHistory) { syncHistoryScopeControls(); return; }
+  allHistory = next === 'all';
+  historyScopePending = true;
+  historyScopeFailed = '';
+  historyScopeBaselineReset = true;
+  window.clearTimeout(searchTimer);
+  searchTimer = 0;
+  pinnedTarget = null;
+  pinResolved = false;
+  document.getElementById('task-picker')?.removeAttribute('open');
+  (document.getElementById('delete-dialog') as HTMLDialogElement | null)?.close();
+  document.getElementById('more-menu')?.setAttribute('hidden', '');
+  stateEpoch++;
+  lastFingerprint = '';
+  syncHistoryScopeControls();
+  void pollNow();
+}
+
+function settleHistoryScope(next: DashboardState): void {
+  if (!isDshPanel) return;
+  const actual = next.history_scope === 'current' ? 'current' : next.history_scope === 'all' ? 'all' : null;
+  if (actual) {
+    if (actual !== (allHistory ? 'all' : 'current')) allHistory = actual === 'all';
+    lastGoodHistoryScope = allHistory;
+    historyScopePending = false;
+    if (next.supports_history_scope === false) historyScopeFailed = tr("历史范围暂不可用");
+    else historyScopeFailed = '';
+  } else if (historyScopePending) {
+    // Older services ignore the parameter and do not echo a scope.
+    allHistory = lastGoodHistoryScope;
+    historyScopePending = false;
+    historyScopeFailed = tr("历史范围暂不可用");
+  }
+  syncHistoryScopeControls();
 }
 
 type ProjectDialogTarget = {mode: 'hide' | 'restore'; key: string; name: string; root: string; opener?: HTMLButtonElement | null};
@@ -1359,6 +1481,7 @@ function selectSession(sessionId: string | null): void {
     choiceError = '';
     refresh = true;
   }
+  if (isDshPanel) syncHistoryScopeControls();
   if (refresh) {
     stateEpoch++;
     lastFingerprint = '';
@@ -1378,13 +1501,16 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   if (!control) return;
   if (isDshPanel) document.getElementById('readonly-badge')!.hidden = dispatchEnabled();
   if (!dispatchEnabled()) {
-    for (const id of ['route-control', 'dsh-dispatch-settings-btn', 'empty-model-actions', 'reopen-choice', 'route-notice', 'mixed-route']) {
+    for (const id of ['route-control', 'empty-model-actions', 'reopen-choice', 'route-notice', 'mixed-route']) {
       const node = document.getElementById(id);
       if (node) node.hidden = true;
     }
-    for (const id of ['model-settings', 'first-choice', 'dsh-dispatch-settings']) {
+    for (const id of ['model-settings', 'first-choice']) {
       (document.getElementById(id) as HTMLDialogElement | null)?.close();
     }
+    const fast = document.getElementById('route-fast');
+    if (fast) fast.hidden = true;
+    syncModelSettings(false);
     return;
   }
   const pending = state.pending_choice;
@@ -1423,14 +1549,12 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
       button.hidden = !emptyExecutors.includes(button.dataset.emptyModel as Executor);
     }
   }
-  const showModels = modelSettingsEnabled() && bound && (!modelActions || modelActions.hidden)
+  const showModels = modelSettingsEnabled() && bound && !pending && (!modelActions || modelActions.hidden)
     && route !== 'agy' && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
-  control.hidden = !showRoute && !showModels;
+  // The model pill now lives outside the route block, so the route control
+  // only needs to hide itself when there is no executor row to show.
+  control.hidden = !showRoute;
   control.classList.toggle('model-only', !showRoute && showModels);
-  if (isDshPanel) {
-    document.getElementById('dsh-dispatch-settings-btn')!.hidden = control.hidden;
-    if (control.hidden) (document.getElementById('dsh-dispatch-settings') as HTMLDialogElement).close();
-  }
   const showCodexSpeed = showRoute && route === 'codex';
   document.getElementById('route-fast')!.hidden = !showCodexSpeed;
   const effortButton = document.getElementById('choice-effort') as HTMLButtonElement | null;
@@ -1484,7 +1608,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     btn.hidden = fast === 'inherit';
     btn.disabled = choiceBusy;
   });
-  const toolbarFast = control.querySelector?.<HTMLButtonElement>('#route-fast [data-fast]');
+  const toolbarFast = document.querySelector<HTMLButtonElement>('#route-fast [data-fast]');
   if (toolbarFast) {
     toolbarFast.dataset.source = fast;
     toolbarFast.title = unknown ? tr("跟随项目配置，当前速度待确认。点击开启 Fast。") : speedHint(fast, enabled);
@@ -1543,9 +1667,6 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const routeNotice = document.getElementById('route-notice')!;
   routeNotice.hidden = show || !message;
   document.getElementById('route-message')!.textContent = message;
-  const settingsNotice = document.getElementById('dsh-dispatch-notice')!;
-  settingsNotice.textContent = message;
-  settingsNotice.hidden = !message;
   document.querySelectorAll<HTMLButtonElement>('[data-retry]').forEach((btn) => { btn.hidden = !reason; });
   const releaseDialog = document.getElementById('release-dialog') as HTMLDialogElement | null;
   if (show && !dialog.open && !releaseDialog?.open) {
@@ -2120,7 +2241,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const picker = document.getElementById('task-picker') as HTMLDetailsElement | null;
   const sideEl = document.getElementById('side-list');
   const menusKey = (picker || sideEl) && JSON.stringify([language, new Date().toDateString(), selectedSid, state.history_session_ids,
-    showHiddenProjects, hiddenProjects.map(h => [h.key, h.name, h.root]), [...userToggledGroups],
+    conversationGovernanceEnabled(), showHiddenProjects, hiddenProjects.map(h => [h.key, h.name, h.root]), [...userToggledGroups],
     list.map(s => [s.session_id, s.project_key, s.project, s.project_root, s.cwd,
       s.executor, s.direction, s.status, taskTitle(s), s.turns.length, s.turns[0]?.started_ms,
       s.turns.length ? turnModel(s.turns[s.turns.length - 1]) : s.model, !!s.dispatch_ids?.length, waitingBadge(s)]),
@@ -2232,7 +2353,15 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       lastRoundMarkup = [];
       lastRenderedSid = null;
       feedEl.textContent = tr("正在加载执行记录…");
-      if (metaEl) metaEl.textContent = taskTitle(sess);
+      if (metaEl) {
+        metaEl.setAttribute('aria-busy', 'true');
+        metaEl.innerHTML = `
+          <div class="thread-title-group" title="${esc(sess.cwd)}">
+            <div class="thread-title-row"><span class="thread-name">${esc(sess.project)}</span></div>
+            <div class="thread-sub" role="status"><span class="who">${executorIcon(sess.executor, true)}${esc(executorLabel(sess.executor))}</span>
+              <span class="info"><span>${tr("正在加载执行记录…")}</span></span></div>
+          </div>`;
+      }
     }
     return;
   }
@@ -2284,6 +2413,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const tok = activeTurn?.tokens;
 
   if (metaEl) {
+    metaEl.removeAttribute('aria-busy');
     metaEl.setAttribute?.('data-executor', activeExecutor);
     const dirLabel = sess.direction === 'local_codex' ? tr("独立 Codex") : executorLabel(activeExecutor);
     const subBits = [
@@ -2691,6 +2821,8 @@ function isDashboardState(value: unknown): value is DashboardState {
   if (data.history_session_ids !== undefined && (!Array.isArray(data.history_session_ids)
       || !data.history_session_ids.every(id => typeof id === 'string'))) return false;
   if (data.route_executor != null && !validExecutor(data.route_executor)) return false;
+  if (data.history_scope !== undefined && data.history_scope !== 'all' && data.history_scope !== 'current') return false;
+  if (data.supports_history_scope !== undefined && typeof data.supports_history_scope !== 'boolean') return false;
   if (data.pending_choice != null && (typeof data.pending_choice.dispatch_id !== 'string' || typeof data.pending_choice.prompt !== 'string')) return false;
   if (data.executors && executors.some(key => (key !== 'claude' && key !== 'agy' || data.executors?.[key])
       && typeof data.executors?.[key]?.available !== 'boolean')) return false;
@@ -2740,6 +2872,8 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
   if (resumeClock) scheduleClock();
   if (next.fingerprint) lastFingerprint = next.fingerprint;
   if (next.changed === false) {
+    settleHistoryScope(next);
+    historyScopeBaselineReset = false;
     updateQuota();
     return;
   }
@@ -2809,10 +2943,13 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
     const currentSelected = scoped.find(s => s.session_id === selectedSid);
     const keepSelection = !reset && currentSelected &&
       (currentSelected.status === 'running' || currentSelected.session_id === inspectedSession);
-    if (!preserveSelection && !keepSelection && autoFollow && newest && !pinnedTarget && !document.activeElement?.closest('.reply-compose, .question-card')
+    const baselineOnly = historyScopeBaselineReset;
+    if (!preserveSelection && !baselineOnly && !keepSelection && autoFollow && newest && !pinnedTarget
+        && !document.activeElement?.closest('.reply-compose, .question-card')
         && (!reset || newest.s.status === 'running' && !viewedConversation)) selectedSid = newest.s.session_id;
     if (ordered.length) followedStart = Math.max(followedStart, ordered[0].started);
     observedRounds = new Set(ordered.map((r) => r.key));
+    historyScopeBaselineReset = false;
   }
   const cliVersion = next.executors?.codex.version;
   if (cliVersion !== state.executors?.codex.version && dialogModelExecutor === 'codex') {
@@ -2823,6 +2960,8 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
     }
   }
   state = next;
+  historyScopeBaselineReset = false;
+  settleHistoryScope(next);
   releasePanel?.localVersion(cliVersion);
   const explicitFocus = !!(next.focus_session_id || next.focus_dispatch_id);
   if (explicitFocus) {
@@ -2868,7 +3007,11 @@ async function loadEarlier(button: HTMLButtonElement): Promise<void> {
     const params = {session_id: session.session_id, turn_id: turn.turn_id, dispatch_id: turn.dispatch_id || ''};
     let page: EventPage | undefined;
     if (isWebMode) {
-      const response = await fetch('/api/history?' + new URLSearchParams({...params, before:String(before)}));
+      const scope = isDshPanel ? {
+        history_scope: allHistory ? 'all' : 'current',
+        conversation_id: viewedConversation || state.conversation_id || '',
+      } : {};
+      const response = await fetch('/api/history?' + new URLSearchParams({...params, before:String(before), ...scope}));
       if (response.ok) page = await response.json();
     } else if (app) {
       const response = await app.callServerTool({name: 'get_monitor_events', arguments: {
@@ -2908,7 +3051,11 @@ async function loadTurnText(button: HTMLButtonElement): Promise<void> {
     while (true) {
       let page: {text?: unknown; next?: unknown} | undefined;
       if (isWebMode) {
-        const response = await fetch('/api/text?' + new URLSearchParams({...params, start:String(start)}));
+        const scope = isDshPanel ? {
+          history_scope: allHistory ? 'all' : 'current',
+          conversation_id: viewedConversation || state.conversation_id || '',
+        } : {};
+        const response = await fetch('/api/text?' + new URLSearchParams({...params, start:String(start), ...scope}));
         if (response.ok) page = await response.json();
       } else if (app) {
         const response = await app.callServerTool({name:'get_monitor_text', arguments:{...params, ...scope, start}});
@@ -3068,8 +3215,11 @@ async function pollNow(): Promise<void> {
       const params = new URLSearchParams({last_fingerprint: lastFingerprint, query: searchQuery,
         session_id: requestedSession, dispatch_id: pinnedTarget?.dispatchId || ''});
       if (selectedSid) params.set('preview', '1');
-      const deckConversation = viewedConversation ?? (searchQuery ? state.conversation_id : undefined);
+      const boundConversation = viewedConversation || state.conversation_id || '';
+      const deckConversation = viewedConversation
+        ?? ((searchQuery || (isDshPanel && !allHistory)) ? boundConversation || undefined : undefined);
       if (deckConversation != null) params.set('conversation_id', deckConversation);
+      if (isDshPanel) params.set('history_scope', allHistory ? 'all' : 'current');
       sentForce = forceQuotaPending;
       forceQuotaPending = false;
       if (sentForce) params.set('quota', 'force');
@@ -3101,6 +3251,12 @@ async function pollNow(): Promise<void> {
     }
     if (epoch !== stateEpoch) return;
     if (!isDashboardState(data)) throw new Error('Invalid dashboard state');
+    if (isDshPanel) {
+      const supported = Object.hasOwn(data as object, 'history_scope');
+      (data as DashboardState).supports_history_scope = supported;
+      if (!supported) (data as DashboardState).history_scope = 'all';
+      state.supports_history_scope = supported;
+    }
     let redrawCapability = false;
     if (isDshPanel && (data.changed !== false || Object.hasOwn(data, 'capabilities'))) {
       const before = state.capabilities;
@@ -3145,6 +3301,12 @@ async function pollNow(): Promise<void> {
     if (sentForce) { forceQuotaPending = true; retryForce = true; }
     if (epoch === stateEpoch) {
       setLiveBadge(false, "重连中");
+      if (isDshPanel && historyScopePending) {
+        allHistory = lastGoodHistoryScope;
+        historyScopePending = false;
+        historyScopeFailed = tr("切换历史范围失败，请重试");
+        syncHistoryScopeControls();
+      }
       if (readOnly && !readOnlySyncFailed) {
         showReadOnlySyncError(true);
         if (isDshPanel) render();
@@ -3295,25 +3457,9 @@ function wireOverflowMenu(): void {
   matchMedia('(max-width: 780px)').addEventListener('change', () => close());
 }
 
-function wireDshDispatchSettings(): void {
-  const narrow = matchMedia('(max-width: 780px)');
-  const trigger = document.getElementById('dsh-dispatch-settings-btn') as HTMLButtonElement;
-  const dialog = document.getElementById('dsh-dispatch-settings') as HTMLDialogElement;
-  const wideSlot = document.getElementById('route-wide')!;
-  const control = document.getElementById('route-control')!;
-  const placeControls = () => {
-    if (narrow.matches) document.getElementById('route-narrow')!.append(control);
-    else {
-      dialog.close();
-      wideSlot.append(control);
-    }
-  };
-  narrow.addEventListener('change', placeControls);
-  placeControls();
-  trigger.onclick = () => {
-    if (dispatchEnabled() && dshConversationBound()) dialog.showModal();
-  };
-}
+// DSH keeps the route control in the header at every width. The former
+// breakpoint move into a duplicate dialog split the same state across two
+// entry points and is intentionally gone.
 
 
 function modelOptions(): HTMLButtonElement[] {
@@ -4229,6 +4375,84 @@ function wireFollowupHint(): void {
   document.addEventListener('keydown', event => { if (event.key === 'Escape' && !tip.hidden) show(false); });
 }
 
+function resolveConversationTarget(sid: string): Target | undefined {
+  if (!conversationGovernanceEnabled()) return;
+  const session = state.sessions?.find(s => s.session_id === sid);
+  if (!session || !session.dispatch_ids?.length) return;
+  const turns = session.turns || [];
+  const last = turns.at(-1);
+  // The latest displayed turn decides whether the row is unambiguous. A row
+  // whose last dispatch lost its owner is never repaired from the current page.
+  if (last?.dispatch_id && !turnOwner(session, last)) return;
+  const turn = [...turns].reverse().find(t => !!t.dispatch_id && !!turnOwner(session, t));
+  if (!turn?.dispatch_id) return;
+  const owner = turnOwner(session, turn);
+  if (!owner) return;
+  const running = turn.status === 'running' || turn.worker_running;
+  const stop = !readOnly && running && !!turn.cancel_token
+    ? {dispatch_id: turn.dispatch_id, run_token: turn.cancel_token, conversation_id: owner, all_history: allHistory}
+    : undefined;
+  return {
+    title: taskTitle(session), session_id: sid, dispatch_id: turn.dispatch_id,
+    conversation_id: owner, all_history: allHistory, stop,
+    mode: isWebMode ? 'monitor_only' : undefined,
+    // DSH does not offer a stop action here, so explain why deleting is unavailable.
+    blockedReason: isDshPanel && running ? tr("任务运行中，结束后可删除") : undefined,
+  };
+}
+
+async function requestConversationDeletion(target: Target, confirmation: string): Promise<DeleteReply> {
+  if (!conversationGovernanceEnabled()) throw Error(tr("当前面板不允许删除任务记录"));
+  const body = {
+    conversation_id: target.conversation_id, dispatch_id: target.dispatch_id,
+    session_id: target.session_id, mode: target.mode, all_history: target.all_history,
+    confirmation,
+  };
+  let result: DeleteReply | null | undefined;
+  let status = 0;
+  if (isWebMode) {
+    const response = await fetch('/api/conversation/delete', {
+      method: 'POST', headers: {'Content-Type': 'application/json', 'X-Monitor-Action': 'delete'},
+      body: JSON.stringify(body),
+    }).catch(() => { throw Error(tr("删除服务暂时不可用，请稍后重试")); });
+    status = response.status;
+    result = await response.json().catch(() => null);
+  } else if (app && connected) {
+    const reply = await app.callServerTool({name: 'delete_monitor_chat', arguments: body});
+    result = reply.structuredContent as DeleteReply | undefined;
+  } else {
+    throw Error(tr("面板尚未连接，请稍后重试"));
+  }
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    const failure = Error(status === 403 ? tr("请求来源无效，请刷新面板后重试") : tr("删除服务返回了无效响应")) as
+      Error & {code?: string; reason?: string};
+    failure.code = status === 403 ? 'forbidden' : 'invalid_response';
+    throw failure;
+  }
+  if (result.error || (!isWebMode && !app) || (isWebMode && status >= 400)) {
+    const failure = Error(result.error || `${tr("删除未完成")} (HTTP ${status || 0})`) as
+      Error & {code?: string; reason?: string};
+    failure.code = result.code;
+    failure.reason = result.reason;
+    throw failure;
+  }
+  return result;
+}
+
+function applyConversationDeletion(target: Target, ids: string[]): void {
+  stateEpoch++;
+  state.sessions = state.sessions?.filter(s => {
+    if (!ids.some(id => matchesDispatch(s, id))) return true;
+    // A native row can keep turns from another owner or residual records.
+    // Only drop it locally when every dispatch it represents was confirmed.
+    return (s.dispatch_ids || []).some(id => !ids.includes(id));
+  });
+  if (pinnedTarget?.sessionId === target.session_id || ids.includes(pinnedTarget?.dispatchId || '')) pinnedTarget = null;
+  lastFingerprint = '';
+  render();
+  void pollNow();
+}
+
 function wireControls(): void {
   wireFollowupHint();
   const feed = document.getElementById('chat-feed');
@@ -4334,45 +4558,14 @@ function wireControls(): void {
     if (card?.dataset.sid) selectSession(card.dataset.sid);
   };
   if (!forceReadOnly) wireModelSettings();
-  if (isDshPanel) wireDshDispatchSettings();
   wireOverflowMenu();
   if (isWebMode) wireProjectGovernance();
-  if (conversationGovernanceEnabled()) refreshConversationMenu = wireConversationMenu(sid => {
-    if (demoMode) return;
-    const session = state.sessions?.find(s => s.session_id === sid);
-    const did = session?.dispatch_ids?.[0];
-    if (!session || !did) return;
-    const scope = {conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:isWebMode || allHistory};
-    const turn = session.turns.at(-1);
-    const stop = !readOnly && turn && (turn.status === 'running' || turn.worker_running) && turn.dispatch_id && turn.cancel_token
-      ? {...scope, dispatch_id:turn.dispatch_id, run_token:turn.cancel_token} : undefined;
-    return {...scope, session_id:sid, dispatch_id:did, title:taskTitle(session), stop,
-      mode:isWebMode ? 'monitor_only' : undefined};
-  }, async ({session_id, dispatch_id, conversation_id, all_history, mode}, confirmation) => {
-    const args = {session_id, dispatch_id, conversation_id, all_history, confirmation, ...(mode ? {mode} : {})};
-    let result: DeleteReply | undefined;
-    if (isWebMode) {
-      const response = await fetch('/api/conversation/delete', {method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'delete'}, body:JSON.stringify(args)});
-      result = await response.json();
-    } else if (app && connected) {
-      const reply = await app.callServerTool({name:'delete_monitor_chat', arguments:args});
-      result = reply.structuredContent as DeleteReply | undefined;
-    }
-    if (!result || result.error) {
-      const failure = Error(result?.error || tr("请重新加载 Monitor MCP 后重试")) as Error & {code?: string};
-      failure.code = result?.code;
-      throw failure;
-    }
-    return result;
-  }, (target, ids) => {
-    stateEpoch++;
-    state.sessions = state.sessions?.filter(s => s.session_id !== target.session_id && !ids.some(id => matchesDispatch(s, id)));
-    if (pinnedTarget?.sessionId === target.session_id || ids.includes(pinnedTarget?.dispatchId || '')) pinnedTarget = null;
-    lastFingerprint = '';
-    render();
-    void pollNow();
-  }, requestStop, !readOnly);
+  // Wire once at boot. Governance capability can arrive later through polling,
+  // so it must not decide whether the document-level delegate exists.
+  refreshConversationMenu = wireConversationMenu(
+    sid => demoMode ? undefined : resolveConversationTarget(sid),
+    requestConversationDeletion, applyConversationDeletion, requestStop, !readOnly,
+    () => { lastFingerprint = ''; void pollNow(); });
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
   const agyRouteIcon = document.getElementById('route-agy-icon');
@@ -4542,17 +4735,9 @@ function wireControls(): void {
   }
   const scopes = [...document.querySelectorAll<HTMLSelectElement>('[data-history-scope]')];
   for (const scope of scopes) {
-    scope.value = allHistory ? 'all' : 'current';
-    scope.disabled = isWebMode;
-    scope.onchange = () => {
-      if (choiceBusy) { scope.value = allHistory ? 'all' : 'current'; return; }
-      allHistory = scope.value === 'all';
-      for (const other of scopes) other.value = scope.value;
-      stateEpoch++; lastFingerprint = ''; pinnedTarget = null;
-      choiceBusy = false;
-      void pollNow();
-    };
+    scope.onchange = () => changeHistoryScope(scope);
   }
+  syncHistoryScopeControls();
   const refreshBtn = document.getElementById('refresh-btn');
   if (refreshBtn) {
     refreshBtn.onclick = () => {
@@ -4643,7 +4828,8 @@ function bindHost(host: App): void {
     }
     if (hostConversation !== state.conversation_id) earlierEvents.clear();
     allHistory = !hostConversation;
-    document.querySelectorAll<HTMLSelectElement>('[data-history-scope]').forEach(el => { el.value = allHistory ? 'all' : 'current'; });
+    lastGoodHistoryScope = allHistory;
+    syncHistoryScopeControls();
     viewedConversation = null;
     if (!hostConversation) {
       const {sessions, focus_session_id, focus_dispatch_id} = result.structuredContent;

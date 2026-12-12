@@ -464,5 +464,22 @@
   "Monitor 任务 {0} 个，原生会话 {1} 个。": "{0} Monitor task(s), {1} native session(s).",
   "仅可隐藏没有任务和原生会话的项目；请先逐项删除该项目的任务。": "Only projects with no tasks and no native sessions can be hidden. Delete this project's tasks individually first.",
   "正在处理…": "Working…",
-  "项目操作未完成": "The project action did not finish"
+  "项目操作未完成": "The project action did not finish",
+  "历史范围暂不可用": "History scope is unavailable.",
+  "选择一个有关联的任务后可查看当前对话": "Select a linked task to view this chat.",
+  "切换历史范围失败，请重试": "Could not change history scope. Try again.",
+  "当前面板不允许删除任务记录": "This panel does not allow deleting task records.",
+  "删除服务暂时不可用，请稍后重试": "The delete service is unavailable. Try again shortly.",
+  "请求来源无效，请刷新面板后重试": "The request origin is invalid. Refresh the panel and try again.",
+  "删除服务返回了无效响应": "The delete service returned an invalid response.",
+  "确认已过期，请重新核对 / Confirmation expired. Review again.": "Confirmation expired. Review again.",
+  "仍有任务运行或等待派发，结束后可重新核对 / Tasks are running or queued. Review again when they finish.": "Tasks are running or queued. Review again when they finish.",
+  "任务归属已变化，请刷新历史并重新选择 / The task's conversation changed. Refresh history and select it again.": "The task's conversation changed. Refresh history and select it again.",
+  "记录已有更新，请重新核对 / The records changed. Review again.": "The records changed. Review again.",
+  "重新核对 / Review again": "Review again",
+  "刷新历史 / Refresh history": "Refresh history",
+  "任务归属已变化，请刷新历史并重新选择": "The task's conversation changed. Refresh history and select it again.",
+  "确认已过期，请重新核对": "Confirmation expired. Review again.",
+  "执行器：{0} · 所属对话：{1}": "Executor: {0} · Conversation: {1}",
+  "任务运行中，结束后可删除": "This task is running. Delete it after it finishes."
 }
