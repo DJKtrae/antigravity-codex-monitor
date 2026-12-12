@@ -47,6 +47,28 @@ class ManualCompactionTests(unittest.TestCase):
         state = dashboard.build_state(limit=1, include_dispatch_id="first", conversation="chat")
         return state["sessions"][0]["turns"][-1]
 
+    def test_upgrade_offers_compaction_before_any_new_dispatch_or_schema_write(self):
+        # The timer follow-up mode doesn't start a sidecar to migrate an idle database.
+        with routing.connection(True) as db:
+            db.execute("ALTER TABLE jobs DROP COLUMN context_action")
+            db.execute("PRAGMA user_version=15")
+            trace = dict(session_id="native", native_turn_id="turn", workdir=str(self.root),
+                         final_message="original answer")
+            db.execute("UPDATE jobs SET trace=?", (json.dumps(trace),))
+        first = self.turn()
+        self.assertTrue(first["can_continue"])
+        self.assertEqual(first["compact_action"], dict(state="idle", turn_id="turn", error=""))
+        self.assertEqual(first["final_message"], "original answer")
+        with routing.connection() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
+        with patch.object(manual.subprocess, "Popen") as launch:
+            self.assertEqual(self.action("start"), {"state": "running"})
+            launch.assert_called_once()
+        with routing.connection() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], routing.SCHEMA_VERSION)
+        self.assertEqual(self.turn()["compact_action"]["state"], "running")
+        self.assertEqual(self.turn()["final_message"], "original answer")
+
     def test_idle_targets_single_head_and_protects_result_until_completion(self):
         before = dashboard.conversation_fingerprint("chat")
         with self.assertRaises(ValueError):
