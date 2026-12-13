@@ -167,6 +167,7 @@ class DshPluginTests(unittest.TestCase):
 
             const directory = mkdtempSync(join(tmpdir(), 'monitor-followup-'));
             const messages = [];
+            const textOf = message => message.content[0].text;
             const calls = [];
             const item = {
                 notification_id: 'n1', message_id: 'n1', dispatch_id: 'd1',
@@ -177,7 +178,7 @@ class DshPluginTests(unittest.TestCase):
             const deliverable = {
                 agents: {get(session) {
                     assert.equal(session, 'session-a');
-                    return {followup(text) { messages.push(text); return Promise.resolve(); }};
+                    return {followup(message) { messages.push(message); return Promise.resolve(); }};
                 }},
             };
             const options = {port: 18424, credential: 'secret', hostInstance: 'host-1',
@@ -214,7 +215,9 @@ class DshPluginTests(unittest.TestCase):
             assert.deepEqual(first.delivered, ['n1']);
             assert.equal(first.failed.length, 0);
             assert.equal(messages.length, 1);
-            assert.match(messages[0], /Dispatch d1 completed/);
+            assert.equal(messages[0].role, 'user');
+            assert.match(messages[0].id, /^[0-9a-f-]{36}$/);
+            assert.match(textOf(messages[0]), /Dispatch d1 completed/);
             assert.equal(acks, 1);
             assert.ok(readFileSync(join(directory, 'dsh-followup-delivered.json'), 'utf8').includes('n1'));
 
@@ -266,9 +269,10 @@ class DshPluginTests(unittest.TestCase):
 
             const directory = mkdtempSync(join(tmpdir(), 'monitor-merge-'));
             const messages = [];
+            const textOf = message => message.content[0].text;
             const ctx = {agents: {get(session) {
                 assert.equal(session, 'session-a');
-                return {followup(text) { messages.push(text); return Promise.resolve(); }};
+                return {followup(message) { messages.push(message); return Promise.resolve(); }};
             }}};
             const base = {port: 18424, credential: 'secret', hostInstance: 'host-1',
                           profile: 'desktop', ledgerId: 'ledger-1',
@@ -317,11 +321,11 @@ class DshPluginTests(unittest.TestCase):
             assert.equal(messages.length, 1);
             assert.equal(claimCount, 1);
             assert.equal(acked.length, 4);
-            assert.match(messages[0], /派单 d2 等待回答（Claude Code）：Scope/);
-            assert.match(messages[0], /派单 d1 本轮完成，等待回答（Claude Code）：Scope/);
-            assert.match(messages[0], /派单 d3 等待回答/);
-            assert.match(messages[0], /在 Monitor 打开问题，或在此对话回复并明确派单编号。/);
-            assert.ok(!messages[0].includes('\\n派单 d1 已完成'));
+            assert.match(textOf(messages[0]), /派单 d2 等待回答（Claude Code）：Scope/);
+            assert.match(textOf(messages[0]), /派单 d1 本轮完成，等待回答（Claude Code）：Scope/);
+            assert.match(textOf(messages[0]), /派单 d3 等待回答/);
+            assert.match(textOf(messages[0]), /在 Monitor 打开问题，或在此对话回复并明确派单编号。/);
+            assert.ok(!textOf(messages[0]).includes('\\n派单 d1 已完成'));
             assert.deepEqual(first.delivered.sort(), ['n1', 'n2', 'n3', 'n4']);
 
             // Five items per message; the overflow stays queued.
@@ -350,8 +354,8 @@ class DshPluginTests(unittest.TestCase):
                 ...base, fetchImpl: fetchQueue, now: () => clock, sessionBatchAt,
             });
             assert.equal(messages.length, 2);
-            assert.equal(messages[1].split('\\n').filter(line => line.includes('等待回答')).length, 5);
-            assert.ok(!messages[1].includes('派单 s5 '));
+            assert.equal(textOf(messages[1]).split('\\n').filter(line => line.includes('等待回答')).length, 5);
+            assert.ok(!textOf(messages[1]).includes('派单 s5 '));
             assert.equal(limited.deferred[0].reason, 'batch_limit');
             assert.ok(failures.some(body => body.reason === 'batch_limit'));
 
@@ -367,7 +371,8 @@ class DshPluginTests(unittest.TestCase):
             clock = 7000;
             await consumeDshFollowups(ctx, {...base, fetchImpl: fetchQueue, now: () => clock, sessionBatchAt});
             assert.equal(messages.length, 3);
-            assert.match(messages[2], /派单 later2 等待回答/);
+            assert.match(textOf(messages[2]), /派单 later2 等待回答/);
+            assert.equal(new Set(messages.map(message => message.id)).size, messages.length);
 
             // A question reopened at a higher revision is sent again; the old
             // revision is only acknowledged.
@@ -379,7 +384,7 @@ class DshPluginTests(unittest.TestCase):
             ];
             const revisionMessages = [];
             const revisionCtx = {agents: {get() {
-                return {followup(text) { revisionMessages.push(text); return Promise.resolve(); }};
+                return {followup(message) { revisionMessages.push(message); return Promise.resolve(); }};
             }}};
             const revisionFetch = async (url, request) => {
                 if (url.endsWith('/claim')) {
@@ -393,8 +398,8 @@ class DshPluginTests(unittest.TestCase):
                     fetchImpl: revisionFetch, now: () => clock, sessionBatchAt: revisionBatchAt});
             }
             assert.equal(revisionMessages.length, 2);
-            assert.match(revisionMessages[0], /等待回答/);
-            assert.match(revisionMessages[1], /等待回答/);
+            assert.match(revisionMessages[0].content[0].text, /等待回答/);
+            assert.match(revisionMessages[1].content[0].text, /等待回答/);
 
             // Fixed templates: failed plus question, and control characters are
             // stripped from the optional short title.

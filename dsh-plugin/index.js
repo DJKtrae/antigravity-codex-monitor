@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { get } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -57,6 +57,17 @@ function writeHostDiagnostics(directory, data) {
       JSON.stringify({updated_ms: Date.now(), ...data}, null, 2) + '\n');
   } catch {
     // Diagnostics are optional and must never break the host plugin.
+  }
+}
+
+
+function appendHostError(directory, data) {
+  try {
+    mkdirSync(directory, {recursive: true});
+    appendFileSync(join(directory, 'host-errors.log'),
+      JSON.stringify({at_ms: Date.now(), ...data}) + '\n');
+  } catch {
+    // Error reporting must never break delivery.
   }
 }
 
@@ -472,6 +483,19 @@ export function followupMessage(input, language = 'zh') {
   return `Codex Monitor · ${lines.join('\n')}。${hint}`;
 }
 
+
+function followupUserMessage(text) {
+  // ``agent.followup`` takes a UserMessage, not a string; it queues by id and
+  // rejects a second message with the same one. A fresh id per wake-up keeps
+  // retries independent and never re-uses a queued message.
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{type: 'text', text}],
+    source: {kind: 'user'},
+  };
+}
+
 function followupCachePath(directory) {
   return join(directory, followupCacheFile);
 }
@@ -633,6 +657,8 @@ export async function consumeDshFollowups(ctx, {
     const send = typeof agent?.followup === 'function' ? agent.followup.bind(agent)
       : typeof agent?.agent?.followup === 'function' ? agent.agent.followup.bind(agent.agent) : null;
     if (!send) {
+      appendHostError(directory, {reason: 'agent_missing', session,
+        agents_service: serviceLookupType(ctx, 'agents')});
       // A deleted or archived chat cannot be woken. Suppress future claims
       // instead of repeatedly retrying the same wake-up.
       const settled = await settle('fail', {
@@ -648,8 +674,10 @@ export async function consumeDshFollowups(ctx, {
     const revisions = new Map(batch.map(item => [item.notification_id, followupRevision(item)]));
     for (const item of batch) rememberFollowup(directory, item.notification_id, 'sending', revisions.get(item.notification_id));
     try {
-      await send(followupMessage(batch, language));
+      await send(followupUserMessage(followupMessage(batch, language)));
     } catch (error) {
+      appendHostError(directory, {reason: 'followup_failed', session,
+        detail: String(error?.message || error).slice(0, 240)});
       for (const item of batch) forgetFollowup(directory, item.notification_id);
       const settled = await settle('fail', {
         items: [...batch, ...overflow].map(followupKey), reason: 'followup_failed', undeliverable: false,
@@ -882,7 +910,11 @@ export function apply(ctx, config = {}) {
           ledger_id: typeof state.ledgerId === 'string' ? state.ledgerId : '',
           conversation_id: conversation,
           scope_generation: scopeGeneration,
-          allowed_actions: conversation ? [...boundActions] : ['language', 'defaults'],
+          // DSH 0.3 cannot always resolve the active chat. As with the host
+          // ticket, an empty conversation is a ledger-level scope rather than
+          // a defaults-only one; otherwise MCP dispatch and panel actions are
+          // refused for the whole session.
+          allowed_actions: [...boundActions],
           expires_at_ms: Date.now() + scopeTtlMs,
         }, directory);
       } catch {
