@@ -2,12 +2,27 @@
 import asyncio
 import os
 import re
+from contextlib import contextmanager
 
 from monitor_language import localize
 import model_catalog
 import monitor_context
 import panel_auth
 import routing
+
+
+@contextmanager
+def bind_scope(scope=None):
+    """Explicitly bind a resolved ownership scope for one action.
+
+    The HTTP handler and the stdio adapter pass their resolved scope here so
+    every database, log and worker lookup in the action uses that ledger.
+    """
+    if scope is None:
+        yield
+        return
+    with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
+        yield
 
 
 CAPABILITIES = {"dispatch": True, "models": True, "delete": True, "compact": True,
@@ -32,19 +47,25 @@ def stdio_capabilities():
     return panel_auth.stdio_capabilities()
 
 
-def trusted_conversation(action, conversation_id=""):
+def trusted_conversation(action, conversation_id="", scope=None):
     """Use the host-issued call scope for DSH stdio writes.
 
     Outside a DSH host the model-supplied conversation is the existing
     contract. Under DSH, the trusted metadata must exist and the supplied ID is
     only a consistency check.
     """
-    if monitor_context.resolve()["host"] != "dsh":
-        return conversation_id
-    return panel_auth.trusted_scope_allowed(panel_auth.read_trusted_scope(), action, conversation_id)
+    with bind_scope(scope):
+        if monitor_context.current_scope().host != "dsh":
+            return conversation_id
+        return panel_auth.trusted_scope_allowed(panel_auth.read_trusted_scope(), action, conversation_id)
 
 
-def invoke(action, conversation, *args, **kwargs):
+def invoke(action, conversation, *args, scope=None, **kwargs):
+    with bind_scope(scope):
+        return _invoke(action, conversation, *args, **kwargs)
+
+
+def _invoke(action, conversation, *args, **kwargs):
     handler = {
         "prepare": routing.prepare,
         "confirm": confirm,
@@ -114,7 +135,7 @@ def _text_field(data, name, default=None):
     return value
 
 
-def confirm_request(data):
+def confirm_request(data, scope=None):
     prompt = _text_field(data, "prompt")
     if prompt is None:
         raise ValueError("prompt must be a string")
@@ -123,10 +144,15 @@ def confirm_request(data):
                   prompt=prompt, cwd=_text_field(data, "cwd") or "", mode=_text_field(data, "mode", "write"),
                   effort=_text_field(data, "effort", "medium"), codex_speed=data.get("codex_speed"),
                   model=data.get("model"), dsh_model=data.get("dsh_model"),
-                  dsh_allow_subagents=data.get("dsh_allow_subagents"), **extra)
+                  dsh_allow_subagents=data.get("dsh_allow_subagents"), scope=scope, **extra)
 
 
-def settings_request(data):
+def settings_request(data, scope=None):
+    with bind_scope(scope):
+        return _settings_request(data)
+
+
+def _settings_request(data):
     conversation = _text_field(data, "conversation_id")
     if conversation != "":
         routing.identity(conversation)
@@ -192,7 +218,12 @@ def settings_request(data):
     return panel_context(conversation, cwd)
 
 
-def panel_context(conversation, cwd=""):
+def panel_context(conversation, cwd="", scope=None):
+    with bind_scope(scope):
+        return _panel_context(conversation, cwd)
+
+
+def _panel_context(conversation, cwd=""):
     context, cli = routing.context_with_cli(conversation)
     if conversation:
         pending = context["pending_choice"]
@@ -206,7 +237,12 @@ def panel_context(conversation, cwd=""):
     return context
 
 
-async def models(executor, conversation="", cwd=""):
+async def models(executor, conversation="", cwd="", scope=None):
+    with bind_scope(scope):
+        return await _models(executor, conversation, cwd)
+
+
+async def _models(executor, conversation="", cwd=""):
     if executor == "codex":
         return await model_catalog.available_models(conversation, cwd)
     if executor == "dsh":
@@ -218,7 +254,12 @@ async def models(executor, conversation="", cwd=""):
     raise ValueError(localize("请选择 Codex、DSH、Claude Code 或 Antigravity"))
 
 
-def configured_model(executor, conversation):
+def configured_model(executor, conversation, scope=None):
+    with bind_scope(scope):
+        return _configured_model(executor, conversation)
+
+
+def _configured_model(executor, conversation):
     state = routing.context_state(conversation)
     if executor == "claude":
         return {"model": state["default_claude_model"], "effort": state["next_claude_effort"],

@@ -15,13 +15,29 @@ import time
 if __package__:
     from .monitor_language import localize
     from .codex_paths import codex_home
+    from . import monitor_context
 else:
     from monitor_language import localize
     from codex_paths import codex_home
+    import monitor_context
 
 
-def log_path():
-    return codex_home() / "codex-worker-dispatches.json"
+DISPATCH_LOG_NAME = "codex-worker-dispatches.json"
+
+
+def log_path(scope=None):
+    """The dispatch log owned by a scope.
+
+    The log sits next to its ledger, so host/profile ledgers never share
+    receipts. Shared mode keeps the historical Codex-home location.
+    """
+    scope = scope if scope is not None else monitor_context.current_scope()
+    return Path(scope.ledger_path).parent / DISPATCH_LOG_NAME
+
+
+def legacy_log_path():
+    """Read-only entry point for logs written before ownership was explicit."""
+    return codex_home() / DISPATCH_LOG_NAME
 
 
 def stamp():

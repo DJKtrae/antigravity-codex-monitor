@@ -20,6 +20,7 @@ from followup_hook import receipt_filename
 import model_catalog
 import monitor_actions
 import monitor_context
+import monitor_runtime
 import panel_auth
 from monitor_actions import panel_context as _panel_context
 import conversation_delete
@@ -42,19 +43,23 @@ except ImportError:
 PLUGIN_ROOT = pathlib.Path(__file__).resolve().parent
 APP_HTML_PATH = PLUGIN_ROOT / "ui" / "app.html"
 APP_URI = "ui://antigravity-codex-monitor/app.html"
-HTTP_PORT = 18423
+def _start_host_http_server(port=None) -> dict:
+    """Converge this HTTP-capable host on the single per-user daemon.
 
-def _start_embedded_http_server() -> None:
-    """Keep http://127.0.0.1:18423 alive for Codex Desktop Web Preview as long as this MCP server runs."""
+    The stdio MCP server stays independent; only an entry point that actually
+    needs the browser panel calls this launcher. The same ``ensure_running``
+    mutex, identity handshake and user-level port are shared with DSH.
+    """
     try:
-        server = dashboard_server_loader.ThreadingHTTPServer(
-            ("127.0.0.1", HTTP_PORT), dashboard_server_loader.DashboardHandler
-        )
-        t = threading.Thread(target=server.serve_forever, daemon=True, name="codex-monitor-http")
-        t.start()
-    except OSError:
-        # Port already served by another instance (e.g. Codex or Antigravity MCP server)
+        monitor_context.register_from_environment()
+    except (OSError, ValueError):
         pass
+    result = monitor_runtime.ensure_running(
+        sys.executable, str(PLUGIN_ROOT / "dashboard_server.py"), port)
+    if not (result.get("started") or result.get("reused")):
+        # stderr is safe for the MCP stdio protocol and keeps diagnostics visible.
+        print(f"Monitor HTTP unavailable: {result.get('status')}: {result.get('error')}", file=sys.stderr)
+    return result
 
 PANE_META = {
     "ui": {"resourceUri": APP_URI},
@@ -1230,7 +1235,17 @@ def codex_monitor_html() -> str:
 
 
 if __name__ == "__main__":
+    # ``--ensure-http`` is a non-blocking launcher entry used by tests and
+    # diagnostics; it never starts the stdio protocol loop.
+    if "--ensure-http" in sys.argv:
+        port = None
+        if "--port" in sys.argv:
+            index = sys.argv.index("--port")
+            port = int(sys.argv[index + 1]) if index + 1 < len(sys.argv) else None
+        result = _start_host_http_server(port)
+        print(json.dumps(result, ensure_ascii=False))
+        raise SystemExit(0 if result.get("started") or result.get("reused") else 1)
     routing.migrate_existing_database()
     if "--enable-http" in sys.argv or os.environ.get("CODEX_MONITOR_ENABLE_HTTP") == "1":
-        _start_embedded_http_server()
+        _start_host_http_server()
     mcp.run()

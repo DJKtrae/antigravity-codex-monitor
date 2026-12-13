@@ -55,6 +55,7 @@ ACTION_CAPABILITIES = {
     "update": "update",
     "panel_session": None,
     "panel_revoke": None,
+    "runtime_handshake": None,
 }
 CONVERSATION_ACTIONS = frozenset({"delete", "stop", "confirm", "continue", "steer",
                                   "question_reply", "compact"})
@@ -152,7 +153,7 @@ def ledger_id():
 
 def profile_id():
     try:
-        return monitor_context.resolve()["profile"] or ""
+        return monitor_context.current_scope().profile or ""
     except (OSError, ValueError):
         return ""
 

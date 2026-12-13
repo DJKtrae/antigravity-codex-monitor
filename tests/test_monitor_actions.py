@@ -20,6 +20,7 @@ import dispatch_worker
 import dispatch_workspace
 import model_catalog
 import monitor_actions
+import monitor_context
 import routing
 
 
@@ -145,6 +146,70 @@ class MonitorActionTests(unittest.TestCase):
             self.assertEqual(bound.structured_content["dispatch_receipt"]["dispatch_id"], "bound")
             with routing.connection() as db:
                 self.assertEqual([row[0] for row in db.execute("SELECT id FROM jobs")], ["bound"])
+
+    def test_two_profiles_have_isolated_state_defaults_and_worker_ledger(self):
+        runtime = self.home / "runtime"
+        base = self.home / "profiles"
+        profiles = {}
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_RUNTIME_DIR=str(runtime)):
+            for name in ("alpha", "beta"):
+                root = base / name
+                entry = monitor_context.register_profile(
+                    name, codex_home=root / "codex", dsh_home=root / "dsh",
+                    worktree_root=root / "worktrees", data_mode="profile")
+                profiles[name] = monitor_context.resolve_profile(name)
+                self.assertEqual(entry["data_mode"], "profile")
+                self.assertEqual(profiles[name].ledger_path,
+                                 root / "codex" / "monitor" / "ledgers" / "dsh" / name
+                                 / monitor_context.LEDGER_NAME)
+            alpha, beta = profiles["alpha"], profiles["beta"]
+            self.assertNotEqual(alpha.ledger_path, beta.ledger_path)
+            self.assertNotEqual(alpha.ledger_id, beta.ledger_id)
+            # A registered profile name resolves to its ledger; the name is
+            # never treated as a path component chosen by the browser.
+            with patch.dict(os.environ, {"DSH_PROFILE": "alpha", "ANTIGRAVITY_MONITOR_HOST": "dsh"}):
+                self.assertEqual(routing.database(), alpha.ledger_path)
+
+            for scope, model in ((alpha, "alpha/model"), (beta, "beta/model")):
+                with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
+                    routing.migrate_existing_database()
+                    routing.save_dsh_model_settings("room", model=model)
+            for scope, model in ((alpha, "alpha/model"), (beta, "beta/model")):
+                with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
+                    self.assertEqual(routing.database(), scope.ledger_path)
+                    self.assertEqual(routing.context_state("room")["default_dsh_model"], model)
+                    configured = monitor_actions.configured_model("dsh", "room", scope=scope)
+                    self.assertEqual(configured["model"], model)
+            # A later environment switch cannot move an already frozen worker.
+            with patch.dict(os.environ, DSH_PROFILE="beta"):
+                for scope in (alpha, beta):
+                    for frozen in (True, False):
+                        with patch.object(dispatch_worker, "_run_job") as run:
+                            run.side_effect = lambda *_: (routing.database(),
+                                                          monitor_context.current_scope().profile)
+                            observed = dispatch_worker.main(
+                                "job", "attempt", str(scope.ledger_path),
+                                monitor_context.encode_scope(scope) if frozen else None)
+                        # Only the frozen context keeps the owning profile;
+                        # a legacy invocation falls back to the worker's env.
+                        self.assertEqual(observed, (scope.ledger_path,
+                                                    scope.profile if frozen else "beta"))
+
+            with self.assertRaises(ValueError):
+                monitor_context.register_profile("../escape", codex_home=base / "x" / "codex",
+                                                 dsh_home=base / "x" / "dsh", data_mode="profile")
+            outside = self.home / "outside-codex"
+            outside.mkdir()
+            link = self.home / "linked-codex"
+            try:
+                os.symlink(outside, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                link = None
+            if link is not None:
+                with self.assertRaises(ValueError):
+                    monitor_context.register_profile("linked", codex_home=link,
+                                                     dsh_home=base / "linked" / "dsh",
+                                                     data_mode="profile")
 
     def test_home_git_marker_is_ignored_but_repository_and_gitfile_are_guarded(self):
         def init(directory):

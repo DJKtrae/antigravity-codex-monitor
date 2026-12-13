@@ -11,6 +11,7 @@ export const name = 'codex-monitor';
 export const inject = ['webServer'];
 
 const server = fileURLToPath(new URL('./monitor/dashboard_server.py', import.meta.url));
+const launcher = fileURLToPath(new URL('./monitor/monitor_runtime.py', import.meta.url));
 const statePath = '/codex-monitor/status';
 const sessionPath = '/codex-monitor/panel-session';
 const backoff = [1, 2, 4, 8, 16, 30];
@@ -82,7 +83,12 @@ export function probe(port) {
       response.on('end', () => {
         try {
           const health = JSON.parse(body);
-          if (health?.service === 'codex-monitor' && health.protocol === 1) {
+          // The launch coordinator performs the full authenticated identity
+          // handshake. The host still refuses to treat an anonymous or
+          // instance-less listener as its daemon.
+          if (health?.service === 'codex-monitor' && health.protocol === 1 && health.ready === true
+              && Number.isInteger(health.pid) && typeof health.service_id === 'string' && health.service_id
+              && /^[0-9a-f]{32}$/.test(health.instance_id || '')) {
             resolve({ kind: 'healthy', health });
             return;
           }
@@ -110,28 +116,40 @@ export async function readPanelState(port, fingerprint = '') {
 }
 
 function startMonitor(port, profile) {
+  // Delegate start-up to the shared Python coordinator. It holds runtime.lock,
+  // verifies the running identity and starts the one detached daemon.
   const python = process.env.ANTIGRAVITY_MONITOR_PYTHON || 'python';
-  const child = spawn(python, [server, '--port', String(port)], {
-    detached: true,
+  const child = spawn(python, [launcher, '--dashboard', server, '--port', String(port)], {
     env: {
       ...process.env,
       ANTIGRAVITY_MONITOR_HOST: 'dsh',
       DSH_PROFILE: profile?.name || process.env.DSH_PROFILE || 'desktop',
       DSH_HOME: profile?.home || process.env.DSH_HOME || join(homedir(), '.dsh'),
-      ANTIGRAVITY_MONITOR_STARTUP_STDERR: '1',
       PYTHONIOENCODING: 'utf-8',
     },
-    stdio: ['ignore', 'ignore', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   });
   let failure;
   let stderr = '';
+  let stdout = '';
+  child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
+  child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-8192); });
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+  child.stdout.on('error', () => {});
   child.stderr.on('error', () => {});
   child.once('error', error => { failure = { reason: 'spawn', detail: error.message }; });
-  child.once('exit', (code, signal) => { failure = { reason: 'exit', detail: signal || String(code) }; });
-  child.unref();
+  child.once('exit', (code, signal) => {
+    if (code === 0) return;
+    let reported = '';
+    try {
+      const line = stdout.trim().split(/\r?\n/).at(-1);
+      reported = JSON.parse(line)?.error || '';
+    } catch { /* Fall through to the exit status. */ }
+    failure = { reason: 'exit', detail: [signal || String(code), reported].filter(Boolean).join(' · ') };
+  });
+  child.stdout.unref?.();
   child.stderr.unref?.();
   return {
     failure() {

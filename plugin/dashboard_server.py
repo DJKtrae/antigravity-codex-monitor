@@ -49,8 +49,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import NamedTuple
 
 
+# Legacy module-level defaults. Runtime request handling resolves an explicit
+# scope instead; these remain as the documented unowned entry point and are
+# honoured when a caller (or an older test harness) patches them directly.
 CODEX_HOME = routing.codex_home()
 STATE_DB = CODEX_HOME / "state_missing.sqlite"
+_LEGACY_CODEX_HOME = CODEX_HOME
+_LEGACY_STATE_DB = STATE_DB
 _LOG = logging.getLogger(__name__)
 
 # Diagnostics are written by the daemon after it binds its port. Keep the
@@ -69,8 +74,10 @@ _POST_ACTIONS = {
     "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
     "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update",
     "/api/panel/session": "panel_session", "/api/panel/revoke": "panel_revoke",
+    "/api/runtime/handshake": "runtime_handshake",
 }
 PANEL_HOST_ACTIONS = frozenset({"panel_session", "panel_revoke"})
+RUNTIME_HOST_ACTIONS = frozenset({"runtime_handshake"})
 SUPPORTS_WRITE = True
 _GET_ACTIONS = {
     "/api/health": "health", "/api/update": "update_check", "/api/projects": "projects",
@@ -149,15 +156,51 @@ def _sqlite_ro_uri(path):
     return f"{uri}?mode=ro"
 
 
+def scoped_codex_home():
+    """Codex home for the active ownership scope.
+
+    A module-level override is honoured as the legacy/unowned entry point;
+    otherwise the immutable request scope supplies the verified shared root.
+    """
+    if CODEX_HOME != _LEGACY_CODEX_HOME:
+        return pathlib.Path(CODEX_HOME)
+    scope = monitor_context.bound_scope()
+    return scope.codex_home if scope is not None else pathlib.Path(CODEX_HOME)
+
+
+def scoped_sessions_dir():
+    if SESSIONS_DIR != _LEGACY_SESSIONS_DIR:
+        return pathlib.Path(SESSIONS_DIR)
+    scope = monitor_context.bound_scope()
+    return scope.codex_home / "sessions" if scope is not None else pathlib.Path(SESSIONS_DIR)
+
+
+def scoped_dispatch_log():
+    if DISPATCH_LOG != _LEGACY_DISPATCH_LOG:
+        return pathlib.Path(DISPATCH_LOG)
+    scope = monitor_context.bound_scope()
+    return dispatch_log.log_path(scope) if scope is not None else pathlib.Path(DISPATCH_LOG)
+
+
+def scoped_state_db():
+    if STATE_DB != _LEGACY_STATE_DB:
+        return pathlib.Path(STATE_DB)
+    scope = monitor_context.bound_scope()
+    return scope.codex_home / "state_missing.sqlite" if scope is not None else pathlib.Path(STATE_DB)
+
+
 def state_database():
-    if STATE_DB.is_file():  # also supports an explicitly selected database
-        return STATE_DB
-    candidates = ((run_models.signature(p), p) for p in CODEX_HOME.glob("state_*.sqlite"))
-    return max(((stamp[1], p) for stamp, p in candidates if stamp), default=(0, STATE_DB))[1]
+    default = scoped_state_db()
+    if default.is_file():  # also supports an explicitly selected database
+        return default
+    candidates = ((run_models.signature(p), p) for p in scoped_codex_home().glob("state_*.sqlite"))
+    return max(((stamp[1], p) for stamp, p in candidates if stamp), default=(0, default))[1]
 
 
 SESSIONS_DIR = CODEX_HOME / "sessions"
 DISPATCH_LOG = CODEX_HOME / "codex-worker-dispatches.json"
+_LEGACY_SESSIONS_DIR = SESSIONS_DIR
+_LEGACY_DISPATCH_LOG = DISPATCH_LOG
 _HEALTH_BUILD = updates.monitor.loaded_version or hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()[:12]
 
 _CLIENTS_LOCK = threading.Lock()
@@ -366,9 +409,10 @@ def _quota_generation(home, identity):
 def _quota_scope():
     # Identity resolution only stats and reads the local auth file. It never
     # starts an app-server RPC, so UI polling cannot spawn a process per poll.
-    home = routing.codex_home()
+    scope = monitor_context.bound_scope()
+    home = scope.codex_home if scope is not None else routing.codex_home()
     identity = quota_store.account_identity(home)
-    return (path_key(SESSIONS_DIR), quota_store.database(), identity,
+    return (path_key(scoped_sessions_dir()), quota_store.database(home), identity,
             _quota_generation(str(home), identity))
 
 
@@ -545,7 +589,12 @@ async def account_rate_limits():
         return None
 
 
-def _refresh_account_quota(root):
+def _refresh_account_quota(root, scope=None):
+    if scope is not None:
+        # ThreadPool workers do not inherit ContextVars; bind the request
+        # scope explicitly before touching the quota store.
+        with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
+            return _refresh_account_quota(root)
     with _QUOTA_LOCK:
         if root != _QUOTA_STATE["root"] or root != _quota_scope():
             return
@@ -610,11 +659,11 @@ def _recent_quota_candidates(limit=_QUOTA_CANDIDATE_LIMIT):
         return sorted((p for p in directory.iterdir()
                        if len(p.name) == digits and p.name.isdigit() and p.is_dir()), reverse=True)
 
-    if SESSIONS_DIR.is_dir():
+    if scoped_sessions_dir().is_dir():
         try:
-            days = (day for year in date_dirs(SESSIONS_DIR, 4) for month in date_dirs(year, 2)
+            days = (day for year in date_dirs(scoped_sessions_dir(), 4) for month in date_dirs(year, 2)
                     for day in date_dirs(month, 2))
-            for directory in (*islice(days, 3), SESSIONS_DIR):
+            for directory in (*islice(days, 3), scoped_sessions_dir()):
                 for path in directory.glob("rollout-*.jsonl*"):
                     if path.suffix == ".jsonl" or path.name.endswith(".jsonl.zst"):
                         add_candidate(recent, path)
@@ -706,7 +755,12 @@ def latest_codex_quota(extra_paths=(), *, force_scan=False):
                 and time.monotonic() >= _QUOTA_STATE["rpc_after"]
                 and os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1"):
             _QUOTA_STATE["rpc_pending"] = True
-            _QUOTA_RPC_POOL.submit(_refresh_account_quota, root)
+            bound = monitor_context.bound_scope()
+            if bound is None:
+                # Legacy unowned callers keep the original two-argument launch.
+                _QUOTA_RPC_POOL.submit(_refresh_account_quota, root)
+            else:
+                _QUOTA_RPC_POOL.submit(_refresh_account_quota, root, bound)
         quota = newest_quota(local, rpc, saved)
         if quota:
             age_ms = max(0, now - quota["updated_ms"])
@@ -1027,27 +1081,27 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
     if not scan_sessions:
         day_dirs = []
     elif state_db.is_file() and limit >= 0:
-        day_dirs = [SESSIONS_DIR / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" for day in (now - timedelta(days=delta) for delta in range(3))]
+        day_dirs = [scoped_sessions_dir() / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" for day in (now - timedelta(days=delta) for delta in range(3))]
     else:
-        day_dirs = [p for p in SESSIONS_DIR.glob("*/*/*") if p.is_dir()]
+        day_dirs = [p for p in scoped_sessions_dir().glob("*/*/*") if p.is_dir()]
     def discovered_files():
         for sid, registered_path in owned.items():
             path = existing_rollout(pathlib.Path(registered_path)) if registered_path else None
             if (path is None or not path.is_file()) and sid not in by_sid:
-                path = find_unindexed_rollout(SESSIONS_DIR, sid, int(time.monotonic() // 30), owned=True)
+                path = find_unindexed_rollout(scoped_sessions_dir(), sid, int(time.monotonic() // 30), owned=True)
             if path:
                 hdr = read_session_header(path)
                 if hdr and hdr["session_id"] == sid:
                     yield path
         if not scan_sessions:
             for sid in sorted(include_session_ids - by_sid.keys() - owned.keys()):
-                match = find_unindexed_rollout(SESSIONS_DIR, sid, int(time.monotonic() // 30))
+                match = find_unindexed_rollout(scoped_sessions_dir(), sid, int(time.monotonic() // 30))
                 if match:
                     yield match
         for directory in day_dirs:
             yield from rollout_files(directory)
         if focus_session_id and focus_session_id not in by_sid and state_db.is_file() and limit >= 0:
-            match = find_unindexed_rollout(SESSIONS_DIR, focus_session_id, int(time.monotonic() // 30))
+            match = find_unindexed_rollout(scoped_sessions_dir(), focus_session_id, int(time.monotonic() // 30))
             if match is not None:
                 yield existing_rollout(match)
 
@@ -1091,8 +1145,8 @@ def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_
 
 
 def recover_launchers():
-    conversation_delete.recover_launcher_cleanup(DISPATCH_LOG)
-    rows = dispatch_log.running(DISPATCH_LOG)
+    conversation_delete.recover_launcher_cleanup(scoped_dispatch_log())
+    rows = dispatch_log.running(scoped_dispatch_log())
     if not rows:
         return
     historical = {}
@@ -1105,16 +1159,16 @@ def recover_launchers():
                                      (row["dispatch_id"],)).fetchone()
                     if job and job["status"] in ("aborted", "completed", "failed"):
                         historical[dispatch_log.record_key(row)] = job["status"]
-    dispatch_log.recover(DISPATCH_LOG, historical=historical)
+    dispatch_log.recover(scoped_dispatch_log(), historical=historical)
 
 
 def load_dispatches():
-    return dispatch_workspace.load_codex_dispatches(DISPATCH_LOG)
+    return dispatch_workspace.load_codex_dispatches(scoped_dispatch_log())
 
 
 def _dispatch_log_stat():
     try:
-        st = DISPATCH_LOG.stat()
+        st = scoped_dispatch_log().stat()
         return st.st_mtime_ns, st.st_size
     except OSError:
         return None
@@ -1696,10 +1750,16 @@ def history_scope_request(opts):
 
 
 def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conversation="", query="", selection=None,
-                preview_history=False, include_hidden=False):
+                preview_history=False, include_hidden=False, scope=None):
+    if scope is not None:
+        with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
+            return build_state(limit, include_session_id, include_dispatch_id, conversation=conversation,
+                               query=query, selection=selection, preview_history=preview_history,
+                               include_hidden=include_hidden)
     if selection is not None:
         return _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection, preview_history)
-    key = (routing.database(), CODEX_HOME, active_language(), limit, include_session_id, include_dispatch_id,
+    key = (routing.database(), scoped_codex_home(),
+           active_language(), limit, include_session_id, include_dispatch_id,
            conversation, query, preview_history, include_hidden)
     with _state_reads_lock:
         owner = key not in _state_reads
@@ -1865,7 +1925,7 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
             dispatch.get("dispatcher_model"), dispatch.get("dispatcher_effort"))
         if dispatch_id and dispatch_id not in session["dispatch_ids"]:
             session["dispatch_ids"].append(dispatch_id)
-        if status == "running" and dispatch.get("run_token") and dispatch_log.active(DISPATCH_LOG, dispatch) is True:
+        if status == "running" and dispatch.get("run_token") and dispatch_log.active(scoped_dispatch_log(), dispatch) is True:
             turn["cancel_token"] = dispatch["run_token"]
             turn["worker_running"] = True
         elif (status == "running" and not dispatch.get("run_token") and dispatch.get("session_id")
@@ -1895,7 +1955,7 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
             root = clean_path(d.get("target_root"))
             if root and sid not in restored_projects and (not cwd or not pathlib.Path(cwd).exists()):
                 key, project_root, project, is_git_repo = repo_identity(root)
-                under_worktrees = pathlib.Path(path_key(cwd)).is_relative_to(path_key(CODEX_HOME / "worktrees"))
+                under_worktrees = pathlib.Path(path_key(cwd)).is_relative_to(path_key(scoped_codex_home() / "worktrees"))
                 same_name = path_key(pathlib.Path(cwd).name) == path_key(pathlib.Path(root).name)
                 if is_git_repo or not cwd or (key != session["project_key"] and (under_worktrees or same_name)):
                     session.update(project_key=key, project_root=project_root, project=project)
@@ -1966,7 +2026,7 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
             "cmd_count": 0,
             "tokens": None,
         }
-        if status == "running" and d.get("run_token") and dispatch_log.lease_path(DISPATCH_LOG, d):
+        if status == "running" and d.get("run_token") and dispatch_log.lease_path(scoped_dispatch_log(), d):
             turn["cancel_token"] = d["run_token"]
         if d.get("ended_at") and status != "running":
             turn["ended_fmt"] = fmt_ts(d["ended_at"])
@@ -2000,7 +2060,7 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
             by_sid[sid] = session
 
     if historical_results:
-        dispatch_log.recover(DISPATCH_LOG, historical=historical_results)
+        dispatch_log.recover(scoped_dispatch_log(), historical=historical_results)
     if conversation:
         legacy_dispatch.attach(sessions, legacy)
     requested = ([*selection[1], include_dispatch_id] if selection is not None else (include_session_id, include_dispatch_id))
@@ -2028,7 +2088,7 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
     for d in dispatches:
         sid = d.get("session_id")
         if d.get("status") == "running":
-            if d.get("run_token") and dispatch_log.active(DISPATCH_LOG, d) is True:
+            if d.get("run_token") and dispatch_log.active(scoped_dispatch_log(), d) is True:
                 active_sessions.add(sid)
         else:
             ended_launchers.setdefault(sid, []).append(d)
@@ -2205,7 +2265,7 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id="", *, for
             {routing.followup_mode_column(db)},{compact} FROM jobs WHERE conversation=? ORDER BY id""", (conversation,)).fetchall() if db else []
     ids = {r[0] for r in rows} | {item.dispatch for item in legacy}
     sessions = {r[8] for r in rows if r[1] == "codex" and r[8]} | {item.session for item in legacy}
-    ledger = _launcher_snapshot(DISPATCH_LOG, _dispatch_log_stat())
+    ledger = _launcher_snapshot(scoped_dispatch_log(), _dispatch_log_stat())
     sessions.update(r["session_id"] for r in ledger if r.get("dispatch_id") in ids and r.get("session_id"))
     launches = [r for r in ledger if r.get("dispatch_id") in ids or r.get("session_id") in sessions]
     summaries = workspace_names.summary_db()
@@ -2243,9 +2303,17 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id="", *, for
     return result
 
 
-def compute_fingerprint(include_session_id="", include_dispatch_id="", *, force_scan=False, agy_quota=None):
+def compute_fingerprint(include_session_id="", include_dispatch_id="", *, force_scan=False, agy_quota=None,
+                        scope=None):
+    if scope is not None:
+        with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
+            return compute_fingerprint(include_session_id, include_dispatch_id,
+                                       force_scan=force_scan, agy_quota=agy_quota)
     # Quiet native sessions can cross the inactivity threshold without another file write.
+    owner = monitor_context.bound_scope()
     parts = [str(routing.fingerprint()), str(int(time.time() // 60))]
+    if owner is not None:
+        parts[:0] = [owner.ledger_id, owner.profile]
     quota_paths = {}
     recover_launchers()
     with routing.connection() as db:
@@ -2289,9 +2357,9 @@ def compute_fingerprint(include_session_id="", include_dispatch_id="", *, force_
                     pass
     now = datetime.now()
     if state_db.is_file():
-        day_dirs = [SESSIONS_DIR / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" for day in (now - timedelta(days=delta) for delta in range(3))]
+        day_dirs = [scoped_sessions_dir() / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" for day in (now - timedelta(days=delta) for delta in range(3))]
     else:
-        day_dirs = [p for p in SESSIONS_DIR.glob("*/*/*") if p.is_dir()]
+        day_dirs = [p for p in scoped_sessions_dir().glob("*/*/*") if p.is_dir()]
     for day_dir in day_dirs:
         if not day_dir.is_dir():
             continue
@@ -2348,7 +2416,7 @@ def stop_dispatch(dispatch_id, run_token="", scope="", *, reason=""):
             control = db.execute("SELECT json_extract(trace,'$.dsh_control.run_token') FROM jobs WHERE id=?",
                                  (dispatch_id,)).fetchone()[0]
         if job["executor"] == "codex":
-            dispatch_log.request_stop(dispatch_id, path=DISPATCH_LOG, attempt_id=run_token)
+            dispatch_log.request_stop(dispatch_id, path=scoped_dispatch_log(), attempt_id=run_token)
         elif control:
             try:
                 dsh_control.request_stop(control)
@@ -2369,7 +2437,7 @@ def stop_dispatch(dispatch_id, run_token="", scope="", *, reason=""):
                 db.execute("UPDATE jobs SET cancel_reason=coalesce(?,cancel_reason) WHERE id=?", (note, dispatch_id))
         dsh_control.request_stop(run_token)
     else:
-        dispatch_log.request_stop(dispatch_id, run_token, DISPATCH_LOG, attempt_id=attempt)
+        dispatch_log.request_stop(dispatch_id, run_token, scoped_dispatch_log(), attempt_id=attempt)
     return {"requested": True}
 
 
@@ -2391,9 +2459,10 @@ def panel_scope_signature(ticket):
     The raw ticket never enters a fingerprint. Including the daemon instance
     prevents a cached snapshot from surviving a restart.
     """
+    owner = monitor_context.current_scope()
     if ticket is None:
-        return [panel_auth.PANEL_AUTH.instance_id, "readonly"]
-    return [panel_auth.PANEL_AUTH.instance_id, ticket["scope_generation"],
+        return [panel_auth.PANEL_AUTH.instance_id, owner.ledger_id, owner.profile, "readonly"]
+    return [panel_auth.PANEL_AUTH.instance_id, owner.ledger_id, owner.profile, ticket["scope_generation"],
             ticket["conversation_id"], sorted(ticket["allowed_actions"])]
 
 
@@ -2465,6 +2534,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
+        # Resolve ownership once, before authorization, and bind both the
+        # immutable scope and its ledger for every action in this request.
+        scope = monitor_context.resolve()
+        self.scope = scope
+        with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
+            self._do_POST(scope)
+
+    def _do_POST(self, owner_scope):
         action = _POST_ACTIONS.get(urlsplit(self.path).path)
         _REQUEST_CONTEXT.action = action or "unregistered"
         request_id = getattr(_REQUEST_CONTEXT, "request_id", "") or uuid.uuid4().hex[:12]
@@ -2472,6 +2549,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         dispatch_action = action in ("confirm", "settings")
         if not action:
             self.send_error(404)
+            return
+        if action == "runtime_handshake":
+            self.handle_runtime_handshake(owner_scope)
             return
         if action in PANEL_HOST_ACTIONS:
             self.handle_panel_host(action, request_id)
@@ -2518,10 +2598,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if action == "language":
                 result = save_language(data.get("language"))
             elif action == "confirm":
-                result = {"receipt": monitor_actions.confirm_request({**data, "conversation_id": scope})}
+                result = {"receipt": monitor_actions.confirm_request({**data, "conversation_id": scope},
+                                                                     scope=owner_scope)}
             elif action == "settings":
-                context = monitor_actions.settings_request({**data, "conversation_id": scope})
-                state = build_state(25)
+                context = monitor_actions.settings_request({**data, "conversation_id": scope}, scope=owner_scope)
+                state = build_state(25, scope=owner_scope)
                 conversation = context.get("conversation_id", "")
                 if conversation:
                     add_conversation_tasks(state, conversation, 25)
@@ -2534,7 +2615,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif action == "question_reply":
                 receipt = monitor_actions.invoke("question_reply", scope, data.get("dispatch_id"),
                     data.get("question_id"), data.get("reply_id"), data.get("answers"), attempt_id=data.get("attempt_id", ""),
-                    expected_question_revision=data.get("expected_question_revision"), origin="panel")
+                    expected_question_revision=data.get("expected_question_revision"), origin="panel",
+                    scope=owner_scope)
                 result = {"reply_receipt": receipt, "requested": True}
             elif action == "continue":
                 parent = routing.identity(data.get("parent_dispatch_id"))
@@ -2543,7 +2625,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if not owner or scope != owner[0]:
                     raise ValueError(localize("当前对话找不到该父派单"))
                 agy_extra = {"agy_model": data.get("agy_model")} if "agy_model" in data else {}
-                receipt = monitor_actions.invoke("continue", owner[0], parent, data.get("dispatch_id"), data.get("reply"),
+                receipt = monitor_actions.invoke("continue", owner[0], parent, data.get("dispatch_id"), data.get("reply"), scope=owner_scope,
                     expected_parent_revision=data.get("expected_parent_revision", ""), origin="panel",
                     effort=data.get("effort"), codex_speed=data.get("codex_speed"), codex_model=data.get("codex_model"),
                     dsh_model=data.get("dsh_model"), dsh_allow_subagents=data.get("dsh_allow_subagents"), **agy_extra)
@@ -2556,7 +2638,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     raise ValueError(localize("当前对话找不到这笔派单，请核对派单编号。"))
                 receipt = monitor_actions.invoke("steer", owner[0], target, data.get("steer_id") or uuid.uuid4().hex,
                     data.get("message"), delivery_mode=data.get("delivery_mode", "steer"),
-                    fallback=data.get("fallback", "continue"), origin="panel")
+                    fallback=data.get("fallback", "continue"), origin="panel", scope=owner_scope)
                 result = {"steer_receipt": receipt, "requested": True}
             elif action == "stop":
                 result = stop_dispatch(data.get("dispatch_id"), data.get("run_token"), scope)
@@ -2675,26 +2757,72 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "capabilities": panel_auth.capabilities_for(record["allowed_actions"]),
         })
 
+    def _health_payload(self, scope):
+        health = {
+            "ready": True, "service": monitor_runtime.SERVICE, "service_id": monitor_runtime.service_id(),
+            "protocol": monitor_runtime.PROTOCOL, "build": _HEALTH_BUILD,
+            "schema_version": routing.SCHEMA_VERSION,
+            "data_root": str(scope.codex_home),
+            "port": self.server.server_address[1], "pid": os.getpid(),
+            "instance_id": panel_auth.PANEL_AUTH.instance_id,
+            "ledger_id": panel_auth.ledger_id(),
+            "profile": panel_auth.profile_id(),
+            "supports_write": SUPPORTS_WRITE,
+        }
+        log_status = diagnostics_log_status()
+        if log_status["degraded"]:
+            # Absence of this field means the diagnostic log is healthy.
+            health["diagnostics"] = {"logging": "degraded",
+                                     "category": log_status["reason"] or "unknown"}
+        return health
+
+    def handle_runtime_handshake(self, scope):
+        """Authenticated identity handshake used by the launch coordinator.
+
+        The credential belongs to the current user only. The public health
+        document carries no secret; this response adds the PID creation
+        identity so a recycled PID cannot impersonate the daemon.
+        """
+        if (self.headers.get("X-Monitor-Action") != "runtime_handshake"
+                or self.headers.get_content_type() != "application/json"):
+            self.update_json({"error": "invalid handshake request", "code": "forbidden"}, 403)
+            self.drain_rejected_request()
+            return
+        authorization = self.headers.get("Authorization", "")
+        token = authorization[7:].strip() if authorization.startswith("Bearer ") else ""
+        if not panel_auth.credential_matches(token):
+            self.update_json({"error": localize("宿主凭据无效"), "code": "panel_auth_required"}, 403)
+            self.drain_rejected_request()
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = -1
+        if size < 0 or size > 4096:
+            self.update_json({"error": "invalid request", "code": "invalid_request"}, 400)
+            self.drain_rejected_request()
+            return
+        if size:
+            try:
+                self.rfile.read(size)
+            except OSError:
+                pass
+        payload = self._health_payload(scope)
+        payload["pid_identity"] = dispatch_log.process_identity(os.getpid())
+        payload["status"] = "ok"
+        self.update_json(payload)
+
     def do_GET(self):
+        scope = monitor_context.resolve()
+        self.scope = scope
+        with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
+            self._do_GET(scope)
+
+    def _do_GET(self, scope):
         _REQUEST_CONTEXT.action = _request_action("GET", self.path)
         url = urlsplit(self.path)
         if url.path == "/api/health":
-            health = {
-                "ready": True, "service": monitor_runtime.SERVICE, "service_id": monitor_runtime.service_id(),
-                "protocol": monitor_runtime.PROTOCOL, "build": _HEALTH_BUILD,
-                "data_root": str(CODEX_HOME),
-                "port": self.server.server_address[1], "pid": os.getpid(),
-                "instance_id": panel_auth.PANEL_AUTH.instance_id,
-                "ledger_id": panel_auth.ledger_id(),
-                "profile": panel_auth.profile_id(),
-                "supports_write": SUPPORTS_WRITE,
-            }
-            log_status = diagnostics_log_status()
-            if log_status["degraded"]:
-                # Absence of this field means the diagnostic log is healthy.
-                health["diagnostics"] = {"logging": "degraded",
-                                         "category": log_status["reason"] or "unknown"}
-            self.update_json(health)
+            self.update_json(self._health_payload(scope))
             return
         if url.path == "/api/update":
             query = parse_qs(url.query)
@@ -2713,11 +2841,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             conversation = query.get("conversation_id", [""])[0]
             cwd = query.get("cwd", [""])[0]
             try:
-                catalog = asyncio.run(monitor_actions.models(executor, conversation, cwd))
+                catalog = asyncio.run(monitor_actions.models(executor, conversation, cwd, scope=scope))
                 if executor == "claude":
                     self.update_json(catalog)
                     return
-                configured = monitor_actions.configured_model(executor, conversation)
+                configured = monitor_actions.configured_model(executor, conversation, scope=scope)
                 if "unlistedConfiguredModel" in catalog:
                     configured["unlistedConfiguredModel"] = catalog["unlistedConfiguredModel"]
                 if executor == "agy":
@@ -2741,7 +2869,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             if url.path == "/api/text":
                 try:
-                    scoped = build_state(1, sid, did, conversation=selected or "") if history_scope == "current" else build_state(1, sid, did)
+                    scoped = build_state(1, sid, did, conversation=selected or "", scope=scope) if history_scope == "current" else build_state(1, sid, did, scope=scope)
                     data = turn_text_page(scoped, sid, get("turn_id"), did, get("field"),
                                           get("revision"), int(get("start")), MAX_PAYLOAD_BYTES)
                 except ValueError:
@@ -2750,7 +2878,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif url.path == "/api/history":
                 try:
                     before = int(get("before"))
-                    scoped = build_state(1, sid, did, conversation=selected or "") if history_scope == "current" else build_state(1, sid, did)
+                    scoped = build_state(1, sid, did, conversation=selected or "", scope=scope) if history_scope == "current" else build_state(1, sid, did, scope=scope)
                     data = event_page(scoped, sid, get("turn_id"), before, MAX_PAYLOAD_BYTES)
                 except ValueError:
                     self.send_error(400)
@@ -2763,7 +2891,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 agy_quota_mode = get("agy_quota")
                 agy_snapshot = agy_quota_state(force=agy_quota_mode == "force",
                                                want=agy_quota_mode == "want")
-                files = compute_fingerprint(sid, did, force_scan=force_scan, agy_quota=agy_snapshot)
+                files = compute_fingerprint(sid, did, force_scan=force_scan, agy_quota=agy_snapshot, scope=scope)
                 ticket = panel_ticket(getattr(self, "headers", {}))
                 if ticket is not None and not selected and ticket["conversation_id"]:
                     # The trusted ticket replaces the unbound panel's chat scope.
@@ -2792,12 +2920,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if history_scope == "current":
                         # The conversation filter runs before the query and the
                         # result window, so current scope never shows other chats.
-                        data = build_state(25, sid, did, conversation=selected, query=query, preview_history=preview)
+                        data = build_state(25, sid, did, conversation=selected, query=query, preview_history=preview,
+                                           scope=scope)
                         add_conversation_tasks(data, selected, 25, sid, did, preview_history=preview)
                     else:
-                        data = build_state(25, sid, did, query=query, preview_history=preview)
+                        data = build_state(25, sid, did, query=query, preview_history=preview, scope=scope)
                         if selected is None:
-                            initial = build_state(25) if query.strip() else data
+                            initial = build_state(25, scope=scope) if query.strip() else data
                             selected = next((row["conversation_id"] for row in initial["sessions"] if row.get("conversation_id")), "")
                         if selected:
                             try:
@@ -2812,8 +2941,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 supports_write=SUPPORTS_WRITE,
                                 auth={"required": True, "supported": SUPPORTS_WRITE},
                                 agy_quota=agy_snapshot)
-                    if monitor_context.resolve()["host"] == "dsh":
-                        data.update(monitor_actions.panel_context(selected or ""))
+                    if scope.host == "dsh":
+                        data.update(monitor_actions.panel_context(selected or "", scope=scope))
                     sandbox = routing.dispatch_sandbox_state()
                     data.update(sandbox=sandbox, write_sandbox=sandbox["write"])
                     data["supports_history_previews"] = True
@@ -2848,25 +2977,34 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int)
     args = parser.parse_args()
+    scope = monitor_context.resolve()
     port = monitor_runtime.load_runtime()["port"] if args.port is None else args.port
-    with DashboardHTTPServer(("127.0.0.1", port), DashboardHandler) as server:
-        # The port is bound, so long-lived diagnostics can move to the rotator.
-        configure_diagnostics_logging()
-        # Create the runtime credential before the host can probe a healthy
-        # daemon; the host reads it to authenticate its ticket claim.
-        panel_auth.credential()
-        _install_thread_exception_logging()
-        try:
-            if monitor_context.resolve()["data_mode"] != "shared":
-                routing.migrate_existing_database()
-            monitor_runtime.service_id()
-        except BaseException as exc:
-            _LOG.error("startup result=failed category=%s", type(exc).__name__)
-            raise
-        _LOG.info("startup result=serving port=%s pid=%s build=%s protocol=%s",
-                  port, os.getpid(), _HEALTH_BUILD, monitor_runtime.PROTOCOL)
-        if os.environ.get(monitor_runtime.STARTUP_STDERR_ENV) == "1":
-            # Release the inherited startup log after the file handler is active.
-            with open(os.devnull, "wb") as sink:
-                os.dup2(sink.fileno(), 2)
-        server.serve_forever()
+    # One daemon per user. The launcher's runtime.lock serializes start-up;
+    # this separate lifetime lock makes a direct second launch harmless too.
+    with monitor_runtime.lifecycle_lock() as owner:
+        if not owner:
+            _LOG.error("startup result=already_running pid=%s", os.getpid())
+            raise SystemExit(0)
+        with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
+            with DashboardHTTPServer(("127.0.0.1", port), DashboardHandler) as server:
+                # The port is bound, so long-lived diagnostics can move to the rotator.
+                configure_diagnostics_logging()
+                # Create the runtime credential before the host can probe a healthy
+                # daemon; the host reads it to authenticate its ticket claim.
+                panel_auth.credential()
+                _install_thread_exception_logging()
+                try:
+                    if scope.policy["data_mode"] != "shared":
+                        routing.migrate_existing_database()
+                    monitor_runtime.service_id()
+                except BaseException as exc:
+                    _LOG.error("startup result=failed category=%s", type(exc).__name__)
+                    raise
+                _LOG.info("startup result=serving port=%s pid=%s build=%s protocol=%s profile=%s ledger=%s",
+                          port, os.getpid(), _HEALTH_BUILD, monitor_runtime.PROTOCOL,
+                          scope.profile, scope.ledger_id)
+                if os.environ.get(monitor_runtime.STARTUP_STDERR_ENV) == "1":
+                    # Release the inherited startup log after the file handler is active.
+                    with open(os.devnull, "wb") as sink:
+                        os.dup2(sink.fileno(), 2)
+                server.serve_forever()

@@ -859,8 +859,20 @@ class Cancelled(Exception):
     pass
 
 
-def main(job_id, attempt=None, ledger=None):
-    with routing.use_ledger(ledger):
+def main(job_id, attempt=None, ledger=None, frozen_scope=None):
+    """Run one attempt under the scope frozen by its launcher.
+
+    ``frozen_scope`` is the JSON snapshot passed as argv 4. Older launchers
+    pass only a ledger path; that path still pins the database, while the
+    remaining fields are reconstructed from the worker's own configuration.
+    """
+    import monitor_context
+    scope = monitor_context.decode_scope(frozen_scope) if frozen_scope else None
+    if scope is None:
+        scope = monitor_context.scope_for_ledger(ledger) if ledger else monitor_context.current_scope()
+    elif ledger and str(scope.ledger_path) != str(ledger):
+        scope = scope.replace_ledger(ledger)
+    with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
         return _run_job(job_id, attempt)
 
 

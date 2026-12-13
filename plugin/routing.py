@@ -12,7 +12,13 @@ import uuid
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from executables import cached_codex_version, cached_version, executable as discover_executable, ready_executable as executable
-from codex_paths import codex_home, codex_environment
+from codex_paths import codex_home as _configured_codex_home, codex_environment
+
+
+def codex_home():
+    """Native Codex root for the bound/frozen scope, else process config."""
+    scope = monitor_context.bound_scope()
+    return scope.codex_home if scope is not None else _configured_codex_home()
 from dispatch_log import lease_path, process_identity, worker_alive
 from interaction_io import answer_items
 import codex_context
@@ -47,11 +53,11 @@ _ledger_override = ContextVar("monitor_worker_ledger", default=None)
 
 
 def database():
-    return _ledger_override.get() or monitor_context.ledger_path(monitor_context.resolve())
+    return _ledger_override.get() or monitor_context.current_scope().ledger_path
 
 
 def shared_database():
-    return codex_home() / monitor_context.LEDGER_NAME
+    return monitor_context.current_scope().codex_home / monitor_context.LEDGER_NAME
 
 
 @contextmanager
@@ -934,7 +940,11 @@ def start_job(db, job_id, executor, *, retry=False, handing_off="", effort_overr
     tools = os.environ.get("ANTIGRAVITY_MONITOR_CLAUDE_ALLOWED_TOOLS")
     if tools is not None and executor == "claude":
         env["ANTIGRAVITY_MONITOR_CLAUDE_ALLOWED_TOOLS"] = tools
-    worker = subprocess.Popen([sys.executable, str(ROOT / "dispatch_worker.py"), job_id, attempt, str(database())],
+    # Freeze the resolved ownership at launch. The worker must not re-derive
+    # the ledger from a possibly different environment on another thread.
+    scope = monitor_context.scope_for_ledger(database())
+    worker = subprocess.Popen([sys.executable, str(ROOT / "dispatch_worker.py"), job_id, attempt,
+                               str(scope.ledger_path), monitor_context.encode_scope(scope)],
                      env=env,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=os.name != "nt",

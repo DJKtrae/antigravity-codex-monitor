@@ -46,10 +46,10 @@ class MonitorRuntimeTests(unittest.TestCase):
         self.assertFalse(self.config.exists())
         self.config.parent.mkdir()
         self.config.write_text('{"port": 20001, "custom": "keep"}', encoding="utf-8")
-        with patch.object(runtime, "_probe", return_value=(None, None)) as probe, \
+        with patch.object(runtime, "verify", return_value={"kind": "free"}) as verify, \
                 patch.object(runtime, "_start", return_value=(None, "startup error")):
             runtime.ensure_running(sys.executable, "dashboard_server.py")
-        probe.assert_called_once_with(20001)
+        self.assertEqual(verify.call_args.args[0], 20001)
         self.assertEqual(runtime.load_runtime()["custom"], "keep")
         self.assertEqual(runtime.load_runtime()["port"], 20001)
 
@@ -69,9 +69,10 @@ class MonitorRuntimeTests(unittest.TestCase):
                 with patch.object(runtime, "_start") as start:
                     result = runtime.ensure_running(sys.executable, "dashboard_server.py", port)
                 start.assert_not_called()
-                self.assertEqual(result, {"started": False, "reused": False,
+                self.assertEqual(result, {"started": False, "reused": False, "status": "occupied",
                                           "error": "port in use by HTTP 404 Not Found"})
-                self.assertEqual(runtime._probe(port), (None, "HTTP 404 Not Found"))
+                self.assertEqual(runtime.probe(port)["status"], "occupied")
+                self.assertEqual(runtime.probe(port)["detail"], "HTTP 404 Not Found")
             finally:
                 server.shutdown()
                 worker.join()
@@ -94,7 +95,8 @@ class MonitorRuntimeTests(unittest.TestCase):
                 payload = json.load(response)
             self.assertEqual(payload, {
                 "ready": True, "service": "codex-monitor", "service_id": str(UUID(payload["service_id"])),
-                "protocol": 1, "build": payload["build"], "data_root": str(self.home / "codex"),
+                "protocol": 1, "build": payload["build"], "schema_version": 20,
+                "data_root": str(self.home / "codex"),
                 "port": port, "pid": result["pid"], "instance_id": payload["instance_id"],
                 "ledger_id": payload["ledger_id"], "profile": os.environ.get("DSH_PROFILE", ""),
                 "supports_write": True,
@@ -135,7 +137,7 @@ class MonitorRuntimeTests(unittest.TestCase):
     def test_timeout_kills_spawned_process(self):
         with patch.object(runtime.subprocess, "Popen") as popen, \
                 patch.object(runtime, "STARTUP_TIMEOUT", 0), \
-                patch.object(runtime, "_probe", return_value=(None, None)):
+                patch.object(runtime, "probe", return_value={"kind": "free"}):
             popen.return_value.poll.return_value = None
             result = runtime.ensure_running(sys.executable, "dashboard_server.py", 18424)
         self.assertIn("did not become healthy", result["error"])
@@ -144,7 +146,7 @@ class MonitorRuntimeTests(unittest.TestCase):
 
     def test_persists_backoff_and_blocks_at_six_failures(self):
         now = 100
-        with patch.object(runtime, "_probe", return_value=(None, None)) as probe, \
+        with patch.object(runtime, "verify", return_value={"kind": "free"}) as verify, \
                 patch.object(runtime.time, "time") as wall_time, \
                 patch.object(runtime, "_start", return_value=(None, "crashed")) as start:
             for count, delay in enumerate((1, 2, 4, 8, 16, 30), 1):
@@ -160,11 +162,13 @@ class MonitorRuntimeTests(unittest.TestCase):
                 now += delay
             wall_time.return_value = now + 100
             self.assertEqual(runtime.ensure_running(sys.executable, "dashboard_server.py"),
-                             {"blocked": True, "error": "crashed"})
-            start.assert_called_with(sys.executable, "dashboard_server.py", 18424)
+                             {"blocked": True, "status": "blocked", "error": "crashed"})
+            self.assertEqual(start.call_args.args[:3], (sys.executable, "dashboard_server.py", 18424))
             self.assertEqual(start.call_count, 6)
-            probe.return_value = (1234, None)
-            self.assertTrue(runtime.ensure_running(sys.executable, "dashboard_server.py")["reused"])
+            verify.return_value = {"kind": "healthy", "status": "healthy", "pid": 1234}
+            reused = runtime.ensure_running(sys.executable, "dashboard_server.py")
+            self.assertTrue(reused["reused"])
+            self.assertEqual(reused["pid"], 1234)
             self.assertEqual(runtime.load_runtime(), {"port": 18424})
 
     def test_daemon_log_rotates_and_redacts_after_startup_pipe_closes(self):
@@ -260,13 +264,188 @@ class MonitorRuntimeTests(unittest.TestCase):
         self.assertNotIn(secret, text)
         self.assertNotIn("/api/state?", text)
 
+    def serve_health(self, health, handshake=None):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != "/api/health":
+                    self.send_error(404)
+                    return
+                body = json.dumps(health).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                if self.path != "/api/runtime/handshake" or handshake is None:
+                    self.send_error(404)
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                if self.headers.get("Authorization") != f"Bearer {runtime.credential()}":
+                    self.send_error(403)
+                    return
+                body = json.dumps({"status": "ok", **handshake}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(worker.join)
+        self.addCleanup(server.shutdown)
+        return server.server_port
+
+    def daemon_environment(self):
+        return {**os.environ, "LOCALAPPDATA": str(self.home), "CODEX_HOME": str(self.home / "codex"),
+                "DSH_HOME": str(self.home / "dsh"), "DSH_PROFILE": "desktop",
+                "ANTIGRAVITY_MONITOR_HOST": "dsh", "ANTIGRAVITY_MONITOR_DATA_MODE": "profile",
+                "PYTHONIOENCODING": "utf-8"}
+
+    def run_entrypoint(self, args):
+        child = subprocess.Popen([sys.executable, *args], env=self.daemon_environment(),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 encoding="utf-8", errors="replace")
+        self.addCleanup(child.wait, 5)
+        self.addCleanup(child.kill)
+        return child
+
+    def test_both_host_entrypoints_converge_on_one_authenticated_daemon(self):
+        plugin = ROOT / "plugin"
+        port = free_port()
+        dashboard = plugin / "dashboard_server.py"
+        environment = self.daemon_environment()
+        first = subprocess.Popen(
+            [sys.executable, str(plugin / "monitor_runtime.py"), "--dashboard", str(dashboard),
+             "--port", str(port)], env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", errors="replace")
+        second = subprocess.Popen(
+            [sys.executable, str(plugin / "server.py"), "--ensure-http", "--port", str(port)],
+            env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", errors="replace")
+        for child in (first, second):
+            self.addCleanup(child.wait, 5)
+            self.addCleanup(child.kill)
+        out_one, err_one = first.communicate(timeout=60)
+        out_two, err_two = second.communicate(timeout=60)
+        self.assertEqual((first.returncode, second.returncode), (0, 0), (out_one, err_one, out_two, err_two))
+        results = [json.loads(out_one.strip().splitlines()[-1]), json.loads(out_two.strip().splitlines()[-1])]
+        self.assertEqual(sorted(result["started"] for result in results), [False, True])
+        self.assertEqual(len({result["pid"] for result in results}), 1)
+        daemon_pid = results[0]["pid"]
+        self.addCleanup(lambda: self._terminate(daemon_pid))
+
+        with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as response:
+            health = json.load(response)
+        self.assertEqual((health["pid"], health["schema_version"], health["data_root"],
+                          health["profile"]), (daemon_pid, 20, str(self.home / "codex"), "desktop"))
+        handshake = runtime.handshake(port)
+        self.assertEqual(handshake["status"], "ok")
+        self.assertEqual(handshake["pid_identity"], runtime.process_identity(daemon_pid))
+        self.assertNotIn("credential", json.dumps(health))
+
+        # A compatible build on the same data root is reported as drift, not killed.
+        expected = runtime.expected_configuration(dashboard)
+        drift_port = free_port()
+        drift = {"ready": True, "service": runtime.SERVICE, "protocol": 1, "pid": os.getpid(),
+                 "service_id": expected["service_id"], "instance_id": "c" * 32,
+                 "build": "older-build", "schema_version": 20, "data_root": expected["data_root"]}
+        # serve_health listens on a random port; use the port it reports.
+        actual = self.serve_health(drift, {**drift, "pid_identity": runtime.process_identity(os.getpid())})
+        with patch.object(runtime, "_start") as start:
+            observed = runtime.ensure_running(sys.executable, dashboard, actual)
+        start.assert_not_called()
+        self.assertFalse(observed["started"])
+        self.assertTrue(observed["reused"])
+        self.assertEqual(observed["status"], "build_drift")
+
+        # A real process exit releases the lifetime lock; the same service id is
+        # retained while the random instance id changes.
+        original_service = health["service_id"]
+        instance = health["instance_id"]
+        self._terminate(daemon_pid)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if runtime.probe(port)["kind"] == "free":
+                break
+            time.sleep(0.1)
+        self.assertEqual(runtime.probe(port)["kind"], "free")
+        restarted = runtime.ensure_running(sys.executable, dashboard, port)
+        self.assertTrue(restarted["started"], restarted)
+        self.addCleanup(lambda: self._terminate(restarted["pid"]))
+        with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as response:
+            new_health = json.load(response)
+        self.assertEqual(new_health["service_id"], original_service)
+        self.assertNotEqual(new_health["instance_id"], instance)
+
+    def _terminate(self, pid):
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            return
+        for _ in range(100):
+            if not runtime.process_identity(pid):
+                return
+            time.sleep(0.05)
+
+    def test_legacy_listener_and_mismatched_data_root_block_startup(self):
+        dashboard = ROOT / "plugin" / "dashboard_server.py"
+        expected = runtime.expected_configuration(dashboard)
+
+        # A pre-identity Monitor occupies the port: no spawn, no kill.
+        legacy_port = self.serve_health({"ready": True, "service": runtime.SERVICE,
+                                         "protocol": 1, "pid": os.getpid()})
+        with patch.object(runtime, "_start") as start:
+            result = runtime.ensure_running(sys.executable, dashboard, legacy_port)
+        start.assert_not_called()
+        self.assertEqual(result["status"], "incompatible_health")
+        self.assertIn("port in use by", result["error"])
+        with urlopen(f"http://127.0.0.1:{legacy_port}/api/health", timeout=5) as response:
+            self.assertEqual(response.status, 200)
+
+        # A healthy Monitor for a different canonical data root is a conflict.
+        other_root = str((self.home / "other-codex").resolve())
+        mismatched = {"ready": True, "service": runtime.SERVICE, "protocol": 1, "pid": os.getpid(),
+                      "service_id": expected["service_id"], "instance_id": "d" * 32,
+                      "build": expected["build"], "schema_version": expected["schema"],
+                      "data_root": other_root}
+        mismatch_port = self.serve_health(
+            mismatched, {**mismatched, "pid_identity": runtime.process_identity(os.getpid())})
+        with patch.object(runtime, "_start") as start:
+            result = runtime.ensure_running(sys.executable, dashboard, mismatch_port)
+        start.assert_not_called()
+        self.assertEqual(result["status"], "data_root_mismatch")
+        self.assertFalse(result["started"])
+        with urlopen(f"http://127.0.0.1:{mismatch_port}/api/health", timeout=5) as response:
+            self.assertEqual(response.status, 200)
+
+        # A residual listener on the historical port is only a diagnostic.
+        residual_port = self.serve_health({"ready": True, "service": runtime.SERVICE,
+                                           "protocol": 1, "pid": os.getpid()})
+        target = free_port()
+        with patch.object(runtime, "_start", return_value=(None, "not started")):
+            result = runtime.ensure_running(sys.executable, dashboard, target, legacy_port=residual_port)
+        self.assertEqual(result["legacy"]["port"], residual_port)
+        self.assertEqual(result["status"], "start_failed")
+
     def test_context_uses_host_override_and_home_resolvers(self):
         with patch.dict(os.environ, {"USERPROFILE": str(self.home), "HOME": str(self.home),
                                      "CODEX_HOME": "~/codex"}, clear=True):
-            self.assertEqual(monitor_context.resolve(), {
-                "host": "antigravity", "profile": "", "codex_home": self.home / "codex",
-                "dsh_home": self.home / ".dsh", "data_mode": "shared",
-            })
+            scope = monitor_context.resolve()
+            self.assertEqual((scope["host"], scope["profile"], scope["data_mode"]),
+                             ("antigravity", "", "shared"))
+            self.assertEqual(scope["codex_home"], self.home / "codex")
+            self.assertEqual(scope["dsh_home"], self.home / ".dsh")
+            self.assertEqual(scope["ledger_path"], self.home / "codex" / monitor_context.LEDGER_NAME)
+            self.assertEqual(scope.policy["native_history_root"], str((self.home / "codex").resolve()))
             with patch.dict(os.environ, {"DSH_PROFILE": "desktop", "DSH_HOME": "~/dsh"}):
                 self.assertEqual(monitor_context.resolve()["host"], "dsh")
                 self.assertEqual(monitor_context.resolve()["profile"], "desktop")

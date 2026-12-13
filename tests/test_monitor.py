@@ -1357,6 +1357,8 @@ if sys.argv[1] != 'child':
         self.assertTrue(server.get_codex_state().structuredContent['changed'])
 
     def test_mcp_http_is_opt_in(self):
+        import monitor_context
+        import monitor_runtime
         path = ROOT/'plugin/server.py'
         for flags, env, expected in (([], {}, False), ([], {'CODEX_MONITOR_ENABLE_HTTP':'0'}, False),
                                      (['--enable-http'], {}, True), ([], {'CODEX_MONITOR_ENABLE_HTTP':'1'}, True)):
@@ -1364,7 +1366,9 @@ if sys.argv[1] != 'child':
                 calls = []
                 with patch.dict(sys.modules, self.server_modules(calls)), patch.dict(os.environ, env, clear=True), \
                         patch.object(sys, 'argv', [str(path), *flags]), \
-                        patch.object(self.dashboard, 'ThreadingHTTPServer', side_effect=OSError) as http:
+                        patch.object(monitor_runtime, 'ensure_running',
+                                     return_value={'started': False, 'reused': True, 'pid': 1}) as http, \
+                        patch.object(monitor_context, 'register_from_environment', return_value=None):
                     runpy.run_path(str(path), run_name='__main__')
                 self.assertEqual(http.called, expected)
                 self.assertEqual(calls, ['mcp'])

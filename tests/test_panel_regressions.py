@@ -227,7 +227,7 @@ class PanelRegressions(unittest.TestCase):
     def test_all_write_routes_require_bound_capability(self):
         dashboard = self.host.dashboard
         actions = {path: action for path, action in dashboard._POST_ACTIONS.items()
-                   if action not in dashboard.PANEL_HOST_ACTIONS}
+                   if action not in dashboard.PANEL_HOST_ACTIONS | dashboard.RUNTIME_HOST_ACTIONS}
         conversation_actions = {path for path, action in actions.items()
                                 if action in dashboard.panel_auth.CONVERSATION_ACTIONS or action == "settings"}
 

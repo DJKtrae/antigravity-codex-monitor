@@ -39,7 +39,8 @@ class DshPluginTests(unittest.TestCase):
                 assert.ok(['/api/health', '/api/state'].includes(request.url));
                 response.writeHead(200, {'Content-Type': 'application/json'});
                 response.end(JSON.stringify(request.url === '/api/health'
-                    ? {service: 'codex-monitor', protocol: 1}
+                    ? {ready: true, service: 'codex-monitor', protocol: 1, pid: process.pid,
+                       service_id: 'service-1', instance_id: 'a'.repeat(32)}
                     : {capabilities: {dispatch: false}}));
             }).listen(0, '127.0.0.1');
             await once(server, 'listening');
@@ -54,7 +55,8 @@ class DshPluginTests(unittest.TestCase):
                     }, {port: () => port, start() { spawns++; assert.fail('spawn'); }});
                     monitor.retry();
                 });
-                assert.deepEqual(state, {status: 'ready', port, capabilities: {dispatch: false}});
+                assert.deepEqual(state, {status: 'ready', port, capabilities: {dispatch: false},
+                                         instanceId: 'a'.repeat(32)});
                 assert.equal(spawns, 0);
             } finally {
                 server.close();
@@ -204,8 +206,8 @@ class DshPluginTests(unittest.TestCase):
                 };
                 if (request.url === '/api/health') {
                     send({ready: true, service: 'codex-monitor', protocol: 1, pid: process.pid,
-                          instance_id: 'daemon-instance', ledger_id: 'ledger-1', profile: 'desktop',
-                          supports_write: true});
+                          service_id: 'service-1', instance_id: 'b'.repeat(32), ledger_id: 'ledger-1',
+                          profile: 'desktop', supports_write: true});
                     return;
                 }
                 if (request.url.startsWith('/api/state')) {

@@ -6,7 +6,17 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
-from codex_paths import dsh_home
+from codex_paths import dsh_home as _configured_dsh_home
+
+
+def dsh_home():
+    """DSH root for the bound/frozen scope, else process configuration."""
+    try:
+        import monitor_context
+    except ImportError:
+        return _configured_dsh_home()
+    scope = monitor_context.bound_scope()
+    return scope.dsh_home if scope is not None else _configured_dsh_home()
 
 try:
     from compression import zstd

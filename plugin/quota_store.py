@@ -16,6 +16,7 @@ from pathlib import Path
 from threading import Lock
 
 import codex_paths
+import monitor_context
 import routing
 import run_models
 
@@ -40,8 +41,11 @@ _identity_lock = Lock()
 _identity_cache = {}
 
 
-def database():
-    return codex_paths.codex_home() / "antigravity-monitor-quota.sqlite"
+def database(home=None):
+    if home is None:
+        scope = monitor_context.bound_scope()
+        home = scope.codex_home if scope is not None else codex_paths.codex_home()
+    return Path(home) / "antigravity-monitor-quota.sqlite"
 
 
 def account_identity(home=None):
@@ -140,7 +144,9 @@ def _source_confirmed(row):
         return False
     updated = row[3] if len(row) > 3 and isinstance(row[3], int) else 0
     try:
-        auth_ms = (codex_paths.codex_home() / "auth.json").stat().st_mtime_ns // 1_000_000
+        scope = monitor_context.bound_scope()
+        home = scope.codex_home if scope is not None else codex_paths.codex_home()
+        auth_ms = (home / "auth.json").stat().st_mtime_ns // 1_000_000
     except OSError:
         return True
     return auth_ms <= updated + 1000

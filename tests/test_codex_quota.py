@@ -542,7 +542,7 @@ class CodexQuotaTests(unittest.TestCase):
         result = {"rateLimitsByLimitId": {"codex": bucket}, "rateLimits": {"limitId": "other"}}
         self.assertIsNone(dashboard.latest_codex_quota())
         with patch.object(dashboard, "_query_account_rate_limits", new=AsyncMock(return_value=result)):
-            callback, root = self.rpc_submit.call_args.args
+            callback, root = self.rpc_submit.call_args.args[:2]
             callback(root)
         quota = dashboard.latest_codex_quota()
         self.assertEqual(quota["primary"], dict(used_percent=12, remaining_percent=88.0,
