@@ -95,9 +95,14 @@ class MonitorRuntimeTests(unittest.TestCase):
             self.assertEqual(payload, {
                 "ready": True, "service": "codex-monitor", "service_id": str(UUID(payload["service_id"])),
                 "protocol": 1, "build": payload["build"], "data_root": str(self.home / "codex"),
-                "port": port, "pid": result["pid"],
+                "port": port, "pid": result["pid"], "instance_id": payload["instance_id"],
+                "ledger_id": payload["ledger_id"], "profile": os.environ.get("DSH_PROFILE", ""),
+                "supports_write": True,
             })
+            self.assertRegex(payload["instance_id"], r"^[0-9a-f]{32}$")
+            self.assertTrue(payload["ledger_id"])
             self.assertTrue(payload["build"])
+            self.assertTrue((self.home / "CodexMonitor" / "panel-credential.json").is_file())
             return payload["service_id"]
 
         barrier = Barrier(2)
@@ -200,8 +205,10 @@ class MonitorRuntimeTests(unittest.TestCase):
 
         dashboard_server = ROOT / "plugin" / "dashboard_server.py"
         port = free_port()
+        credential = "runtime-test-credential"
         env = {**os.environ, "LOCALAPPDATA": str(self.home), "CODEX_HOME": str(self.home / "codex"),
-               runtime.STARTUP_STDERR_ENV: "1", "PYTHONIOENCODING": "utf-8"}
+               runtime.STARTUP_STDERR_ENV: "1", "PYTHONIOENCODING": "utf-8",
+               "ANTIGRAVITY_MONITOR_HOST_CREDENTIAL": credential}
         child = subprocess.Popen([sys.executable, str(dashboard_server), "--port", str(port)], env=env,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.addCleanup(child.stderr.close)
@@ -220,11 +227,21 @@ class MonitorRuntimeTests(unittest.TestCase):
         secret = "SUPERSECRET_QUERY_AND_PROMPT"
         with urlopen(f"http://127.0.0.1:{port}/api/state?query={secret}&preview=1", timeout=5) as response:
             response.read()
+        claim = Request(
+            f"http://127.0.0.1:{port}/api/panel/session",
+            data=json.dumps({"host_instance": "runtime-test", "profile_id": os.environ.get("DSH_PROFILE", ""),
+                             "conversation_id": "chat", "scope_generation": 1}).encode(),
+            headers={"Host": f"127.0.0.1:{port}", "X-Monitor-Action": "panel_session",
+                     "Authorization": f"Bearer {credential}", "Content-Type": "application/json"},
+            method="POST")
+        with urlopen(claim, timeout=5) as response:
+            ticket = json.load(response)["ticket"]
         post = Request(f"http://127.0.0.1:{port}/api/dispatch/compact",
                        data=json.dumps({"conversation_id": "chat", "dispatch_id": "d1",
                                         "prompt": secret}).encode(),
                        headers={"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}",
-                                "X-Monitor-Action": "compact", "Content-Type": "application/json"},
+                                "X-Monitor-Action": "compact", "Content-Type": "application/json",
+                                "X-Monitor-Token": ticket},
                        method="POST")
         try:
             urlopen(post, timeout=5).read()

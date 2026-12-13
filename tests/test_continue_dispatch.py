@@ -23,12 +23,15 @@ from test_multitask_ui import chromium, ResultParser
 
 class ContinueTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        # Windows can still hold the Codex state DB open for a moment after a
+        # continuation; a failed temp cleanup must not fail the test itself.
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.cwd = self.root / "workspace"
         self.cwd.mkdir()
-        for mock in (patch.dict(os.environ, CODEX_HOME=str(self.root), DSH_HOME=str(self.root)),
+        for mock in (patch.dict(os.environ, CODEX_HOME=str(self.root), DSH_HOME=str(self.root),
+                                ANTIGRAVITY_MONITOR_HOST="antigravity"),
                      patch.object(Path, "home", return_value=self.root),
                      patch.multiple(dashboard_server, CODEX_HOME=self.root, STATE_DB=self.root/"state.sqlite",
                                     SESSIONS_DIR=self.root/"sessions", DISPATCH_LOG=self.root/"codex-worker-dispatches.json")):
@@ -247,8 +250,12 @@ class ContinueTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
+                auth = dashboard_server.panel_auth
+                ticket, _ = auth.PANEL_AUTH.issue(
+                    host_instance="continue-http", ledger_id=auth.ledger_id(),
+                    profile_id=auth.profile_id(), conversation_id="chat", scope_generation=1)
                 headers = {"Origin": f"http://127.0.0.1:{server.server_port}", "Content-Type": "application/json",
-                           "X-Monitor-Action": "continue"}
+                           "X-Monitor-Action": "continue", "X-Monitor-Token": ticket}
                 body = dict(parent_dispatch_id="first", dispatch_id="child", reply="x"*2000)
                 def post(data, changes=None, path="/api/dispatch/continue"):
                     conn = HTTPConnection("127.0.0.1", server.server_port, timeout=8)
@@ -260,7 +267,7 @@ class ContinueTests(unittest.TestCase):
                         conn.close()
                 for changes in ({"Origin":"http://other"}, {"X-Monitor-Action":"stop"}, {"Content-Type":"text/plain"}):
                     self.assertEqual(post(body, changes)[0], 403)
-                self.assertEqual(post(dict(body, conversation_id="elsewhere"))[0], 400)
+                self.assertEqual(post(dict(body, conversation_id="elsewhere"))[0], 403)
                 self.assertEqual(post(dict(body, reply="x"*262145))[0], 413)
                 self.assertEqual(post(body, {"X-Monitor-Action":"stop"}, "/api/dispatch/stop")[1]["error"], "请求大小无效")
                 self.assertEqual(post(dict(body, expected_parent_revision="stale"))[1]["code"], "stale_revision")
@@ -277,7 +284,7 @@ class ContinueTests(unittest.TestCase):
                 thread.join()
 
     @unittest.skipUnless(chromium(), "Chromium browser is unavailable")
-    def test_standalone_built_panel_sends_and_focuses_child(self):
+    def test_standalone_built_panel_is_read_only_without_a_host_grant(self):
         self.parent(executor="dsh")
         page = (PLUGIN / "ui/app.html").read_bytes()
         for token in (b"<textarea", b"/api/dispatch/continue", b"continue_monitor_dispatch"):
@@ -288,14 +295,10 @@ class ContinueTests(unittest.TestCase):
             for(let i=0;i<400;i++){const v=fn(); if(v)return v;await new Promise(r=>setTimeout(r,20));}
             throw Error('Panel timed out: '+document.querySelector('#chat-feed').textContent);
           };
-          const form=await until(()=>document.querySelector('form[data-parent=first]'));
-          form.closest('details').querySelector('summary').click();
-          const input=form.querySelector('textarea');
-          input.value='reply from standalone';
-          input.dispatchEvent(new Event('input',{bubbles:true}));
-          form.querySelector('button').click();
-          const child=await until(()=>document.querySelector('form[data-parent]:not([data-parent=first])'));
-          document.body.dataset.result=child.dataset.parent;
+          await until(()=>document.querySelector('#chat-feed')&&document.querySelector('#chat-feed').textContent.includes('original result'));
+          if(document.documentElement.dataset.readonly!=='true') throw Error('standalone panel was not read-only');
+          if(document.querySelector('form[data-parent=first]')) throw Error('standalone panel exposed a reply form');
+          document.body.dataset.result='passed';
         }
         exercise().catch(error=>document.body.dataset.result=error.message);
         </script>"""
@@ -327,6 +330,6 @@ class ContinueTests(unittest.TestCase):
                 thread.join()
         parser = ResultParser()
         parser.feed(proc.stdout)
-        self.assertEqual(self.launches, [parser.result])
-        job = self.job(parser.result)
-        self.assertEqual((job["parent_dispatch_id"], job["prompt"], job["origin"]), ("first", "reply from standalone", "panel"))
+        self.assertEqual(parser.result, 'passed', parser.result or proc.stderr[-3000:])
+        self.assertEqual(self.launches, [])
+        self.assertIsNone(self.job("child"))

@@ -20,6 +20,7 @@ from followup_hook import receipt_filename
 import model_catalog
 import monitor_actions
 import monitor_context
+import panel_auth
 from monitor_actions import panel_context as _panel_context
 import conversation_delete
 import manual_compaction
@@ -91,8 +92,20 @@ def _state_limit(limit, conversation):
     return (50 if conversation else 15) if limit is None else limit
 
 
+def _stdio_capabilities():
+    """DSH stdio publishes only what its trusted host call scope allows."""
+    capabilities = monitor_actions.stdio_capabilities()
+    return monitor_actions.CAPABILITIES if capabilities is None else capabilities
+
+
+def _trusted(action, conversation_id=""):
+    """Bind a stdio write to the host-issued call scope (no-op outside DSH)."""
+    return monitor_actions.trusted_conversation(action, conversation_id)
+
+
 def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, session_id="", dispatch_id="",
-                   fingerprint="", opened_at_ms=None, context=None, conversation="", query="", empty=False, deck_conversation="", preview_history=False, agy_quota=None) -> dict:
+                   fingerprint="", opened_at_ms=None, context=None, conversation="", query="", empty=False,
+                   deck_conversation="", preview_history=False, agy_quota=None, capabilities=None) -> dict:
     if agy_quota is None:
         agy_quota = dashboard_server_loader.agy_quota_state()
     limit = _state_limit(limit, conversation)
@@ -118,7 +131,7 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
     if preview_history and not dispatch_id:
         dashboard_server_loader.history_previews(state, session_id)
     state.update(context or {})
-    state["capabilities"] = monitor_actions.CAPABILITIES
+    state["capabilities"] = _stdio_capabilities() if capabilities is None else capabilities
     state["write_sandbox"] = routing.dispatch_sandbox("write")
     # Capability details are optional metadata. A caller enforcing a tiny
     # payload budget still needs the focused turn to survive the fit.
@@ -135,12 +148,23 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
     return _fit_state(state, MAX_PAYLOAD_BYTES if max_bytes is None else max_bytes, session_id, dispatch_id)
 
 
+def _auth_error(exc):
+    return CallToolResult(
+        content=[TextContent(type="text", text=str(exc))],
+        structuredContent={"error": str(exc), "code": getattr(exc, "code", "panel_forbidden")},
+        isError=True,
+    )
+
+
 def _state_error(exc):
     message = f"Could not load Codex state ({type(exc).__name__})."
     if isinstance(exc, ValueError) and "byte budget" in str(exc):
         message = str(exc)
+    payload = {"error": message}
+    if getattr(exc, "code", None):
+        payload["code"] = exc.code
     return CallToolResult(content=[TextContent(type="text", text=message)],
-                          structuredContent={"error": message}, isError=True)
+                          structuredContent=payload, isError=True)
 
 
 @mcp.tool(
@@ -199,6 +223,13 @@ def open_codex_monitor(
 ) -> CallToolResult:
     if followup_mode not in ("", "auto", "timer", "event"):
         return _state_error(ValueError("followup_mode must be auto, timer or event"))
+    try:
+        if prompt:
+            conversation_id = _trusted("confirm", conversation_id)
+        elif followup_mode:
+            conversation_id = _trusted("dispatch", conversation_id)
+    except panel_auth.PanelAuthError as exc:
+        return _state_error(exc)
     if prompt:
         extra = {"agy_model": agy_model} if agy_model is not None else {}
         return _route_result(lambda: monitor_actions.invoke("prepare", conversation_id, dispatch_id, prompt, cwd, mode,
@@ -271,6 +302,10 @@ def continue_monitor_dispatch(
     ] = None,
 ) -> CallToolResult:
     child = dispatch_id or uuid.uuid4().hex
+    try:
+        conversation_id = _trusted("continue", conversation_id)
+    except panel_auth.PanelAuthError as exc:
+        return _auth_error(exc)
     return _route_result(lambda: monitor_actions.invoke("continue", conversation_id, parent_dispatch_id, child, reply,
         expected_parent_revision=expected_parent_revision, origin=origin, effort=effort, codex_speed=codex_speed,
         codex_model=codex_model, dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents, agy_model=agy_model),
@@ -308,6 +343,7 @@ def steer_monitor_dispatch(
     origin: Annotated[str, Field(description="Request source: agent for an LLM call or panel for a UI action.")] = "agent",
 ) -> CallToolResult:
     try:
+        conversation_id = _trusted("steer", conversation_id)
         sid = steer_id or uuid.uuid4().hex
         receipt = monitor_actions.invoke("steer", conversation_id, dispatch_id, sid, message,
                                        delivery_mode=delivery_mode, fallback=fallback, origin=origin)
@@ -351,6 +387,7 @@ def reply_to_monitor_question(
     origin: Annotated[str, Field(description="Request source: agent for an LLM call or panel for a UI action.")] = "agent",
 ) -> CallToolResult:
     try:
+        conversation_id = _trusted("question_reply", conversation_id)
         receipt = monitor_actions.invoke("question_reply", conversation_id, dispatch_id, question_id, reply_id, answers,
             attempt_id=attempt_id, expected_question_revision=expected_question_revision, origin=origin)
         return CallToolResult(content=[TextContent(type="text", text=receipt["delivery_state"])],
@@ -457,7 +494,8 @@ def get_codex_state(
         fp = _fingerprint(limit, session_id, dispatch_id, [context, deck] if deck else context, scope,
                           agy_quota=agy_snapshot, **options)
         if not force_scan and fp == last_fingerprint:
-            payload = {"language": preferred_language(), "changed": False, "fingerprint": fp, "server_time_ms": int(time.time() * 1000)}
+            payload = {"language": preferred_language(), "changed": False, "fingerprint": fp,
+                       "server_time_ms": int(time.time() * 1000), "capabilities": _stdio_capabilities()}
             if _payload_size(payload) > MAX_PAYLOAD_BYTES:
                 raise ValueError("Dashboard payload exceeds its byte budget")
             return CallToolResult(content=[TextContent(type="text", text="unchanged")], structuredContent=payload)
@@ -486,6 +524,7 @@ def set_monitor_language(
     language: Annotated[str, Field(description="Monitor display language selected by the user: zh-CN or en.")],
 ) -> CallToolResult:
     try:
+        _trusted("language", "")
         result = save_language(language)
     except (OSError, ValueError) as exc:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))], isError=True)
@@ -533,6 +572,10 @@ async def manage_codex_cli_update(
     action: Annotated[str, Field(description="enable, disable, install, sync or auto. Sync can prioritize a managed standalone entry in the user PATH. Auto requires a saved opt-in.")],
     version: Annotated[str, Field(description="Latest stable CLI version shown for an install or auto request.")] = "",
 ) -> CallToolResult:
+    try:
+        _trusted("update", "")
+    except panel_auth.PanelAuthError as exc:
+        return _auth_error(exc)
     return await _update_call(cli_updates.manage, action, version)
 
 
@@ -550,6 +593,10 @@ async def manage_codex_cli_update(
 async def install_monitor_update(
     version: Annotated[str, Field(description="Exact Monitor release version selected for installation.")],
 ) -> CallToolResult:
+    try:
+        _trusted("update", "")
+    except panel_auth.PanelAuthError as exc:
+        return _auth_error(exc)
     return await _update_call(updates.monitor.install, version)
 
 
@@ -567,6 +614,10 @@ async def dismiss_monitor_upgrade(
     from_version: Annotated[str, Field(description="Source version shown in the migration notice.")],
     to_version: Annotated[str, Field(description="Installed destination version shown in the migration notice.")],
 ) -> CallToolResult:
+    try:
+        _trusted("update", "")
+    except panel_auth.PanelAuthError as exc:
+        return _auth_error(exc)
     return await _update_call(updates.monitor.acknowledge, from_version, to_version)
 
 
@@ -595,6 +646,10 @@ def cancel_monitor_dispatch(
     try:
         if not run_token and (all_history or not conversation_id):
             raise ValueError(localize("模型中止任务时必须提供当前 conversation_id，且不能跨对话中止"))
+        conversation_id = _trusted("stop", conversation_id)
+        if monitor_context.resolve()["host"] == "dsh":
+            # The trusted call scope is always one conversation.
+            all_history = False
         scope = "" if all_history else routing.identity(conversation_id)
         result = dashboard_server_loader.stop_dispatch(dispatch_id, run_token, scope, reason=reason)
         return CallToolResult(content=[TextContent(type="text", text=localize("已请求中止该任务"))], structuredContent=result)
@@ -619,6 +674,7 @@ async def compact_codex_context(
         description="Start on an idle thread, queue until the running task finishes, or cancel a queued request.")],
 ) -> CallToolResult:
     try:
+        conversation_id = _trusted("compact", conversation_id)
         result = await asyncio.to_thread(manual_compaction.request, conversation_id, dispatch_id, session_id, turn_id, action)
     except (OSError, ValueError, sqlite3.Error) as exc:
         result = {"error": str(exc)}
@@ -648,6 +704,12 @@ async def delete_monitor_chat(
         str, Field(description="Preview token for permanent deletion. Empty requests a deletion preview.")
     ] = "",
 ) -> CallToolResult:
+    try:
+        conversation_id = _trusted("delete", conversation_id)
+        if monitor_context.resolve()["host"] == "dsh":
+            all_history = False
+    except panel_auth.PanelAuthError as exc:
+        return _auth_error(exc)
     result = await asyncio.to_thread(conversation_delete.result, dispatch_id=dispatch_id, session_id=session_id,
                                      conversation_id=conversation_id, all_history=all_history, confirmation=confirmation)
     return CallToolResult(content=[TextContent(type="text", text=result.get("error") or localize("已处理删除请求"))],
@@ -731,6 +793,7 @@ def _dispatch_message(receipt, route):
 
 def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", followup_mode=""):
     try:
+        conversation_id = _trusted("settings", conversation_id)
         if not conversation_id:
             raise ValueError(localize("缺少当前反重力对话的 conversation_id。请在工具参数中补上当前对话 ID 后重试；提交任务时沿用原 dispatch_id。"))
         routing.identity(conversation_id)
@@ -755,7 +818,8 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
     except (ValueError, OSError, sqlite3.Error) as exc:
         message = str(exc)
         error = {"error": message}
-        if isinstance(exc, (routing.ModelPolicyError, routing.ResourceConflictError, routing.ParentRevisionError)):
+        if isinstance(exc, (routing.ModelPolicyError, routing.ResourceConflictError,
+                            routing.ParentRevisionError, panel_auth.PanelAuthError)):
             error["code"] = exc.code
             message = f"{exc.code}: {message}"
         if isinstance(exc, routing.ResourceConflictError):
@@ -916,8 +980,11 @@ def save_new_chat_models(
     ] = None,
 ) -> CallToolResult:
     try:
+        _trusted("settings", "")
         routing.save_new_chat_models(executor, policy=policy, model=model, effort=effort, allow_subagents=allow_subagents)
         state = _panel_context("")
+    except panel_auth.PanelAuthError as exc:
+        return _auth_error(exc)
     except (ValueError, OSError, sqlite3.Error) as exc:
         return CallToolResult(content=[TextContent(type="text", text=str(exc))],
                               structuredContent={"error": str(exc)}, isError=True)
@@ -1021,6 +1088,7 @@ def save_agy_model_settings(
     cwd: Annotated[str, Field(description="Absolute workspace path for executor configuration and model discovery.")] = "",
 ) -> CallToolResult:
     try:
+        conversation_id = _trusted("settings", conversation_id)
         if dispatch_id:
             routing.save_agy_model_settings(conversation_id, model=model, dispatch_id=dispatch_id,
                                             clear_override=model is None)

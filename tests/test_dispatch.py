@@ -118,6 +118,45 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual((ctx["dsh_model_policy"], ctx["next_dsh_effort"]), ("inherit_only", None))
         self.assertIsNone(routing.context_state("B")["default_dsh_model"])
 
+    def test_write_policy_matches_authorized_executor_and_launch_snapshot(self):
+        read_only_workspace = tempfile.TemporaryDirectory(dir=Path(self.cwd).parent)
+        self.addCleanup(read_only_workspace.cleanup)
+        read_only_workspace = read_only_workspace.name
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_WRITE_SANDBOX="workspace-write"):
+            self.assertEqual(routing.dispatch_sandbox("write"), "workspace-write")
+            routing.prepare("A", "snap", "task", self.cwd, "write")
+            routing.choose("A", "codex", "snap")
+            with routing.connection() as db:
+                trace = json.loads(db.execute("SELECT trace FROM jobs WHERE id='snap'").fetchone()[0])
+            self.assertEqual(trace["write_policy"], "workspace-write")
+            self.assertTrue(trace["executor_support"]["workspace_write"])
+            self.assertEqual(trace["executor_support"]["executor"], "codex")
+            launches = self.spawn.call_count
+
+            # Claude cannot enforce the authorized workspace-write sandbox.
+            routing.prepare("B", "denied", "task", self.cwd, "write")
+            with self.assertRaises(ValueError) as error:
+                routing.choose("B", "claude", "denied")
+            self.assertEqual(error.exception.code, "sandbox_unsupported")
+            self.assertEqual(self.spawn.call_count, launches)
+
+            # The launch snapshot does not widen when the environment changes.
+            with patch.dict(os.environ, ANTIGRAVITY_MONITOR_WRITE_SANDBOX="full-access"):
+                self.assertEqual(routing.dispatch_sandbox("write"), "full-access")
+                with routing.connection() as db:
+                    frozen = json.loads(db.execute("SELECT trace FROM jobs WHERE id='snap'").fetchone()[0])
+            self.assertEqual(frozen["write_policy"], "workspace-write")
+            self.assertEqual(frozen["executor_support"], trace["executor_support"])
+
+            # A read-only dispatch keeps the same support bits but no write policy.
+            routing.prepare("C", "readonly", "task", read_only_workspace, "read-only")
+            routing.choose("C", "claude", "readonly")
+            with routing.connection() as db:
+                readonly = json.loads(db.execute("SELECT trace FROM jobs WHERE id='readonly'").fetchone()[0])
+            self.assertEqual(readonly["write_policy"], "read-only")
+            self.assertFalse(readonly["executor_support"]["workspace_write"])
+            self.assertEqual(readonly["executor_support"]["executor"], "claude")
+
     def test_confirm_first_dispatch_and_remember_settings_for_this_conversation(self):
         def actual(job):
             with routing.connection() as db:

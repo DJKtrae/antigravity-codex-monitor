@@ -41,7 +41,8 @@ class MonitorTests(unittest.TestCase):
         home = patch.object(Path, "home", return_value=self.path)
         home.start()
         self.addCleanup(home.stop)
-        self.env = patch.dict(os.environ, {'CODEX_HOME': str(self.path)})
+        self.env = patch.dict(os.environ, {'CODEX_HOME': str(self.path),
+                                           'ANTIGRAVITY_MONITOR_HOST': 'antigravity'})
         self.env.start()
         # Dashboard unit tests own short-lived project trees. Native CLI reads are
         # exercised separately; keep subprocesses out of these mocked host tests.

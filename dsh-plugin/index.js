@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { get } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -11,10 +12,19 @@ export const inject = ['webServer'];
 
 const server = fileURLToPath(new URL('./monitor/dashboard_server.py', import.meta.url));
 const statePath = '/codex-monitor/status';
+const sessionPath = '/codex-monitor/panel-session';
 const backoff = [1, 2, 4, 8, 16, 30];
+const scopeTtlMs = 120_000;
+const claimWindowMs = 10_000;
+const maxClaimsPerWindow = 12;
+const boundActions = ['language', 'dispatch', 'settings', 'compact', 'delete', 'projects', 'update'];
+
+export function runtimeDir(localAppData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')) {
+  return process.env.ANTIGRAVITY_MONITOR_RUNTIME_DIR || join(localAppData, 'CodexMonitor');
+}
 
 export function runtimePort(localAppData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')) {
-  const file = join(localAppData, 'CodexMonitor', 'runtime.json');
+  const file = join(runtimeDir(localAppData), 'runtime.json');
   try {
     const runtime = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
     if (!runtime || typeof runtime !== 'object' || Array.isArray(runtime)) throw new Error('expected a JSON object');
@@ -24,6 +34,33 @@ export function runtimePort(localAppData = process.env.LOCALAPPDATA || join(home
   } catch (error) {
     if (error.code === 'ENOENT') return 18424;
     throw new Error(`runtime.json: ${error.message}`);
+  }
+}
+
+export function panelCredential(directory = runtimeDir()) {
+  const configured = process.env.ANTIGRAVITY_MONITOR_HOST_CREDENTIAL;
+  if (configured) return configured;
+  try {
+    const data = JSON.parse(readFileSync(join(directory, 'panel-credential.json'), 'utf8').replace(/^\uFEFF/, ''));
+    return typeof data?.credential === 'string' ? data.credential : '';
+  } catch {
+    return '';
+  }
+}
+
+export function writeTrustedScope(data, directory = runtimeDir()) {
+  mkdirSync(directory, { recursive: true });
+  const target = join(directory, 'panel-scope.json');
+  const temporary = target + '.tmp';
+  writeFileSync(temporary, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 });
+  renameSync(temporary, target);
+}
+
+export function clearTrustedScope(directory = runtimeDir()) {
+  try {
+    unlinkSync(join(directory, 'panel-scope.json'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
   }
 }
 
@@ -46,7 +83,7 @@ export function probe(port) {
         try {
           const health = JSON.parse(body);
           if (health?.service === 'codex-monitor' && health.protocol === 1) {
-            resolve({ kind: 'healthy' });
+            resolve({ kind: 'healthy', health });
             return;
           }
         } catch { /* A listener with an invalid health response occupies the port. */ }
@@ -164,9 +201,15 @@ export function supervise(publish, {
             const panel = await readState(port, fingerprint);
             if (!panel || typeof panel !== 'object' || Array.isArray(panel)) throw new Error('Invalid /api/state response');
             fingerprint = typeof panel.fingerprint === 'string' ? panel.fingerprint : '';
-            const dispatch = panel.changed === false && !Object.hasOwn(panel, 'capabilities')
-              ? lastState?.capabilities.dispatch === true : panel.capabilities?.dispatch === true;
+            // The status stream advertises whether the host can mint a grant;
+            // the daemon's ticket-less capabilities stay read-only.
+            const dispatch = panel.supports_write === true ? true
+              : panel.changed === false && !Object.hasOwn(panel, 'capabilities')
+                ? lastState?.capabilities.dispatch === true : panel.capabilities?.dispatch === true;
             next = { status: 'ready', port, capabilities: { dispatch } };
+            if (typeof result.health?.instance_id === 'string') next.instanceId = result.health.instance_id;
+            if (typeof result.health?.ledger_id === 'string') next.ledgerId = result.health.ledger_id;
+            if (typeof result.health?.profile === 'string') next.profile = result.health.profile;
           } catch (error) {
             fingerprint = '';
             next = { status: 'ready', port, capabilities: { dispatch: false }, stateError: error.message };
@@ -211,6 +254,107 @@ export function supervise(publish, {
   };
 }
 
+const validIdentity = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export function hostConversation(ctx) {
+  try {
+    const controller = ctx.get?.('sessionController');
+    const candidates = [
+      controller?.activeSessionId, controller?.active?.sessionId, controller?.currentSessionId,
+      ctx.get?.('chatContext')?.sessionId, ctx.get?.('activeSession')?.sessionId, ctx.get?.('session')?.sessionId,
+    ];
+    return candidates.find(value => typeof value === 'string' && validIdentity.test(value)) || '';
+  } catch {
+    return '';
+  }
+}
+
+function sameHostOrigin(request) {
+  const origin = request.headers.origin;
+  const host = request.headers.host;
+  if (typeof origin !== 'string' || typeof host !== 'string' || !origin || !host) return false;
+  try {
+    const url = new URL(origin);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.host === host;
+  } catch {
+    return false;
+  }
+}
+
+function readJsonBody(request, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let body = '';
+    request.on('data', chunk => {
+      size += Buffer.byteLength(chunk);
+      if (size > limit) {
+        reject(new Error('request_too_large'));
+        request.destroy?.();
+        return;
+      }
+      body += chunk;
+    });
+    request.on('end', () => {
+      if (!body) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(body));
+      } catch (error) {
+        reject(error);
+      }
+    });
+    request.on('error', reject);
+  });
+}
+
+function sendJson(response, status, data) {
+  const body = JSON.stringify(data);
+  response.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': String(Buffer.byteLength(body)),
+    'Cache-Control': 'no-store',
+  });
+  response.end(body);
+}
+
+async function claimPanelTicket(port, credential, payload) {
+  const response = await fetch(`http://127.0.0.1:${port}/api/panel/session`, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Monitor-Action': 'panel_session',
+      'Authorization': `Bearer ${credential}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) return { error: `HTTP ${response.status}` };
+  const data = await response.json();
+  if (!data || typeof data.ticket !== 'string' || !data.ticket
+      || typeof data.expires_at_ms !== 'number') {
+    return { error: 'invalid_response' };
+  }
+  return { data };
+}
+
+async function revokePanelTickets(port, credential, hostInstance) {
+  if (!port || !credential) return;
+  try {
+    await fetch(`http://127.0.0.1:${port}/api/panel/revoke`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(3000),
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Monitor-Action': 'panel_revoke',
+        'Authorization': `Bearer ${credential}`,
+      },
+      body: JSON.stringify({ host_instance: hostInstance, scope_generation: 0 }),
+    });
+  } catch {
+    // The daemon may already be gone; expiry still bounds any stale ticket.
+  }
+}
+
 export function apply(ctx, config = {}) {
   if (config.workspaceModule === './monitor/scripts/dsh-workspaces.mjs') {
     // A second Loader entry for the same package also tries to register its web client.
@@ -222,12 +366,87 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     let state = { status: 'starting' };
     const listeners = new Set();
+    const directory = config.runtimeDir || runtimeDir();
+    const credential = config.credential || (() => panelCredential(directory));
+    const profileName = typeof config.profile === 'function'
+      ? config.profile
+      : () => config.profile?.name || ctx.get?.('profileContext')?.name
+        || process.env.DSH_PROFILE || 'desktop';
+    const conversationOf = config.conversation || (() => hostConversation(ctx));
+    const hostInstance = config.hostInstance || randomUUID();
+    const readPort = typeof config.port === 'function' ? config.port
+      : typeof config.port === 'number' ? () => config.port : runtimePort;
+    let scopeGeneration = 0;
+    let activeConversation = null;
+    let scopeTimer;
+    const claims = [];
+
+    function currentConversation() {
+      const conversation = conversationOf() || '';
+      if (conversation !== activeConversation) {
+        activeConversation = conversation;
+        scopeGeneration++;
+      }
+      return conversation;
+    }
+
+    function refreshScope() {
+      const previous = activeConversation;
+      const conversation = currentConversation();
+      if (conversation !== previous) {
+        // A chat switch invalidates grants bound to the previous conversation.
+        revokeNow();
+      }
+      try {
+        writeTrustedScope({
+          version: 1,
+          host_instance: hostInstance,
+          profile_id: profileName() || '',
+          ledger_id: typeof state.ledgerId === 'string' ? state.ledgerId : '',
+          conversation_id: conversation,
+          scope_generation: scopeGeneration,
+          allowed_actions: conversation ? [...boundActions] : ['language', 'defaults'],
+          expires_at_ms: Date.now() + scopeTtlMs,
+        }, directory);
+      } catch {
+        // An unwritable runtime directory leaves the stdio surface read-only.
+      }
+    }
+
+    function revokeNow() {
+      let port;
+      try {
+        port = typeof state.port === 'number' ? state.port : readPort();
+      } catch {
+        return;
+      }
+      void revokePanelTickets(port, credential(), hostInstance);
+    }
+
     const monitor = supervise(next => {
+      const wasReady = state.status === 'ready';
+      if (next.status === 'ready' && next.capabilities?.dispatch === true && !credential()) {
+        // Without the host-held runtime credential no grant can be minted.
+        next = { ...next, capabilities: { ...next.capabilities, dispatch: false } };
+      }
       state = next;
       const event = `data: ${JSON.stringify(state)}\n\n`;
       for (const response of listeners) response.write(event);
-    }, { start: port => startMonitor(port, ctx.get('profileContext')) });
-    const unregister = ctx.webServer.register({
+      if (state.status === 'ready') {
+        if (!scopeTimer) scopeTimer = setInterval(refreshScope, 30_000);
+        refreshScope();
+      } else if (wasReady) {
+        // A lost daemon invalidates both the stdio call scope and panel tickets.
+        scopeGeneration++;
+        clearTrustedScope(directory);
+        revokeNow();
+      }
+    }, {
+      port: readPort,
+      start: config.startMonitor || (port => startMonitor(port, ctx.get('profileContext'))),
+    });
+
+    const unregisterStatus = ctx.webServer.register({
       kind: 'exact',
       path: statePath,
       handler(request, response, peer) {
@@ -242,17 +461,99 @@ export function apply(ctx, config = {}) {
           response.once('close', () => listeners.delete(response));
           response.write(`data: ${JSON.stringify(state)}\n\n`);
         } else if (request.method === 'POST' && request.headers['x-codex-monitor-action'] === 'retry') {
-          if (state.status === 'error' || state.stateError) monitor.retry();
+          if (state.status === 'error' || state.stateError) {
+            scopeGeneration++;
+            clearTrustedScope(directory);
+            revokeNow();
+            monitor.retry();
+          }
           response.writeHead(204).end();
         } else {
           response.writeHead(405).end();
         }
       },
     });
+
+    const unregisterSession = ctx.webServer.register({
+      kind: 'exact',
+      path: sessionPath,
+      async handler(request, response, peer) {
+        if (peer?.principal.kind !== 'owner') {
+          response.writeHead(403).end();
+          return;
+        }
+        if (request.method !== 'POST') {
+          response.writeHead(405).end();
+          return;
+        }
+        // Owner, same-origin POST with the dedicated action header and JSON.
+        if (request.headers['x-codex-monitor-action'] !== 'panel-session' || !sameHostOrigin(request)
+            || !String(request.headers['content-type'] || '').toLowerCase().startsWith('application/json')) {
+          response.writeHead(403).end();
+          return;
+        }
+        const now = Date.now();
+        while (claims.length && claims[0] <= now - claimWindowMs) claims.shift();
+        if (claims.length >= maxClaimsPerWindow) {
+          sendJson(response, 429, { error: 'rate_limited', code: 'rate_limited' });
+          return;
+        }
+        claims.push(now);
+        try {
+          await readJsonBody(request, 8192);
+        } catch {
+          sendJson(response, 400, { error: 'invalid_request', code: 'invalid_request' });
+          return;
+        }
+        if (state.status !== 'ready' || state.capabilities?.dispatch !== true
+            || typeof state.port !== 'number') {
+          sendJson(response, 503, { error: 'panel_unavailable', code: 'panel_unavailable' });
+          return;
+        }
+        const secret = credential();
+        if (!secret) {
+          sendJson(response, 503, { error: 'panel_unavailable', code: 'panel_unavailable' });
+          return;
+        }
+        const conversation = currentConversation();
+        refreshScope();
+        let result;
+        try {
+          result = await claimPanelTicket(state.port, secret, {
+            host_instance: hostInstance,
+            profile_id: profileName() || '',
+            ledger_id: typeof state.ledgerId === 'string' ? state.ledgerId : '',
+            conversation_id: conversation,
+            scope_generation: scopeGeneration,
+          });
+        } catch {
+          result = { error: 'unavailable' };
+        }
+        if (result.error) {
+          sendJson(response, 503, { error: 'panel_unavailable', code: 'panel_unavailable' });
+          return;
+        }
+        // Only the owner same-origin response carries the ticket. It is never
+        // placed in the status stream, the iframe URL or persistent storage.
+        sendJson(response, 200, {
+          ticket: result.data.ticket,
+          expires_at_ms: result.data.expires_at_ms,
+          conversation_id: typeof result.data.conversation_id === 'string'
+            ? result.data.conversation_id : conversation,
+          scope_generation: Number.isInteger(result.data.scope_generation)
+            ? result.data.scope_generation : scopeGeneration,
+        });
+      },
+    });
+
     monitor.retry();
     return () => {
-      unregister();
+      unregisterStatus();
+      unregisterSession();
       monitor.dispose();
+      if (scopeTimer) clearInterval(scopeTimer);
+      clearTrustedScope(directory);
+      revokeNow();
       for (const response of listeners) response.end();
       listeners.clear();
     };

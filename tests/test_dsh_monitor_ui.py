@@ -53,7 +53,19 @@ class DshServer(BaseHTTPRequestHandler):
         'requests': [], 'deletes': [], 'polls': 0, 'remove': set(),
         'hidden': [], 'project_posts': [],
         'compact': True, 'codex_session': False, 'sandbox': 'workspace-write', 'pending': False,
+        'auth_mode': False, 'active_conversation': 'conv-a', 'tokens': {}, 'revoked': set(),
+        'claims': [], 'generation': 1, 'token_seq': 0, 'project_tokens': [],
+        'state_tokens': [],
     }
+
+    def valid_token(self):
+        if not self.state['auth_mode']:
+            return True
+        token = self.headers.get('X-Monitor-Token', '')
+        record = self.state['tokens'].get(token)
+        return bool(record and token not in self.state['revoked']
+                    and record['expires'] > time.time()
+                    and record['conversation'] == self.state['active_conversation'])
 
     def log_message(self, *args):
         pass
@@ -75,10 +87,12 @@ class DshServer(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(self.panel)
             return
-        if url.path in ('/index.html', '/project.html', '/policy.html'):
+        if url.path in ('/index.html', '/project.html', '/policy.html', '/grant.html', '/relay.html'):
             body = (HOST_PAGE if url.path == '/index.html'
                     else PROJECT_HOST_PAGE if url.path == '/project.html'
-                    else POLICY_HOST_PAGE).encode('utf-8')
+                    else POLICY_HOST_PAGE if url.path == '/policy.html'
+                    else GRANT_HOST_PAGE if url.path == '/grant.html'
+                    else RELAY_PAGE).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
@@ -87,7 +101,12 @@ class DshServer(BaseHTTPRequestHandler):
             return
         if url.path == '/control/log':
             self.send_json({'requests': self.state['requests'], 'deletes': self.state['deletes'],
-                            'polls': self.state['polls'], 'controls': self.state.get('controls', [])})
+                            'polls': self.state['polls'], 'controls': self.state.get('controls', []),
+                            'claims': self.state['claims'], 'project_tokens': self.state['project_tokens'],
+                            'active_conversation': self.state['active_conversation'],
+                            'generation': self.state['generation'],
+                            'state_tokens': self.state['state_tokens'][-10:],
+                            'claims_recent': self.state['claims'][-5:]})
             return
         if url.path == '/control':
             query = parse_qs(url.query, keep_blank_values=True)
@@ -105,10 +124,34 @@ class DshServer(BaseHTTPRequestHandler):
                 if key in query:
                     self.state[key] = '' if query[key][0] == 'none' else query[key][0]
                     self.state.setdefault('controls', []).append([key, self.state[key]])
+            if 'auth' in query:
+                self.state['auth_mode'] = query['auth'][0] == '1'
+                self.state.setdefault('controls', []).append(['auth', self.state['auth_mode']])
+            if 'conversation' in query:
+                self.state['active_conversation'] = query['conversation'][0]
+                self.state['generation'] += 1
+                self.state.setdefault('controls', []).append(['conversation', self.state['active_conversation']])
+            if query.get('unhide') == ['1']:
+                self.state['hidden'] = []
+            if query.get('revoke') == ['1']:
+                self.state['revoked'].update(self.state['tokens'])
+                self.state['generation'] += 1
+            if query.get('expire_grants') == ['1']:
+                for record in self.state['tokens'].values():
+                    record['expires'] = 0
+            if query.get('grant_ttl') == ['short']:
+                self.state['grant_ttl_ms'] = 32_000
+            if query.get('grant_ttl') == ['long']:
+                self.state['grant_ttl_ms'] = 40_000
             if query.get('reset') == ['1']:
                 self.state['requests'].clear()
                 self.state['deletes'].clear()
                 self.state['remove'].clear()
+                self.state['tokens'].clear()
+                self.state['revoked'].clear()
+                self.state['claims'].clear()
+                self.state['project_tokens'].clear()
+                self.state['state_tokens'].clear()
             self.send_json({'ok': True, 'preview_reason': self.state['preview_reason'],
                             'preview_scope': self.state['preview_scope']})
             return
@@ -130,15 +173,27 @@ class DshServer(BaseHTTPRequestHandler):
             hidden_keys = {item['key'] for item in self.state['hidden']}
             rows = [row for row in rows if row['project_key'] not in hidden_keys]
             sandbox_policy = self.state['sandbox'] or 'full-access'
+            authorized = self.valid_token() if self.state['auth_mode'] else None
+            if self.state['auth_mode']:
+                self.state['state_tokens'].append({
+                    'token': self.headers.get('X-Monitor-Token', ''),
+                    'valid': authorized,
+                    'conversation': self.state['active_conversation'],
+                })
+            allowed = (lambda value: value) if authorized is None else (lambda value: authorized and value)
             payload = {
                 'language': 'zh-CN', 'changed': True, 'fingerprint': f'fp-{self.state["polls"]}',
-                'history_version': 3, 'conversation_id': 'conv-a', 'history_scope': scope,
+                'history_version': 3,
+                'conversation_id': self.state['active_conversation'] if self.state['auth_mode'] else 'conv-a',
+                'history_scope': scope,
+                'supports_write': True,
                 'supports_history_scope': True, 'history_session_ids': [row['session_id'] for row in rows],
                 'route_executor': 'codex', 'sessions': rows, 'supports_history_previews': True,
                 'codex_model_policy': 'inherit_only', 'dsh_model_policy': 'inherit_only',
                 'executors': {key: {'available': True} for key in ('codex', 'dsh', 'claude', 'agy')},
-                'capabilities': {'dispatch': True, 'models': True, 'delete': self.state['delete'],
-                                 'compact': self.state['compact']},
+                'capabilities': {'dispatch': allowed(True), 'models': allowed(True),
+                                 'delete': allowed(self.state['delete']),
+                                 'compact': allowed(self.state['compact'])},
                 'sandbox': {
                     'write': sandbox_policy, 'read_only': 'read-only', 'default': 'full-access',
                     'executors': {
@@ -169,9 +224,39 @@ class DshServer(BaseHTTPRequestHandler):
 
     def do_POST(self):
         size = int(self.headers.get('Content-Length', '0'))
+        if self.path == '/codex-monitor/panel-session':
+            body = json.loads(self.rfile.read(size) or b'{}')
+            origin = self.headers.get('Origin', '')
+            if (self.headers.get('X-Codex-Monitor-Action') != 'panel-session'
+                    or origin != 'http://' + self.headers.get('Host', '')):
+                self.send_json({'error': 'forbidden', 'code': 'forbidden'}, 403)
+                return
+            self.state['token_seq'] += 1
+            token = f"ticket-{self.state['token_seq']:04d}-" + "x" * 32
+            record = {
+                'conversation': self.state['active_conversation'],
+                'generation': self.state['generation'],
+                'expires': time.time() * 1000 + self.state.get('grant_ttl_ms', 60_000),
+            }
+            self.state['tokens'][token] = record
+            self.state['claims'].append({'token': token, **record, 'body': body})
+            self.send_json({
+                'ticket': token, 'expires_at_ms': record['expires'],
+                'conversation_id': record['conversation'],
+                'scope_generation': record['generation'],
+            })
+            return
+        if self.state['auth_mode'] and self.path in ('/api/projects', '/api/conversation/delete') \
+                and not self.valid_token():
+            self.rfile.read(size)
+            self.send_json({'error': 'A panel write grant is required',
+                            'code': 'panel_auth_required'}, 403)
+            return
         if self.path == '/api/projects':
             body = json.loads(self.rfile.read(size) or b'{}')
             self.state['project_posts'].append(body)
+            if self.state['auth_mode']:
+                self.state['project_tokens'].append(self.headers.get('X-Monitor-Token', ''))
             if body.get('action') == 'delete':
                 self.send_json({'error': 'Project deletion is disabled. Hide the project instead.',
                                 'code': 'project_delete_disabled',
@@ -216,7 +301,9 @@ class DshMonitorUiTests(unittest.TestCase):
                            'requests': [], 'deletes': [], 'polls': 0, 'remove': set(),
                            'hidden': [], 'project_posts': [],
                            'compact': True, 'codex_session': False, 'sandbox': 'workspace-write',
-                           'pending': False}
+                           'pending': False, 'auth_mode': False, 'active_conversation': 'conv-a',
+                           'tokens': {}, 'revoked': set(), 'claims': [], 'generation': 1,
+                           'token_seq': 0, 'project_tokens': [], 'state_tokens': []}
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), DshServer)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -284,6 +371,23 @@ class DshMonitorUiTests(unittest.TestCase):
         controls = DshServer.state['controls']
         self.assertIn(['compact', False], controls)
         self.assertIn(['sandbox', 'full-access'], controls)
+
+    @unittest.skipUnless(chromium(), 'Chromium browser is unavailable')
+    def test_iframe_write_grant_refresh_and_revocation_preserve_readonly_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = subprocess.run([
+                chromium(), '--headless', '--disable-gpu', '--disable-background-networking',
+                '--no-first-run', '--no-sandbox', '--no-proxy-server', '--force-prefers-reduced-motion',
+                '--user-data-dir=' + str(Path(directory) / 'profile'), '--virtual-time-budget=90000', '--dump-dom',
+                f'http://127.0.0.1:{self.server.server_port}/grant.html',
+            ], capture_output=True, encoding='utf-8', errors='replace', timeout=120, check=True)
+        parser = ResultParser()
+        parser.feed(proc.stdout)
+        self.assertEqual(parser.result, 'passed', parser.result or proc.stderr[-4000:])
+        # Claims happen on the first grant, renewal, reload and chat switch.
+        self.assertGreaterEqual(len(DshServer.state['claims']), 4)
+        self.assertEqual(DshServer.state['active_conversation'], 'conv-b')
+        self.assertTrue(all(token for token in DshServer.state['project_tokens']))
 
 
 class ResultParser(HTMLParser):
@@ -548,6 +652,135 @@ async function run(){
   check(!claude.disabled&&!agy.disabled,'full access enables every executor');
 }
 run().then(()=>document.body.dataset.result='passed',error=>document.body.dataset.result=String(error.stack));
+</script>'''
+
+
+GRANT_HOST_PAGE = r'''<!doctype html><meta charset="utf-8"><body data-result="starting">
+<iframe id="panel" style="width:1100px;height:720px;border:0"></iframe>
+<iframe id="relay" src="/relay.html" style="display:none"></iframe>
+<script>
+const panel=document.querySelector('#panel'), relay=document.querySelector('#relay');
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+function check(value,why){if(!value) throw Error(why)}
+async function until(condition,label){
+  for(let i=0;i<900;i++){if(await condition())return;await pause(25)}
+  throw Error('Waiting for '+label);
+}
+const origin=location.origin;
+let nonce='';
+function post(message){panel.contentWindow.postMessage(message,origin);}
+async function claim(nextNonce=nonce){
+  const response=await fetch('/codex-monitor/panel-session',{method:'POST',
+    headers:{'Content-Type':'application/json','X-Codex-Monitor-Action':'panel-session'},body:'{}'});
+  check(response.ok,'claim '+response.status);
+  const grant=await response.json();
+  post({type:'codex-monitor/grant',version:1,nonce:nextNonce,ticket:grant.ticket,
+        expires_at_ms:grant.expires_at_ms,conversation_id:grant.conversation_id,
+        scope_generation:grant.scope_generation});
+  return grant;
+}
+window.addEventListener('message',event=>{
+  if(event.origin!==origin||event.source!==panel.contentWindow)return;
+  const data=event.data;
+  if(data&&data.type==='codex-monitor/ready'&&data.version===1){nonce=data.nonce;}
+  else if(data&&data.type==='codex-monitor/renew'&&data.nonce===nonce){void claim(nonce);}
+});
+const doc=()=>panel.contentDocument, q=selector=>doc().querySelector(selector);
+const readonly=()=>doc().documentElement.dataset.readonly==='true';
+async function log(){return (await (await fetch('/control/log')).json());}
+async function loadPanel(tag){
+  nonce='';
+  panel.src='/dsh?readonly=0&lang=zh-CN&host_origin='+encodeURIComponent(origin)+'&load='+tag;
+  await until(()=>panel.contentWindow&&panel.contentWindow.location.href.includes('load='+tag),'loaded '+tag);
+  await until(()=>q('#side-list'),'panel '+tag);
+  await until(()=>nonce,'ready '+tag);
+  await pause(150);
+}
+async function hideProject(label){
+  await fetch('/control?unhide=1');
+  await until(()=>q('[data-project-hide]'),'hide entry '+label);
+  q('[data-project-hide]').click();
+  await until(()=>q('#project-dialog')&&q('#project-dialog').open,'dialog '+label);
+  await until(()=>q('[data-project-confirm]')&&!q('[data-project-confirm]').disabled,'confirm '+label);
+  q('[data-project-confirm]').click();
+  await pause(200);
+}
+async function run(){
+  await fetch('/control?reset=1&auth=1&grant_ttl=long');
+  await until(()=>relay.contentWindow&&relay.contentDocument&&relay.contentDocument.readyState==='complete','relay');
+  await loadPanel('first');
+  check(readonly(),'initial read-only');
+  // Wrong nonce, an unknown message and a grant from another window are ignored.
+  post({type:'codex-monitor/grant',version:1,nonce:'0'.repeat(48),ticket:'ticket-wrong-'+'w'.repeat(32),
+        expires_at_ms:Date.now()+60000,conversation_id:'conv-a',scope_generation:1});
+  post({type:'codex-monitor/unknown',version:1,nonce});
+  relay.contentWindow.postMessage({index:0,payload:{type:'codex-monitor/grant',version:1,nonce,
+    ticket:'ticket-relay-'+'r'.repeat(32),expires_at_ms:Date.now()+60000,conversation_id:'conv-a',scope_generation:1}},origin);
+  await pause(250);
+  check(readonly(),'invalid grants ignored');
+  await claim();
+  try { await until(()=>!readonly(),'writable'); }
+  catch(error) {
+    const info=await log();
+    throw Error(error.message+' dataset='+JSON.stringify(doc().documentElement.dataset)
+      +' tokens='+JSON.stringify(info.state_tokens)+' claims='+JSON.stringify(info.claims_recent));
+  }
+  await hideProject('first');
+  let info=await log();
+  check(info.claims.some(claim=>claim.token===info.project_tokens.at(-1)),'first write used a grant');
+  // The iframe renews the short grant before it expires.
+  const claimsBefore=info.claims.length;
+  await until(async()=>(await log()).claims.length>claimsBefore,'renewal');
+  await hideProject('renewed');
+  info=await log();
+  check(info.claims.some(claim=>claim.token===info.project_tokens.at(-1)),'renewed write used a grant');
+  // Explicit revocation clears the grant and keeps read-only history.
+  post({type:'codex-monitor/revoke',version:1,nonce,reason:'test'});
+  await until(()=>readonly(),'revoked read-only');
+  check(q('#side-list')&&q('#side-list').textContent.includes('demo'),'history preserved');
+  // A write without a grant is rejected and the panel stays read-only.
+  await hideProject('denied');
+  await until(()=>readonly(),'read-only after denied write');
+  check(q('#side-list')&&q('#side-list').textContent.includes('demo'),'history after denied write');
+  if(q('#project-dialog')&&q('#project-dialog').open)q('[data-project-cancel]').click();
+  // Each iframe load uses a fresh nonce; a stale grant is ignored.
+  const oldNonce=nonce;
+  await loadPanel('reload');
+  check(nonce&&nonce!==oldNonce,'fresh nonce');
+  post({type:'codex-monitor/grant',version:1,nonce:oldNonce,ticket:'ticket-stale-'+'s'.repeat(32),
+        expires_at_ms:Date.now()+60000,conversation_id:'conv-a',scope_generation:1});
+  await pause(250);
+  check(readonly(),'stale nonce ignored');
+  await claim();
+  await until(()=>!readonly(),'writable after reload');
+  await hideProject('reload');
+  info=await log();
+  check(info.claims.some(claim=>claim.token===info.project_tokens.at(-1)),'reload grant used');
+  // A chat switch invalidates the previous conversation-bound grant.
+  await fetch('/control?conversation=conv-b');
+  const switched=await claim();
+  check(switched.conversation_id==='conv-b','new chat bound');
+  await until(()=>!readonly(),'writable after switch');
+  await hideProject('switch');
+  info=await log();
+  check(info.claims.some(claim=>claim.token===info.project_tokens.at(-1)
+        && claim.conversation==='conv-b'),'switched grant used');
+  // Server-side revocation surfaces as a 403 and preserves read-only history.
+  await fetch('/control?revoke=1');
+  await hideProject('server revoke');
+  await until(()=>readonly(),'read-only after 403');
+  check(q('#side-list')&&q('#side-list').textContent.includes('demo'),'history after 403');
+}
+run().then(()=>document.body.dataset.result='passed',
+           error=>document.body.dataset.result=String(error.stack||error));
+</script>'''
+
+
+RELAY_PAGE = r'''<!doctype html><meta charset="utf-8"><script>
+addEventListener('message', event => {
+  const target = parent.frames[event.data.index];
+  if (target) target.postMessage(event.data.payload, '*');
+});
 </script>'''
 
 

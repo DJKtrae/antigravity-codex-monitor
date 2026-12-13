@@ -3,6 +3,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const { createElement: h, useEffect, useLayoutEffect, useRef, useState } = require('react');
     const statePath = '/codex-monitor/status';
+    const sessionPath = '/codex-monitor/panel-session';
     const title = 'Codex Monitor';
     const fallbackPort = 18424;
 
@@ -12,17 +13,54 @@ window.__ModuleLoader__.load({
       const [retrying, setRetrying] = useState(false);
       const [frameStatus, setFrameStatus] = useState('loading');
       const frame = useRef(null);
+      // The ticket stays in this ref only: never in state, the URL, storage or logs.
+      const grant = useRef(null);
+      const nonce = useRef('');
+      const claimSequence = useRef(0);
       const english = document.documentElement.lang.toLowerCase().startsWith('en');
       const local = (zh, en) => english ? en : zh;
       // Without the status stream the pane can still show the local Monitor read-only.
       const ready = state.status === 'ready' || state.status === 'degraded';
       const port = state.port || fallbackPort;
       const origin = ready ? `http://127.0.0.1:${port}` : '';
+      // The host advertises whether it can mint grants; the daemon advertises
+      // only read-only capabilities until a ticket is presented.
       const writable = state.status === 'ready' && state.capabilities?.dispatch === true;
+      const writableRef = useRef(writable);
+      writableRef.current = writable;
       const params = new URLSearchParams({ lang: english ? 'en' : 'zh-CN' });
       if (!writable) params.set('readonly', '1');
+      if (typeof location !== 'undefined' && location.origin) params.set('host_origin', location.origin);
       if (new URLSearchParams(location.search).get('demo') === '1') params.set('demo', '1');
       const frameUrl = ready ? `${origin}/dsh?${params}` : '';
+
+      async function claimGrant(readyNonce, sequence) {
+        if (!origin) return;
+        const currentFrame = frame.current;
+        if (!currentFrame?.contentWindow) return;
+        try {
+          const response = await fetch(sessionPath, {
+            method: 'POST', redirect: 'error', cache: 'no-store',
+            headers: { 'Content-Type': 'application/json', 'X-Codex-Monitor-Action': 'panel-session' },
+            body: '{}',
+          });
+          if (!response.ok) return;
+          const data = await response.json();
+          if (!data || typeof data.ticket !== 'string' || !data.ticket
+              || typeof data.expires_at_ms !== 'number' || !Number.isFinite(data.expires_at_ms)) return;
+          if (sequence !== claimSequence.current || nonce.current !== readyNonce
+              || frame.current !== currentFrame) return;
+          grant.current = data;
+          currentFrame.contentWindow.postMessage({
+            type: 'codex-monitor/grant', version: 1, nonce: readyNonce,
+            ticket: data.ticket, expires_at_ms: data.expires_at_ms,
+            conversation_id: typeof data.conversation_id === 'string' ? data.conversation_id : '',
+            scope_generation: Number.isInteger(data.scope_generation) ? data.scope_generation : 0,
+          }, origin);
+        } catch {
+          // Stay read-only; the retry button reloads this frame and handshakes again.
+        }
+      }
 
       useEffect(() => {
         const stream = new EventSource(statePath);
@@ -34,6 +72,7 @@ window.__ModuleLoader__.load({
         };
         stream.onerror = () => {
           clearTimeout(grace);
+          // Keep the last port so read-only history survives a dropped stream.
           setState(previous => ({ status: 'degraded', reason: 'channel', port: previous.port || fallbackPort }));
         };
         return () => {
@@ -44,21 +83,61 @@ window.__ModuleLoader__.load({
 
       useLayoutEffect(() => {
         setFrameStatus('loading');
+        grant.current = null;
+        nonce.current = '';
         if (!ready) return;
         const timeout = setTimeout(() => setFrameStatus('error'), 10000);
         const onMessage = event => {
           if (event.origin !== origin || event.source !== frame.current?.contentWindow) return;
-          if (event.data !== 'codex-monitor/ready' &&
-              (writable || event.data !== 'codex-monitor/readonly-ready')) return;
-          clearTimeout(timeout);
-          setFrameStatus('loaded');
+          const data = event.data;
+          // An older iframe only sends the legacy string and stays read-only.
+          if (data === 'codex-monitor/ready' || data === 'codex-monitor/readonly-ready') {
+            clearTimeout(timeout);
+            setFrameStatus('loaded');
+            return;
+          }
+          if (!data || typeof data !== 'object' || data.version !== 1) return;
+          if (data.type === 'codex-monitor/ready') {
+            if (typeof data.nonce !== 'string' || data.nonce.length < 16) return;
+            clearTimeout(timeout);
+            setFrameStatus('loaded');
+            nonce.current = data.nonce;
+            if (writableRef.current) void claimGrant(data.nonce, ++claimSequence.current);
+            return;
+          }
+          if (data.nonce !== nonce.current) return;
+          if (data.type === 'codex-monitor/renew') {
+            if (writableRef.current) void claimGrant(data.nonce, ++claimSequence.current);
+          } else if (data.type === 'codex-monitor/write-revoked' || data.type === 'codex-monitor/grant-expired') {
+            grant.current = null;
+          }
         };
         window.addEventListener('message', onMessage);
         return () => {
           clearTimeout(timeout);
           window.removeEventListener('message', onMessage);
+          if (grant.current && frame.current?.contentWindow && origin && nonce.current) {
+            frame.current.contentWindow.postMessage(
+              { type: 'codex-monitor/revoke', version: 1, nonce: nonce.current, reason: 'host' }, origin);
+          }
+          grant.current = null;
+          nonce.current = '';
         };
-      }, [frameUrl, origin, ready, revision, writable]);
+      }, [frameUrl, origin, ready, revision]);
+
+      useLayoutEffect(() => {
+        if (writable) {
+          if (nonce.current && !grant.current) void claimGrant(nonce.current, ++claimSequence.current);
+          return;
+        }
+        // A dropped status stream or a read-only downgrade revokes the iframe
+        // grant while keeping its last read-only history visible.
+        grant.current = null;
+        if (frame.current?.contentWindow && origin && nonce.current) {
+          frame.current.contentWindow.postMessage(
+            { type: 'codex-monitor/revoke', version: 1, nonce: nonce.current, reason: 'host' }, origin);
+        }
+      }, [writable, origin]);
 
       async function retry() {
         setRetrying(true);

@@ -17,6 +17,7 @@ import run_models
 import monitor_actions
 import monitor_context
 import monitor_runtime
+import panel_auth
 import quota_store
 from rollout_compat import is_user_context, legacy_item, message_text
 from state_payload import _fit_state, history_previews, event_page, turn_text_page, MAX_PAYLOAD_BYTES
@@ -67,7 +68,10 @@ _POST_ACTIONS = {
     "/api/dispatch/continue": "continue", "/api/dispatch/steer": "steer",
     "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
     "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update",
+    "/api/panel/session": "panel_session", "/api/panel/revoke": "panel_revoke",
 }
+PANEL_HOST_ACTIONS = frozenset({"panel_session", "panel_revoke"})
+SUPPORTS_WRITE = True
 _GET_ACTIONS = {
     "/api/health": "health", "/api/update": "update_check", "/api/projects": "projects",
     "/api/models": "models", "/api/state": "state", "/api/history": "history",
@@ -2338,6 +2342,30 @@ def stop_dispatch(dispatch_id, run_token="", scope="", *, reason=""):
     return {"requested": True}
 
 
+def panel_ticket(headers):
+    """Validated ticket for a read, or ``None`` for the read-only scope."""
+    try:
+        return panel_auth.PANEL_AUTH.record(headers.get("X-Monitor-Token", ""))
+    except panel_auth.PanelAuthError:
+        return None
+
+
+def panel_capabilities(ticket):
+    return monitor_actions.state_capabilities(ticket)
+
+
+def panel_scope_signature(ticket):
+    """Non-secret state signature: ticket generation and capability changes.
+
+    The raw ticket never enters a fingerprint. Including the daemon instance
+    prevents a cached snapshot from surviving a restart.
+    """
+    if ticket is None:
+        return [panel_auth.PANEL_AUTH.instance_id, "readonly"]
+    return [panel_auth.PANEL_AUTH.instance_id, ticket["scope_generation"],
+            ticket["conversation_id"], sorted(ticket["allowed_actions"])]
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         _REQUEST_CONTEXT.request_id = uuid.uuid4().hex[:12]
@@ -2414,6 +2442,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not action:
             self.send_error(404)
             return
+        if action in PANEL_HOST_ACTIONS:
+            self.handle_panel_host(action, request_id)
+            return
         if (self.headers.get("Origin") != "http://" + self.headers["Host"]
                 or self.headers.get("X-Monitor-Action") != action
                 or self.headers.get_content_type() != "application/json"):
@@ -2444,24 +2475,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise ValueError(localize("无效的请求"))
+            # One policy table gates every side-effecting POST. Missing, expired,
+            # cross-ledger or out-of-scope grants never reach the business code.
+            try:
+                ticket, scope = panel_auth.PANEL_AUTH.authorize(
+                    self.headers.get("X-Monitor-Token", ""), action, data.get("conversation_id"))
+            except panel_auth.PanelAuthError as exc:
+                self.update_json({"error": str(exc), "code": exc.code, "conflicts": []}, 403)
+                return
+            capabilities = panel_capabilities(ticket)
             if action == "language":
                 result = save_language(data.get("language"))
             elif action == "confirm":
-                result = {"receipt": monitor_actions.confirm_request(data)}
+                result = {"receipt": monitor_actions.confirm_request({**data, "conversation_id": scope})}
             elif action == "settings":
-                context = monitor_actions.settings_request(data)
+                context = monitor_actions.settings_request({**data, "conversation_id": scope})
                 state = build_state(25)
                 conversation = context.get("conversation_id", "")
                 if conversation:
                     add_conversation_tasks(state, conversation, 25)
-                state.update(context, capabilities=monitor_actions.CAPABILITIES, language=preferred_language(),
-                             agy_quota=agy_quota_state(), changed=True)
+                state.update(context, capabilities=capabilities, language=preferred_language(),
+                             agy_quota=agy_quota_state(), changed=True, supports_write=SUPPORTS_WRITE)
                 result = {"ok": True, "state": _fit_state(state, MAX_PAYLOAD_BYTES)}
             elif action == "compact":
-                result = manual_compaction.request(data.get("conversation_id"), data.get("dispatch_id"),
+                result = manual_compaction.request(scope, data.get("dispatch_id"),
                     data.get("session_id"), data.get("turn_id"), data.get("action"))
             elif action == "question_reply":
-                receipt = monitor_actions.invoke("question_reply", data.get("conversation_id"), data.get("dispatch_id"),
+                receipt = monitor_actions.invoke("question_reply", scope, data.get("dispatch_id"),
                     data.get("question_id"), data.get("reply_id"), data.get("answers"), attempt_id=data.get("attempt_id", ""),
                     expected_question_revision=data.get("expected_question_revision"), origin="panel")
                 result = {"reply_receipt": receipt, "requested": True}
@@ -2469,7 +2509,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 parent = routing.identity(data.get("parent_dispatch_id"))
                 with routing.connection() as db:
                     owner = db.execute("SELECT conversation FROM jobs WHERE id=?", (parent,)).fetchone() if db else None
-                if not owner or data.get("conversation_id", owner[0]) != owner[0]:
+                if not owner or scope != owner[0]:
                     raise ValueError(localize("当前对话找不到该父派单"))
                 agy_extra = {"agy_model": data.get("agy_model")} if "agy_model" in data else {}
                 receipt = monitor_actions.invoke("continue", owner[0], parent, data.get("dispatch_id"), data.get("reply"),
@@ -2481,14 +2521,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 target = routing.identity(data.get("dispatch_id"))
                 with routing.connection() as db:
                     owner = db.execute("SELECT conversation FROM jobs WHERE id=?", (target,)).fetchone() if db else None
-                if not owner or data.get("conversation_id", owner[0]) != owner[0]:
+                if not owner or scope != owner[0]:
                     raise ValueError(localize("当前对话找不到这笔派单，请核对派单编号。"))
                 receipt = monitor_actions.invoke("steer", owner[0], target, data.get("steer_id") or uuid.uuid4().hex,
                     data.get("message"), delivery_mode=data.get("delivery_mode", "steer"),
                     fallback=data.get("fallback", "continue"), origin="panel")
                 result = {"steer_receipt": receipt, "requested": True}
             elif action == "stop":
-                result = stop_dispatch(data.get("dispatch_id"), data.get("run_token"), "")
+                result = stop_dispatch(data.get("dispatch_id"), data.get("run_token"), scope)
             elif action == "delete":
                 # The panel endpoint only exposes Monitor-record deletion. Native
                 # executor deletion stays on the explicit Antigravity MCP tool.
@@ -2497,7 +2537,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 else:
                     result = conversation_delete.monitor_only_result(
                         session_id=data.get("session_id"), dispatch_id=data.get("dispatch_id"),
-                        conversation_id=data.get("conversation_id", ""), confirmation=data.get("confirmation", ""),
+                        conversation_id=scope, confirmation=data.get("confirmation", ""),
                         mode="monitor_only", all_history=bool(data.get("all_history")))
             elif action == "projects":
                 result = project_action(data)
@@ -2521,6 +2561,89 @@ class DashboardHandler(BaseHTTPRequestHandler):
         status = {"forbidden": 403, "project_delete_disabled": 409, "schema_too_new": 409}.get(result.get("code"))
         self.update_json(result, status)
 
+    def handle_panel_host(self, action, request_id):
+        """Authenticated host-to-daemon bootstrap for panel tickets.
+
+        This route is not reachable from a browser page: it requires the
+        per-user runtime credential. The ticket appears only in this response
+        body, never in the URL, status stream, DOM or logs.
+        """
+        if (self.headers.get("X-Monitor-Action") != action
+                or self.headers.get_content_type() != "application/json"):
+            self.update_json({"error": localize("无效的宿主请求"), "code": "forbidden"}, 403)
+            self.drain_rejected_request()
+            return
+        authorization = self.headers.get("Authorization", "")
+        token = (authorization[7:].strip() if authorization.startswith("Bearer ")
+                 else self.headers.get("X-Monitor-Host-Credential", ""))
+        if not panel_auth.credential_matches(token):
+            self.update_json({"error": localize("宿主凭据无效"), "code": "panel_auth_required"}, 403)
+            self.drain_rejected_request()
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = -1
+        limit = 16384 if action == "panel_session" else 4096
+        if size <= 0 or size > limit:
+            self.update_json({"error": localize("请求大小无效"), "code": "request_too_large"}, 413)
+            self.finish_rejected_upload(max(0, size))
+            return
+        try:
+            data = json.loads(self.rfile.read(size))
+        except (OSError, ValueError):
+            self.update_json({"error": localize("无效的请求"), "code": "invalid_request"}, 400)
+            return
+        if not isinstance(data, dict):
+            self.update_json({"error": localize("无效的请求"), "code": "invalid_request"}, 400)
+            return
+        host_instance = data.get("host_instance")
+        if not routing.is_identity(host_instance or ""):
+            self.update_json({"error": localize("无效的宿主实例"), "code": "invalid_request"}, 400)
+            return
+        if action == "panel_revoke":
+            try:
+                generation = int(data.get("scope_generation", 0))
+            except (TypeError, ValueError):
+                self.update_json({"error": localize("无效的请求"), "code": "invalid_request"}, 400)
+                return
+            panel_auth.PANEL_AUTH.revoke(host_instance, max(0, generation) or None)
+            self.update_json({"revoked": True})
+            return
+        profile = data.get("profile_id", "")
+        if not isinstance(profile, str) or profile != panel_auth.profile_id():
+            self.update_json({"error": localize("当前实例不支持该 profile"), "code": "unsupported_scope"}, 409)
+            return
+        requested_ledger = data.get("ledger_id", "")
+        if requested_ledger and requested_ledger != panel_auth.ledger_id():
+            self.update_json({"error": localize("当前实例不支持该账本"), "code": "unsupported_scope"}, 409)
+            return
+        conversation = data.get("conversation_id", "")
+        if conversation and not routing.is_identity(conversation):
+            self.update_json({"error": localize("无效的对话"), "code": "invalid_request"}, 400)
+            return
+        try:
+            generation = int(data.get("scope_generation", 0))
+        except (TypeError, ValueError):
+            self.update_json({"error": localize("无效的请求"), "code": "invalid_request"}, 400)
+            return
+        if generation < 0:
+            self.update_json({"error": localize("无效的请求"), "code": "invalid_request"}, 400)
+            return
+        issued, record = panel_auth.PANEL_AUTH.issue(
+            host_instance=host_instance, ledger_id=panel_auth.ledger_id(),
+            profile_id=profile, conversation_id=conversation or "",
+            scope_generation=generation, allowed_actions=panel_auth.actions_for(conversation or ""))
+        self.update_json({
+            "ticket": issued,
+            "expires_at_ms": record["expires_at_ms"],
+            "conversation_id": record["conversation_id"],
+            "scope_generation": record["scope_generation"],
+            "ledger_id": record["ledger_id"],
+            "profile_id": record["profile_id"],
+            "capabilities": panel_auth.capabilities_for(record["allowed_actions"]),
+        })
+
     def do_GET(self):
         _REQUEST_CONTEXT.action = _request_action("GET", self.path)
         url = urlsplit(self.path)
@@ -2530,6 +2653,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "protocol": monitor_runtime.PROTOCOL, "build": _HEALTH_BUILD,
                 "data_root": str(CODEX_HOME),
                 "port": self.server.server_address[1], "pid": os.getpid(),
+                "instance_id": panel_auth.PANEL_AUTH.instance_id,
+                "ledger_id": panel_auth.ledger_id(),
+                "profile": panel_auth.profile_id(),
+                "supports_write": SUPPORTS_WRITE,
             }
             log_status = diagnostics_log_status()
             if log_status["degraded"]:
@@ -2606,14 +2733,29 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 agy_snapshot = agy_quota_state(force=agy_quota_mode == "force",
                                                want=agy_quota_mode == "want")
                 files = compute_fingerprint(sid, did, force_scan=force_scan, agy_quota=agy_snapshot)
+                ticket = panel_ticket(self.headers)
+                if ticket is not None and not selected and ticket["conversation_id"]:
+                    # The trusted ticket replaces the unbound panel's chat scope.
+                    selected = ticket["conversation_id"]
+
+                def state_capabilities(conversation):
+                    if ticket is not None and conversation and conversation != ticket["conversation_id"]:
+                        # The panel can read history in another chat but may not
+                        # present write controls for it.
+                        return dict(panel_auth.SAFE_CAPABILITIES)
+                    return panel_capabilities(ticket)
+
                 fp = hashlib.sha256(json.dumps(
-                    [language, query, sid, did, selected, preview, history_scope, files]).encode()).hexdigest()
+                    [language, query, sid, did, selected, preview, history_scope, files,
+                     panel_scope_signature(ticket)]).encode()).hexdigest()
                 if not force_scan and fp == get("last_fingerprint"):
                     sandbox = routing.dispatch_sandbox_state()
                     data = {"language": language, "changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms(),
                             "history_scope": history_scope, "supports_history_scope": True,
                             "conversation_id": selected or "",
-                            "capabilities": monitor_actions.CAPABILITIES,
+                            "capabilities": state_capabilities(selected or ""),
+                            "supports_write": SUPPORTS_WRITE,
+                            "auth": {"required": True, "supported": SUPPORTS_WRITE},
                             "sandbox": sandbox, "write_sandbox": sandbox["write"]}
                 else:
                     if history_scope == "current":
@@ -2635,7 +2777,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             add_conversation_tasks(data, selected, 25, sid, did, preview_history=preview)
                     data.update(language=language, changed=True, fingerprint=fp, history_query=query,
                                 conversation_id=selected or "", history_scope=history_scope,
-                                supports_history_scope=True, capabilities=monitor_actions.CAPABILITIES,
+                                supports_history_scope=True, capabilities=state_capabilities(selected or ""),
+                                supports_write=SUPPORTS_WRITE,
+                                auth={"required": True, "supported": SUPPORTS_WRITE},
                                 agy_quota=agy_snapshot)
                     if monitor_context.resolve()["host"] == "dsh":
                         data.update(monitor_actions.panel_context(selected or ""))
@@ -2677,6 +2821,9 @@ if __name__ == "__main__":
     with DashboardHTTPServer(("127.0.0.1", port), DashboardHandler) as server:
         # The port is bound, so long-lived diagnostics can move to the rotator.
         configure_diagnostics_logging()
+        # Create the runtime credential before the host can probe a healthy
+        # daemon; the host reads it to authenticate its ticket claim.
+        panel_auth.credential()
         _install_thread_exception_logging()
         try:
             if monitor_context.resolve()["data_mode"] != "shared":

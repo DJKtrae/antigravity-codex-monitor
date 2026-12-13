@@ -345,7 +345,7 @@ class QuestionTests(unittest.TestCase):
         self.assertNotIn("owned reply", json.dumps(dashboard.build_state()))
 
     @unittest.skipUnless(chromium(), "Chromium browser is unavailable")
-    def test_standalone_question_ack_and_continue_while_typing(self):
+    def test_standalone_panel_stays_read_only_without_a_host_grant(self):
         self.active()
         self.ask()
         self.active("peer", "dsh")
@@ -359,28 +359,11 @@ class QuestionTests(unittest.TestCase):
             for(let i=0;i<500;i++){if(fn())return;await new Promise(r=>setTimeout(r,20))}
             throw Error(why+' '+q('#chat-feed').textContent.slice(-500));
           };
-          const notices=()=>all('#question-notices button');
-          const card=()=>q('.question-card'), choice=()=>card().querySelector('[data-choice]');
-          const input=()=>card().querySelector('textarea'), submit=()=>card().querySelector('[type=submit]');
-          await until(()=>notices().length===2,'two questions');
-          notices().find(b=>b.textContent.includes('Codex')).click();
-          choice().click(); submit().click();
-          await until(()=>card()?.textContent.includes('已提交，等待执行器确认送达…'),'accepted');
-          check(!card().textContent.includes('已送达'),'no early delivery');
-          await fetch('/test-worker-ack',{method:'POST'});
-          await until(()=>card()?.querySelector('[role=status]').textContent==='已送达','worker confirmed');
-          check(card().querySelector('.question-reply-value').textContent==='甲' && !input(),'show submitted choice');
-          notices().find(b=>b.textContent.includes('DSH')).click();
-          input().value='保留这个工作目录'; input().dispatchEvent(new Event('input',{bubbles:true}));
-          input().focus(); input().setSelectionRange(1,3);
-          await fetch('/test-natural-end',{method:'POST'});
-          await until(()=>card()?.querySelector('.question-route'),'original turn ended');
-          check(input().value==='保留这个工作目录' && input().selectionStart===1 && input().selectionEnd===3 &&
-            document.activeElement===input() && !submit().disabled && !q('form[data-parent=peer]'),'draft after natural end');
-          submit().click();
-          const child=()=>q('form[data-parent^="reply-"]');
-          await until(child,'new child selected');
-          document.body.dataset.result=child().dataset.parent;
+          await until(()=>q('#chat-feed')&&q('#chat-feed').textContent.trim(),'panel history');
+          check(document.documentElement.dataset.readonly==='true','standalone panel is not read-only');
+          check(!all('#question-notices button').length,'read-only panel exposed question notices');
+          check(!q('form[data-parent=peer]'),'read-only panel exposed a reply form');
+          document.body.dataset.result='passed';
         }
         exercise().catch(error=>document.body.dataset.result=error.message);
         </script>""".encode()
@@ -426,12 +409,9 @@ class QuestionTests(unittest.TestCase):
                 thread.join()
         parser = ResultParser()
         parser.feed(proc.stdout)
-        self.assertEqual(self.launches, [parser.result], parser.result)
-        self.assertEqual(posts, [("/api/dispatch/question/reply", "question_reply", "application/json")] * 2)
-        child = self.job(parser.result)
-        self.assertEqual((child["parent_dispatch_id"], child["executor"], child["resume"], child["cwd"]),
-                         ("peer", "dsh", "native-peer", str(self.cwd)))
-        self.assertIn("保留这个工作目录", child["prompt"])
+        self.assertEqual(parser.result, "passed", parser.result or proc.stderr[-3000:])
+        self.assertEqual(self.launches, [])
+        self.assertEqual(posts, [])
 
     def test_http_and_mcp(self):
         self.active()
@@ -455,9 +435,13 @@ class QuestionTests(unittest.TestCase):
         with dashboard.ThreadingHTTPServer(("127.0.0.1", 0), Quiet) as httpd:
             thread = threading.Thread(target=httpd.serve_forever, daemon=True)
             thread.start()
+            auth = dashboard.panel_auth
+            ticket, _ = auth.PANEL_AUTH.issue(
+                host_instance="questions-http", ledger_id=auth.ledger_id(),
+                profile_id=auth.profile_id(), conversation_id="chat", scope_generation=1)
             def post(data, **changes):
                 headers = {"Origin": f"http://127.0.0.1:{httpd.server_port}", "X-Monitor-Action": "question_reply",
-                           "Content-Type": "application/json", **changes}
+                           "Content-Type": "application/json", "X-Monitor-Token": ticket, **changes}
                 with closing(HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)) as conn:
                     conn.request("POST", "/api/dispatch/question/reply", json.dumps(data), headers)
                     r = conn.getresponse()
@@ -466,7 +450,7 @@ class QuestionTests(unittest.TestCase):
                 for changes in ({"Origin": "http://another"}, {"X-Monitor-Action": "continue"}, {"Content-Type": "text/plain"}):
                     self.assertEqual(post(body, **changes)[0], 403)
                 self.assertEqual(post(dict(body, answers=["x"*262144]))[0], 413)
-                self.assertEqual(post(dict(body, conversation_id="wrong"))[0], 400)
+                self.assertEqual(post(dict(body, conversation_id="wrong"))[0], 403)
                 status, result = post(body)
                 self.assertEqual((status, result["reply_receipt"]["delivery_state"]), (200, "accepted"))
                 self.assertEqual(server.reply_to_monitor_question(**body).structuredContent["reply_receipt"], result["reply_receipt"])

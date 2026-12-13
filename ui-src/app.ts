@@ -176,8 +176,121 @@ let panelLanguage = isDshPanel || readOnly ? pageParams.get('lang') : null;
 let lastReadOnlySync = 0;
 let readOnlySyncFailed = false;
 
+// The write grant lives only in this module's memory. It is never written to
+// the URL, DOM, logs, storage or cookies.
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+function loopbackOrigin(value: string | null): string {
+  if (!value) return '';
+  try {
+    const url = new URL(value);
+    if ((url.protocol === 'http:' || url.protocol === 'https:') && LOOPBACK_HOSTS.has(url.hostname)) {
+      return url.origin;
+    }
+  } catch { /* Ignore malformed or opaque origins. */ }
+  return '';
+}
+const registeredHostOrigin = isDshPanel && window.parent !== window
+  ? loopbackOrigin(pageParams.get('host_origin')) : '';
+let panelNonce = '';
+let panelTicket = '';
+let panelTicketExpires = 0;
+let panelRenewTimer = 0;
+let panelExpiryTimer = 0;
+
+function randomNonce(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+}
+
+function writeHeaders(action: string): Record<string, string> {
+  return {
+    'Content-Type': 'application/json',
+    'X-Monitor-Action': action,
+    ...(panelTicket ? {'X-Monitor-Token': panelTicket} : {}),
+  };
+}
+
+function clearPanelGrant(reason = ''): void {
+  panelTicket = '';
+  panelTicketExpires = 0;
+  if (panelRenewTimer) clearTimeout(panelRenewTimer);
+  if (panelExpiryTimer) clearTimeout(panelExpiryTimer);
+  panelRenewTimer = panelExpiryTimer = 0;
+  for (const id of ['first-choice', 'delete-dialog', 'project-dialog']) {
+    const dialog = document.getElementById(id) as HTMLDialogElement | null;
+    if (dialog?.open) dialog.close();
+  }
+  choiceBusy = false;
+  if (reason) choiceError = tr('写权限已失效，请重新加载面板后再确认。');
+  stateEpoch++;
+  lastFingerprint = '';
+  render();
+  void pollNow();
+}
+
+// Any panel authorization 403 clears the grant, withdraws pending
+// confirmations and refreshes read-only. The failed action is never replayed.
+function handleWriteFailure(status: number, data: unknown): boolean {
+  if (status !== 403) return false;
+  const code = typeof (data as {code?: unknown})?.code === 'string' ? (data as {code: string}).code : '';
+  if (!code.startsWith('panel_') && code !== 'read_only') return false;
+  clearPanelGrant(code);
+  return true;
+}
+
+function schedulePanelRenewal(): void {
+  if (panelRenewTimer) clearTimeout(panelRenewTimer);
+  if (panelExpiryTimer) clearTimeout(panelExpiryTimer);
+  panelRenewTimer = panelExpiryTimer = 0;
+  if (!panelTicket || !registeredHostOrigin) return;
+  const now = Date.now();
+  const renewIn = Math.max(1000, panelTicketExpires - now - 30_000);
+  panelRenewTimer = window.setTimeout(() => {
+    if (!panelTicket || !registeredHostOrigin) return;
+    window.parent.postMessage({type: 'codex-monitor/renew', version: 1, nonce: panelNonce},
+      registeredHostOrigin);
+  }, renewIn);
+  const expireIn = Math.max(500, panelTicketExpires - now);
+  panelExpiryTimer = window.setTimeout(() => {
+    if (panelTicket && Date.now() >= panelTicketExpires) clearPanelGrant('panel_auth_expired');
+  }, expireIn + 250);
+}
+
+function applyPanelGrant(data: {ticket?: unknown; expires_at_ms?: unknown}): void {
+  if (forceReadOnly || !registeredHostOrigin) return;
+  if (typeof data.ticket !== 'string' || data.ticket.length < 16) return;
+  if (typeof data.expires_at_ms !== 'number' || !Number.isFinite(data.expires_at_ms)) return;
+  panelTicket = data.ticket;
+  panelTicketExpires = data.expires_at_ms;
+  schedulePanelRenewal();
+  stateEpoch++;
+  lastFingerprint = '';
+  render();
+  void pollNow();
+}
+
+function onHostMessage(event: MessageEvent): void {
+  if (!isDshPanel || window.parent === window || !registeredHostOrigin) return;
+  if (event.source !== window.parent || event.origin !== registeredHostOrigin) return;
+  const data = event.data;
+  if (!data || typeof data !== 'object' || (data as {version?: unknown}).version !== 1) return;
+  if ((data as {nonce?: unknown}).nonce !== panelNonce) return;
+  const type = (data as {type?: unknown}).type;
+  if (type === 'codex-monitor/grant') {
+    applyPanelGrant(data as {ticket?: unknown; expires_at_ms?: unknown});
+  } else if (type === 'codex-monitor/revoke') {
+    const reason = (data as {reason?: unknown}).reason;
+    clearPanelGrant(typeof reason === 'string' ? reason : 'revoked');
+  }
+}
+
 function dispatchEnabled(): boolean {
-  return isDshPanel ? !forceReadOnly && !readOnlySyncFailed && state.capabilities?.dispatch === true : !readOnly;
+  // The direct HTTP preview and the DSH iframe both require a host-issued
+  // grant. Only an embedded MCP App host keeps its tool-based write path.
+  return isDshPanel || isWebMode
+    ? !forceReadOnly && !readOnlySyncFailed && state.capabilities?.dispatch === true
+    : !readOnly;
 }
 
 function modelSettingsEnabled(): boolean {
@@ -243,11 +356,12 @@ async function dispatchApi<T>(path: string, fallback: string, body?: Record<stri
     cache: 'no-store', signal: AbortSignal.timeout(30000),
     ...(body ? {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', 'X-Monitor-Action': path.split('/').at(-1)!},
+      headers: writeHeaders(path.split('/').at(-1)!),
       body: JSON.stringify(body),
     } : {}),
   }).catch(() => { throw Error(fallback); });
   const data = await response.json().catch(() => null);
+  if (handleWriteFailure(response.status, data)) throw Error(fallback);
   if (typeof data?.error === 'string' && data.error) throw Error(data.error);
   if (!response.ok) throw Error(`${fallback} (HTTP ${response.status})`);
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error(fallback);
@@ -267,10 +381,11 @@ async function updateRequest(action: UpdateAction, args: Record<string, string>)
     if (args.target) params.set('target', args.target);
     const query = params.toString();
     const response = await fetch(read ? '/api/update' + (query ? '?' + query : '') : '/api/update/' + action, read ? {cache: 'no-store'} : {
-      method: 'POST', headers: {'Content-Type': 'application/json', 'X-Monitor-Action': 'update'},
+      method: 'POST', headers: writeHeaders('update'),
       body: JSON.stringify(args),
     });
     result = await response.json();
+    if (handleWriteFailure(response.status, result)) throw Error(tr("Monitor 更新服务暂时不可用"));
     if (!response.ok && !result?.error) throw Error(tr("Monitor 更新服务暂时不可用"));
   } else if (app && connected) {
     const names = {check:'check_monitor_update', install:'install_monitor_update', dismiss:'dismiss_monitor_upgrade', cli:'manage_codex_cli_update'};
@@ -535,8 +650,9 @@ function taskTitle(session: Session): string {
 
 function conversationGovernanceEnabled(): boolean {
   if (typeof forceReadOnly !== 'undefined' && forceReadOnly) return false;
-  // DSH exposes only the monitor_only branch once the panel advertises it.
-  return typeof isDshPanel !== 'undefined' && isDshPanel
+  // HTTP panels expose only the monitor_only branch and only when the host
+  // advertises the delete capability for this scope.
+  return isDshPanel || isWebMode
     ? state.capabilities?.delete === true
     : typeof readOnly === 'undefined' || !readOnly;
 }
@@ -701,7 +817,9 @@ async function openProjectDialog(mode: ProjectDialogMode, key: string, name: str
   error.hidden = true;
   error.textContent = '';
   confirm.textContent = mode === 'restore' ? tr("恢复项目") : tr("隐藏项目");
-  confirm.disabled = mode !== 'restore';
+  // Hiding is always reversible; the project count is informational and must
+  // not strand the user with a permanently disabled confirmation.
+  confirm.disabled = false;
   detail.textContent = mode === 'restore'
     ? tr("恢复后，该项目会重新出现在项目列表中。")
     : tr("正在核对项目范围…");
@@ -719,7 +837,6 @@ async function openProjectDialog(mode: ProjectDialogMode, key: string, name: str
     const native = Number(item?.native_sessions || 0);
     detail.textContent = tr("Monitor 任务 {0} 个，原生会话 {1} 个。", tasks, native);
     detail.textContent += ' ' + tr("隐藏后这些任务与原生会话会从列表中移除，可随时用「显示已隐藏项目」恢复；该项目有新任务时会自动重新显示。");
-    confirm.disabled = false;
   } catch (e) {
     if (!dialog.open || projectDialogTarget?.key !== key) return;
     // The count is only informational: hiding is always allowed, so a failed
@@ -757,9 +874,10 @@ function wireProjectGovernance(): void {
       const body: Record<string, unknown> = {action: target.mode, key: target.key,
         name: target.name, root: target.root};
       const response = await fetch('/api/projects', {method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'projects'},
+        headers: writeHeaders('projects'),
         body:JSON.stringify(body)});
       const data = await response.json();
+      if (handleWriteFailure(response.status, data)) throw Error(tr("项目操作未完成"));
       if (!response.ok || data.error) throw Error(data.error || tr("项目操作未完成"));
       state.hidden_projects = data.hidden || [];
       stateEpoch++;
@@ -1333,8 +1451,9 @@ async function requestCompact(turn: Turn, operation: CompactOperation, key: stri
     let result: {state?:string; error?:string} | undefined;
     if (isWebMode) {
       const response = await fetch('/api/dispatch/compact', {method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'compact'}, body:JSON.stringify(args)});
+        headers: writeHeaders('compact'), body:JSON.stringify(args)});
       result = await response.json();
+      if (handleWriteFailure(response.status, result)) throw Error(tr("写权限已失效，请重新加载面板"));
     } else if (app && connected) {
       const reply = await app.callServerTool({name:'compact_codex_context', arguments:args});
       result = reply.structuredContent as typeof result;
@@ -1566,6 +1685,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const control = document.getElementById('route-control');
   if (!control) return;
   if (dispatchEnabled()) delete document.documentElement.dataset.readonly;
+  else document.documentElement.dataset.readonly = 'true';
   if (isDshPanel) document.getElementById('readonly-badge')!.hidden = dispatchEnabled();
   if (!dispatchEnabled()) {
     for (const id of ['route-control', 'empty-model-actions', 'reopen-choice', 'route-notice', 'mixed-route']) {
@@ -3328,7 +3448,10 @@ async function pollNow(): Promise<void> {
       if (sentForce) params.set('quota', 'force');
       if (sentAgyForce) params.set('agy_quota', 'force');
       else if (wantAgy) params.set('agy_quota', 'want');
-      const resp = await fetch('/api/state?' + params, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
+      const resp = await fetch('/api/state?' + params, {
+        cache: 'no-store', signal: AbortSignal.timeout(15000),
+        ...(panelTicket ? {headers: {'X-Monitor-Token': panelTicket}} : {}),
+      });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       data = await resp.json();
     } else if (app) {
@@ -3478,9 +3601,11 @@ async function chooseLanguage(next: Language): Promise<void> {
     let saved;
     if (isWebMode) {
       const response = await fetch('/api/language', {method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'language'},
+        headers: writeHeaders('language'),
         body:JSON.stringify({language:next})});
-      if (response.ok) saved = await response.json();
+      const result = await response.json().catch(() => null);
+      if (handleWriteFailure(response.status, result)) throw Error();
+      if (response.ok) saved = result;
     } else if (app && connected) {
       const response = await app.callServerTool({name:'set_monitor_language', arguments:{language:next}});
       if (!response.isError) saved = response.structuredContent;
@@ -4428,8 +4553,9 @@ async function requestStop(run: StopTarget): Promise<void> {
   let result: {requested?: boolean; error?: unknown} | undefined;
   if (isWebMode) {
     const response = await fetch('/api/dispatch/stop', {method:'POST',
-      headers:{'Content-Type':'application/json', 'X-Monitor-Action':'stop'}, body:JSON.stringify(run)});
+      headers: writeHeaders('stop'), body:JSON.stringify(run)});
     result = await response.json();
+    if (handleWriteFailure(response.status, result)) throw Error(tr("写权限已失效，请重新加载面板"));
   } else if (app && connected) {
     const reply = await app.callServerTool({name:'cancel_monitor_dispatch', arguments:run});
     result = reply.structuredContent;
@@ -4487,8 +4613,9 @@ async function sendQuestion(form: HTMLFormElement): Promise<void> {
     let result: {reply_receipt?: QuestionReceipt; error?: string} | undefined;
     if (isWebMode) {
       const response = await fetch('/api/dispatch/question/reply', {method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'question_reply'}, body:JSON.stringify(args)});
+        headers: writeHeaders('question_reply'), body:JSON.stringify(args)});
       result = await response.json();
+      if (handleWriteFailure(response.status, result)) throw Error(tr("写权限已失效，请重新加载面板"));
       if (!response.ok) throw Error(result?.error || tr("提交失败，请重试"));
     } else {
       if (!app || !connected) throw Error(tr("面板尚未连接，请稍后重试"));
@@ -4576,8 +4703,9 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
       let result: SteerResult | undefined;
       if (isWebMode) {
         const response = await fetch('/api/dispatch/steer', {method:'POST',
-          headers:{'Content-Type':'application/json', 'X-Monitor-Action':'steer'}, body:JSON.stringify(steerArgs)});
+          headers: writeHeaders('steer'), body:JSON.stringify(steerArgs)});
         result = await response.json();
+        if (handleWriteFailure(response.status, result)) throw Error(tr("写权限已失效，请重新加载面板"));
         if (!response.ok) throw Error(result?.error || tr("发送失败，请重试"));
       } else {
         if (!app || !connected) throw Error(tr("面板尚未连接，请稍后重试"));
@@ -4607,8 +4735,9 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
     let result: ReplyResult | undefined;
     if (isWebMode) {
       const response = await fetch('/api/dispatch/continue', {method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'continue'}, body:JSON.stringify(args)});
+        headers: writeHeaders('continue'), body:JSON.stringify(args)});
       result = await response.json();
+      if (handleWriteFailure(response.status, result)) throw Error(tr("写权限已失效，请重新加载面板"));
       if (!response.ok) throw Error(result?.error || tr("发送失败，请重试"));
     } else {
       if (!app || !connected) throw Error(tr("面板尚未连接，请稍后重试"));
@@ -4715,11 +4844,12 @@ async function requestConversationDeletion(target: Target, confirmation: string)
   let status = 0;
   if (isWebMode) {
     const response = await fetch('/api/conversation/delete', {
-      method: 'POST', headers: {'Content-Type': 'application/json', 'X-Monitor-Action': 'delete'},
+      method: 'POST', headers: writeHeaders('delete'),
       body: JSON.stringify(body),
     }).catch(() => { throw Error(tr("删除服务暂时不可用，请稍后重试")); });
     status = response.status;
     result = await response.json().catch(() => null);
+    if (handleWriteFailure(status, result)) throw Error(tr("写权限已失效，请重新加载面板"));
   } else if (app && connected) {
     const reply = await app.callServerTool({name: 'delete_monitor_chat', arguments: body});
     result = reply.structuredContent as DeleteReply | undefined;
@@ -5184,8 +5314,18 @@ async function boot(): Promise<void> {
   if (panelLanguage === 'en' || panelLanguage === 'zh-CN') translateShell(panelLanguage);
   else panelLanguage = null;
   if (isDshPanel && window.parent !== window) {
+    // The legacy string keeps an older host frame loaded read-only.
     window.parent.postMessage('codex-monitor/ready', '*');
-    if (forceReadOnly) window.parent.postMessage('codex-monitor/readonly-ready', '*');
+    if (forceReadOnly) {
+      window.parent.postMessage('codex-monitor/readonly-ready', '*');
+    } else if (registeredHostOrigin) {
+      // Versioned handshake: the nonce is generated per iframe load and the
+      // ticket arrives only through postMessage after the parent validates it.
+      panelNonce = randomNonce();
+      window.addEventListener('message', onHostMessage);
+      window.parent.postMessage({type: 'codex-monitor/ready', version: 1, nonce: panelNonce,
+        mode: 'write'}, registeredHostOrigin);
+    }
   }
   if (demoMode) {
     const now = Date.now();

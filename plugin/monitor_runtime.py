@@ -23,6 +23,9 @@ _BACKOFF = (1, 2, 4, 8, 16, 30)
 
 
 def _runtime_dir():
+    override = os.environ.get("ANTIGRAVITY_MONITOR_RUNTIME_DIR", "").strip()
+    if override:
+        return Path(override)
     local = os.environ.get("LOCALAPPDATA")
     return (Path(local) if local else Path.home() / "AppData" / "Local") / "CodexMonitor"
 

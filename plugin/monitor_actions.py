@@ -5,11 +5,43 @@ import re
 
 from monitor_language import localize
 import model_catalog
+import monitor_context
+import panel_auth
 import routing
 
 
 CAPABILITIES = {"dispatch": True, "models": True, "delete": True, "compact": True,
                 "agy_models": True, "agy_quota": True}
+SAFE_CAPABILITIES = dict(panel_auth.SAFE_CAPABILITIES)
+
+
+def state_capabilities(ticket=None):
+    """Publish capabilities for a resolved panel scope.
+
+    Without a valid ticket the panel is read-only. The Antigravity MCP host
+    keeps its legacy full set through ``CAPABILITIES`` when it is not hosted by
+    DSH, so callers that need that behavior use ``stdio_capabilities``.
+    """
+    if ticket is None:
+        return dict(SAFE_CAPABILITIES)
+    return panel_auth.capabilities_for(ticket.get("allowed_actions"))
+
+
+def stdio_capabilities():
+    """Capabilities for the stdio server; ``None`` means the legacy full set."""
+    return panel_auth.stdio_capabilities()
+
+
+def trusted_conversation(action, conversation_id=""):
+    """Use the host-issued call scope for DSH stdio writes.
+
+    Outside a DSH host the model-supplied conversation is the existing
+    contract. Under DSH, the trusted metadata must exist and the supplied ID is
+    only a consistency check.
+    """
+    if monitor_context.resolve()["host"] != "dsh":
+        return conversation_id
+    return panel_auth.trusted_scope_allowed(panel_auth.read_trusted_scope(), action, conversation_id)
 
 
 def invoke(action, conversation, *args, **kwargs):

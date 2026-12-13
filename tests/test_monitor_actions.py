@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -26,7 +27,8 @@ class MonitorActionTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.home = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.home = Path(self.stack.enter_context(
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=True))).resolve()
         self.stack.enter_context(patch.dict(os.environ, {
             "CODEX_HOME": str(self.home), "DSH_HOME": str(self.home / "dsh"),
             "DSH_PROFILE": "desktop", "ANTIGRAVITY_MONITOR_HOST": "dsh",
@@ -108,6 +110,42 @@ class MonitorActionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 routing.database()
 
+    def test_dsh_stdio_rejects_untrusted_conversation_and_allows_bound_dispatch(self):
+        import panel_auth
+        import server as mcp_server
+        runtime = self.home / "runtime"
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_RUNTIME_DIR=str(runtime)):
+            self.addCleanup(panel_auth.clear_trusted_scope, runtime / "panel-scope.json")
+            self.addCleanup(panel_auth.PANEL_AUTH.clear)
+
+            # Without trusted host metadata DSH rejects writes...
+            denied = mcp_server.open_codex_monitor(
+                conversation_id="room", prompt="Inspect", dispatch_id="untrusted", cwd=str(self.home))
+            self.assertTrue(denied.is_error)
+            self.assertEqual(denied.structured_content["code"], "panel_auth_required")
+            self.assertFalse(routing.database().exists())
+            # ...and only publishes safe (read-only) capabilities.
+            state = mcp_server.get_codex_state(conversation_id="room").structured_content
+            self.assertFalse(any(state["capabilities"].values()), state["capabilities"])
+
+            panel_auth.write_trusted_scope({
+                "version": 1, "host_instance": "stdio-host", "profile_id": "desktop",
+                "ledger_id": panel_auth.ledger_id(), "conversation_id": "room",
+                "scope_generation": 1, "allowed_actions": sorted(panel_auth.BOUND_ACTIONS),
+                "expires_at_ms": int(time.time() * 1000) + 60_000,
+            })
+            with patch.object(routing, "executable", side_effect=lambda key: key if key in ("codex", "dsh") else None):
+                foreign = mcp_server.open_codex_monitor(
+                    conversation_id="other", prompt="Inspect", dispatch_id="foreign", cwd=str(self.home))
+                self.assertTrue(foreign.is_error)
+                self.assertEqual(foreign.structured_content["code"], "panel_forbidden")
+                bound = mcp_server.open_codex_monitor(
+                    conversation_id="room", prompt="Inspect", dispatch_id="bound", cwd=str(self.home))
+            self.assertFalse(bound.is_error, bound.structured_content)
+            self.assertEqual(bound.structured_content["dispatch_receipt"]["dispatch_id"], "bound")
+            with routing.connection() as db:
+                self.assertEqual([row[0] for row in db.execute("SELECT id FROM jobs")], ["bound"])
+
     def test_home_git_marker_is_ignored_but_repository_and_gitfile_are_guarded(self):
         def init(directory):
             subprocess.run(["git", "init", "-q", str(directory)], check=True, capture_output=True)
@@ -182,16 +220,21 @@ class MonitorActionTests(unittest.TestCase):
             thread.start()
             try:
                 port = server.server_port
+                auth = dashboard_server.panel_auth
+                ticket, _ = auth.PANEL_AUTH.issue(
+                    host_instance="http-actions", ledger_id=auth.ledger_id(),
+                    profile_id=auth.profile_id(), conversation_id="room", scope_generation=1)
+                token = {"X-Monitor-Token": ticket}
 
                 def call(path, data=None, headers=None):
                     conn = HTTPConnection("127.0.0.1", port, timeout=5)
                     try:
                         if data is None:
-                            conn.request("GET", path)
+                            conn.request("GET", path, headers={**token, **(headers or {})})
                         else:
                             conn.request("POST", path, json.dumps(data), {
                                 "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json",
-                                "X-Monitor-Action": path.rsplit("/", 1)[-1], **(headers or {}),
+                                "X-Monitor-Action": path.rsplit("/", 1)[-1], **token, **(headers or {}),
                             })
                         response = conn.getresponse()
                         return response.status, json.load(response)

@@ -860,7 +860,11 @@ def start_job(db, job_id, executor, *, retry=False, handing_off="", effort_overr
     if updates.monitor.local_state()["reload_required"]:
         raise ValueError(localize("Monitor 已更新，请重新加载 Monitor MCP 后用原派单编号重试。"))
     job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-    rejection = sandbox_rejection(executor, dispatch_sandbox(job["mode"]))
+    # Freeze the effective policy with this attempt so a later environment
+    # change cannot silently expand a retry's permissions.
+    write_policy = dispatch_sandbox(job["mode"])
+    executor_support = sandbox_support(executor)
+    rejection = sandbox_rejection(executor, write_policy)
     if rejection:
         error = ValueError(rejection["reason"])
         error.code = rejection["code"]
@@ -935,7 +939,8 @@ def start_job(db, job_id, executor, *, retry=False, handing_off="", effort_overr
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=os.name != "nt",
                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    trace = {"launch_pid": worker.pid, "workspace_plan": plan.record()}
+    trace = {"launch_pid": worker.pid, "workspace_plan": plan.record(),
+             "write_policy": write_policy, "executor_support": executor_support}
     if handing_off:
         trace["wait_for_parent"] = handing_off
     db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps(trace), job_id))

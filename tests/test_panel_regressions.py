@@ -8,7 +8,7 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 
 class PanelRegressions(unittest.TestCase):
@@ -35,8 +35,10 @@ class PanelRegressions(unittest.TestCase):
         with ThreadingHTTPServer(('127.0.0.1', 0), Quiet) as http:
             thread = threading.Thread(target=http.serve_forever, daemon=True)
             thread.start()
-            def get(path, **params):
-                with urlopen(f'http://127.0.0.1:{http.server_port}/api/{path}?' + urlencode(params), timeout=10) as response:
+            def get(path, headers=None, **params):
+                request = Request(f'http://127.0.0.1:{http.server_port}/api/{path}?' + urlencode(params),
+                                  headers=headers or {})
+                with urlopen(request, timeout=10) as response:
                     return json.load(response)
             try:
                 yield get
@@ -45,10 +47,15 @@ class PanelRegressions(unittest.TestCase):
                 thread.join()
 
     def test_state_publishes_effective_sandbox_and_compact_capability(self):
+        auth = self.host.dashboard.panel_auth
+        ticket, _ = auth.PANEL_AUTH.issue(
+            host_instance="panel-state", ledger_id=auth.ledger_id(),
+            profile_id=auth.profile_id(), conversation_id="chat", scope_generation=1)
+        token = {"X-Monitor-Token": ticket}
         with self.web() as get:
             get('state')  # Let the first request settle its ledger writes.
-            state = get('state')
-            unchanged = get('state', last_fingerprint=state['fingerprint'])
+            state = get('state', headers=token)
+            unchanged = get('state', headers=token, last_fingerprint=state['fingerprint'])
         self.assertEqual(state['capabilities']['compact'], True)
         self.assertEqual(state['write_sandbox'], self.server.routing.dispatch_sandbox('write'))
         self.assertEqual(state['sandbox']['write'], state['write_sandbox'])
@@ -209,3 +216,128 @@ class PanelRegressions(unittest.TestCase):
                     thread.join()
             for callback in callbacks:
                 callback.assert_not_called()
+
+    def _ticket(self, conversation="room", generation=1, ttl_ms=None, ledger=None, host="panel-test"):
+        auth = self.host.dashboard.panel_auth
+        return auth.PANEL_AUTH.issue(
+            host_instance=host, ledger_id=ledger if ledger is not None else auth.ledger_id(),
+            profile_id=auth.profile_id(), conversation_id=conversation,
+            scope_generation=generation, ttl_ms=ttl_ms)[0]
+
+    def test_all_write_routes_require_bound_capability(self):
+        dashboard = self.host.dashboard
+        actions = {path: action for path, action in dashboard._POST_ACTIONS.items()
+                   if action not in dashboard.PANEL_HOST_ACTIONS}
+        conversation_actions = {path for path, action in actions.items()
+                                if action in dashboard.panel_auth.CONVERSATION_ACTIONS or action == "settings"}
+
+        class Quiet(dashboard.DashboardHandler):
+            def log_message(self, *args):
+                pass
+
+        def post(port, path, action, token=None, body=None):
+            conn = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                headers = {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json",
+                           "X-Monitor-Action": action}
+                if token:
+                    headers["X-Monitor-Token"] = token
+                conn.request("POST", path, json.dumps(body if body is not None else {}), headers)
+                response = conn.getresponse()
+                return response.status, json.load(response)
+            finally:
+                conn.close()
+
+        with patch.object(dashboard, "save_language") as language, \
+                patch.object(dashboard.conversation_delete, "monitor_only_result") as delete, \
+                patch.object(dashboard, "stop_dispatch") as stop, \
+                patch.object(dashboard, "project_action") as projects, \
+                patch.object(dashboard.monitor_actions, "confirm_request") as confirm, \
+                patch.object(dashboard.monitor_actions, "settings_request", return_value={"conversation_id": ""}) as settings, \
+                patch.object(dashboard.monitor_actions, "invoke") as invoke, \
+                patch.object(dashboard.manual_compaction, "request") as compact, \
+                patch.object(dashboard.updates, "update_result") as updates, \
+                patch.object(dashboard, "build_state", return_value={"sessions": []}), \
+                patch.object(dashboard, "agy_quota_state", return_value=None):
+            callbacks = (language, delete, stop, projects, confirm, settings, invoke, compact, updates)
+            with ThreadingHTTPServer(("127.0.0.1", 0), Quiet) as http:
+                thread = threading.Thread(target=http.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    port = http.server_port
+                    for path, action in actions.items():
+                        status, result = post(port, path, action)
+                        self.assertEqual((status, result.get("code")), (403, "panel_auth_required"), path)
+                    for callback in callbacks:
+                        callback.assert_not_called()
+
+                    for path, action in actions.items():
+                        # Validation consumes an expired ticket, so issue one per route.
+                        expired = self._ticket(ttl_ms=0, host="panel-expired")
+                        status, result = post(port, path, action, expired)
+                        self.assertEqual((status, result.get("code")), (403, "panel_auth_expired"), path)
+
+                    replaced = self._ticket(host="panel-replaced")
+                    for path in conversation_actions:
+                        status, result = post(port, path, actions[path], replaced, {"conversation_id": "other"})
+                        self.assertEqual((status, result.get("code")), (403, "panel_forbidden"), path)
+
+                    cross = self._ticket(ledger="another-ledger", host="panel-cross")
+                    for path, action in actions.items():
+                        status, result = post(port, path, action, cross)
+                        self.assertEqual((status, result.get("code")), (403, "panel_forbidden"), path)
+
+                    # A conversation-bound grant cannot write new-chat defaults.
+                    status, result = post(port, "/api/dispatch/settings", "settings", replaced,
+                                          {"conversation_id": ""})
+                    self.assertEqual((status, result.get("code")), (403, "panel_forbidden"))
+                    settings.assert_not_called()
+
+                    # A defaults-only grant cannot dispatch, but may save defaults.
+                    defaults = self._ticket(conversation="", host="panel-defaults")
+                    status, result = post(port, "/api/dispatch/confirm", "confirm", defaults,
+                                          {"conversation_id": "room"})
+                    self.assertEqual((status, result.get("code")), (403, "panel_forbidden"))
+                    status, result = post(port, "/api/dispatch/settings", "settings", defaults,
+                                          {"conversation_id": ""})
+                    self.assertEqual(status, 200, result)
+                    settings.assert_called_once()
+                    self.assertEqual(settings.call_args.args[0]["conversation_id"], "")
+                    confirm.assert_not_called()
+
+                    # Explicit verification read-only wins over a valid grant.
+                    for callback in callbacks:
+                        callback.reset_mock()
+                    valid = self._ticket(host="panel-readonly")
+                    with patch.dict(os.environ, ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY="1"):
+                        for path, action in actions.items():
+                            status, result = post(port, path, action, valid)
+                            self.assertEqual((status, result.get("code")), (403, "read_only"), path)
+                    for callback in callbacks:
+                        callback.assert_not_called()
+                finally:
+                    http.shutdown()
+                    thread.join()
+
+    def test_state_capability_changes_invalidate_unchanged_snapshot(self):
+        first = self._ticket(generation=1, host="state-first")
+        with self.web() as get:
+            get('state')  # Settle the first-read ledger writes.
+            granted = get('state', headers={"X-Monitor-Token": first})
+            unchanged = get('state', headers={"X-Monitor-Token": first},
+                            last_fingerprint=granted['fingerprint'])
+        self.assertTrue(granted['capabilities']['dispatch'])
+        self.assertEqual(unchanged['changed'], False)
+        self.assertTrue(unchanged['capabilities']['dispatch'])
+
+        second = self._ticket(generation=2, host="state-first")
+        with self.web() as get:
+            changed = get('state', headers={"X-Monitor-Token": second},
+                          last_fingerprint=granted['fingerprint'])
+            anonymous = get('state', last_fingerprint=granted['fingerprint'])
+        self.assertNotEqual(granted['fingerprint'], changed['fingerprint'])
+        self.assertTrue(changed['changed'])
+        self.assertTrue(changed['capabilities']['dispatch'])
+        self.assertTrue(anonymous['changed'])
+        self.assertFalse(anonymous['capabilities']['dispatch'])
+        self.assertFalse(anonymous['capabilities']['compact'])

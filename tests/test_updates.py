@@ -304,6 +304,16 @@ class UpdateTests(unittest.TestCase):
                     headers["Origin"] = f"http://127.0.0.1:{port}"
                     conn.request("POST", "/api/update/install", '{"version":"2.1.1"}', headers)
                     response = conn.getresponse()
+                    self.assertEqual((response.status, json.load(response)["code"]),
+                                     (403, "panel_auth_required"))
+                    install.assert_not_called()
+                    auth = dashboard_server.panel_auth
+                    ticket, _ = auth.PANEL_AUTH.issue(
+                        host_instance="updates-test", ledger_id=auth.ledger_id(),
+                        profile_id=auth.profile_id(), conversation_id="chat", scope_generation=1)
+                    headers["X-Monitor-Token"] = ticket
+                    conn.request("POST", "/api/update/install", '{"version":"2.1.1"}', headers)
+                    response = conn.getresponse()
                     self.assertEqual(json.load(response)["installed_version"], "2.1.1")
                     install.assert_called_once_with("2.1.1")
                 with patch.object(dashboard_server, "stop_dispatch", return_value={"requested": True}) as stop:
@@ -319,7 +329,7 @@ class UpdateTests(unittest.TestCase):
                     stop.assert_not_called()
                     conn.request("POST", "/api/dispatch/stop", body, {**headers, "X-Monitor-Action": "stop"})
                     self.assertTrue(json.load(conn.getresponse())["requested"])
-                    stop.assert_called_once_with("selected-job", "selected-run", "")
+                    stop.assert_called_once_with("selected-job", "selected-run", "chat")
                 conn.close()
             finally:
                 server.shutdown()

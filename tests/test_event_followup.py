@@ -22,7 +22,8 @@ class EventFollowupTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        env = patch.dict(os.environ, HOME=temp.name, USERPROFILE=temp.name, CODEX_HOME=temp.name, DSH_HOME=temp.name)
+        env = patch.dict(os.environ, HOME=temp.name, USERPROFILE=temp.name, CODEX_HOME=temp.name,
+                         DSH_HOME=temp.name, ANTIGRAVITY_MONITOR_HOST="antigravity")
         env.start()
         self.addCleanup(env.stop)
         self.owner = "case-a"

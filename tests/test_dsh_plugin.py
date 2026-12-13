@@ -182,6 +182,160 @@ class DshPluginTests(unittest.TestCase):
                 assert.equal(run('argument', {}, profile), join(dir, 'node_modules', 'dsh-codex-monitor', 'monitor', 'server.py'));
             """, TEST_DSH_PROFILE_DIR=str(profile), TEST_DSH_EXPRESSIONS=json.dumps(expressions))
 
+    def test_panel_ticket_is_owner_only_and_never_in_status_or_url(self):
+        self.run_node("""
+            import assert from 'node:assert/strict';
+            import { createServer } from 'node:http';
+            import { once } from 'node:events';
+            import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
+            import { tmpdir } from 'node:os';
+            import { join } from 'node:path';
+            import { Readable } from 'node:stream';
+            import { apply } from './dsh-plugin/index.js';
+
+            process.env.ANTIGRAVITY_MONITOR_HOST_CREDENTIAL = 'test-credential';
+            const runtime = mkdtempSync(join(tmpdir(), 'monitor-panel-'));
+            const tickets = [];
+            const claims = [];
+            const daemon = createServer((request, response) => {
+                const send = data => {
+                    response.writeHead(200, {'Content-Type': 'application/json'});
+                    response.end(JSON.stringify(data));
+                };
+                if (request.url === '/api/health') {
+                    send({ready: true, service: 'codex-monitor', protocol: 1, pid: process.pid,
+                          instance_id: 'daemon-instance', ledger_id: 'ledger-1', profile: 'desktop',
+                          supports_write: true});
+                    return;
+                }
+                if (request.url.startsWith('/api/state')) {
+                    send({supports_write: true, fingerprint: 'fp'});
+                    return;
+                }
+                if (request.url === '/api/panel/session' && request.method === 'POST') {
+                    let body = '';
+                    request.on('data', chunk => { body += chunk; });
+                    request.on('end', () => {
+                        assert.equal(request.headers.authorization, 'Bearer test-credential');
+                        assert.equal(request.headers['x-monitor-action'], 'panel_session');
+                        const payload = JSON.parse(body);
+                        claims.push(payload);
+                        const ticket = 'ticket-' + tickets.length;
+                        tickets.push(ticket);
+                        send({ticket, expires_at_ms: Date.now() + 120000,
+                              conversation_id: payload.conversation_id,
+                              scope_generation: payload.scope_generation,
+                              ledger_id: 'ledger-1', profile_id: 'desktop',
+                              capabilities: {dispatch: true}});
+                    });
+                    return;
+                }
+                if (request.url === '/api/panel/revoke') {
+                    response.writeHead(200, {'Content-Type': 'application/json'});
+                    response.end('{"revoked":true}');
+                    return;
+                }
+                response.writeHead(404).end();
+            }).listen(0, '127.0.0.1');
+            await once(daemon, 'listening');
+            const {port} = daemon.address();
+
+            const routes = new Map();
+            let cleanup;
+            const ctx = {
+                effect(setup) { cleanup = setup(); },
+                inject() {},
+                get(name) {
+                    if (name === 'profileContext') return {name: 'desktop', home: runtime};
+                    if (name === 'sessionController') return {activeSessionId: 'conv-a'};
+                    return undefined;
+                },
+                webServer: {register({path, handler}) { routes.set(path, handler); return () => routes.delete(path); }},
+            };
+            apply(ctx, {port: () => port, runtimeDir: runtime, hostInstance: 'host-1'});
+
+            function response() {
+                let finish;
+                const done = new Promise(resolve => { finish = resolve; });
+                return {
+                    status: 0, headers: {}, chunks: [], done,
+                    writeHead(status, headers) { this.status = status; this.headers = headers || {}; return this; },
+                    write(chunk) { this.chunks.push(String(chunk)); return true; },
+                    end(chunk) { if (chunk) this.chunks.push(String(chunk)); finish(); },
+                    once() {}, on() {},
+                };
+            }
+            function request(method, headers, body = '') {
+                const stream = Readable.from(body ? [Buffer.from(body)] : []);
+                stream.method = method;
+                stream.headers = headers;
+                return stream;
+            }
+            async function call(path, method, headers, body, owner = true) {
+                const reply = response();
+                await routes.get(path)(request(method, headers, body), reply, {principal: {kind: owner ? 'owner' : 'guest'}});
+                return reply;
+            }
+
+            const origin = 'http://127.0.0.1:' + port;
+            // Capture the status stream.
+            const stream = response();
+            routes.get('/codex-monitor/status')(request('GET', {host: '127.0.0.1:' + port}), stream,
+                                                {principal: {kind: 'owner'}});
+            for (let index = 0; index < 200 && !stream.chunks.join('').includes('"status":"ready"'); index++) {
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }
+            assert.match(stream.chunks.join(''), /"status":"ready"/);
+            assert.match(stream.chunks.join(''), /"dispatch":true/);
+
+            const base = {origin, host: '127.0.0.1:' + port, 'content-type': 'application/json',
+                          'x-codex-monitor-action': 'panel-session'};
+            assert.equal((await call('/codex-monitor/panel-session', 'POST', base, '{}', false)).status, 403);
+            assert.equal((await call('/codex-monitor/panel-session', 'POST',
+                                     {...base, origin: 'http://127.0.0.1:1'}, '{}')).status, 403);
+            assert.equal((await call('/codex-monitor/panel-session', 'POST',
+                                     {...base, 'x-codex-monitor-action': 'retry'}, '{}')).status, 403);
+            assert.equal((await call('/codex-monitor/panel-session', 'GET', base)).status, 405);
+
+            const granted = await call('/codex-monitor/panel-session', 'POST', base, '{}');
+            assert.equal(granted.status, 200, JSON.stringify(granted.chunks));
+            const grant = JSON.parse(granted.chunks.join(''));
+            assert.match(grant.ticket, /^ticket-/);
+            assert.equal(grant.conversation_id, 'conv-a');
+            assert.ok(grant.expires_at_ms > Date.now());
+            assert.equal(claims.at(-1).host_instance, 'host-1');
+            assert.equal(claims.at(-1).profile_id, 'desktop');
+            assert.equal(claims.at(-1).ledger_id, 'ledger-1');
+            assert.equal(claims.at(-1).conversation_id, 'conv-a');
+
+            // The ticket never appears in the status stream or an iframe URL.
+            assert.ok(!stream.chunks.join('').includes(grant.ticket));
+            const client = readFileSync('dsh-plugin/client.js', 'utf8');
+            assert.ok(!/params\\.set\\(['"]ticket/.test(client));
+            assert.ok(!client.includes('/api/panel/session?'));
+
+            const scopePath = join(runtime, 'panel-scope.json');
+            assert.ok(existsSync(scopePath));
+            const scope = JSON.parse(readFileSync(scopePath, 'utf8'));
+            assert.equal(scope.conversation_id, 'conv-a');
+            assert.equal(scope.profile_id, 'desktop');
+            assert.ok(scope.allowed_actions.includes('dispatch'));
+            assert.ok(!JSON.stringify(scope).includes(grant.ticket));
+
+            // The owner-only route is rate limited.
+            let limited = false;
+            for (let index = 0; index < 20; index++) {
+                const reply = await call('/codex-monitor/panel-session', 'POST', base, '{}');
+                if (reply.status === 429) { limited = true; break; }
+            }
+            assert.ok(limited);
+
+            cleanup();
+            await new Promise(resolve => setTimeout(resolve, 50));
+            assert.ok(!existsSync(scopePath));
+            daemon.close();
+        """)
+
     def test_occupied_port_reports_conflict_and_leaves_listener_running(self):
         self.run_node("""
             import assert from 'node:assert/strict';

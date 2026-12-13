@@ -97,7 +97,8 @@ class Issue42ControlsTests(unittest.TestCase):
         self.cwd = self.root / "workspace"
         self.cwd.mkdir()
         for mock in (
-            patch.dict(os.environ, CODEX_HOME=str(self.root), DSH_HOME=str(self.root)),
+            patch.dict(os.environ, CODEX_HOME=str(self.root), DSH_HOME=str(self.root),
+                       ANTIGRAVITY_MONITOR_HOST="antigravity"),
             patch.object(Path, "home", return_value=self.root),
             patch.multiple(dashboard_server, CODEX_HOME=self.root, STATE_DB=self.root / "state.sqlite",
                            SESSIONS_DIR=self.root / "sessions", DISPATCH_LOG=self.root / "codex-worker-dispatches.json"),
@@ -357,10 +358,15 @@ wr({"method": "turn/completed", "params": {"threadId": "native", "turn": {"id": 
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             try:
                 conn = HTTPConnection("127.0.0.1", httpd.server_port, timeout=8)
+                auth = dashboard_server.panel_auth
+                ticket, _ = auth.PANEL_AUTH.issue(
+                    host_instance="issue42-http", ledger_id=auth.ledger_id(),
+                    profile_id=auth.profile_id(), conversation_id="chat", scope_generation=1)
                 conn.request("POST", "/api/dispatch/steer",
                              json.dumps({"dispatch_id": "http-run", "steer_id": "s-http", "message": "check edge case"}),
                              {"Origin": f"http://127.0.0.1:{httpd.server_port}",
-                              "Content-Type": "application/json", "X-Monitor-Action": "steer"})
+                              "Content-Type": "application/json", "X-Monitor-Action": "steer",
+                              "X-Monitor-Token": ticket})
                 resp = conn.getresponse()
                 payload = json.load(resp)
                 conn.close()
