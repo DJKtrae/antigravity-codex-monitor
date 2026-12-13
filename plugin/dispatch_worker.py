@@ -881,12 +881,15 @@ def _run_job(job_id, attempt):
         launch = json.loads(job["trace"])
         planned = launch.get("workspace_plan")
         parent = launch.get("wait_for_parent")
-        db.execute("UPDATE jobs SET trace=? WHERE id=?", (json.dumps({"worker": os.getpid()}), job_id))
+        worker_identity = dispatch_log.process_identity(os.getpid())
+        db.execute("UPDATE jobs SET trace=? WHERE id=?",
+                   (json.dumps({"worker": os.getpid(), "worker_identity": worker_identity}), job_id))
     def check_cancel():
         if routing.attempt_cancelled(job_id, attempt):
             raise Cancelled()
 
-    trace = {"events": EventJournal(), "worker": os.getpid()}
+    trace = {"events": EventJournal(), "worker": os.getpid(),
+             "worker_identity": worker_identity}
     with tempfile.TemporaryFile() as diagnostics, ExitStack() as resources:
         try:
             while parent:

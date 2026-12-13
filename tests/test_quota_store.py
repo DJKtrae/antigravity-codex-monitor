@@ -7,7 +7,8 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
-from threading import Barrier
+from threading import Barrier, Event, Thread
+import time
 import unittest
 from unittest.mock import patch
 
@@ -40,8 +41,11 @@ class QuotaStoreTests(unittest.TestCase):
         self.assertEqual(quota_store.read_codex_quota_snapshot(), (self.quota, self.path, self.signature))
         self.assertEqual(legacy.read_bytes(), before)
         with closing(sqlite3.connect(quota_store.database())) as db:
-            self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(),
-                             [("codex_quota_snapshot",)])
+            tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertEqual(tables, {"codex_quota_snapshots"})
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],
+                             quota_store.QUOTA_SCHEMA_VERSION)
 
         newer_legacy = dict(self.quota, updated_ms=2000)
         routing.save_codex_quota_snapshot(newer_legacy, None, None)
@@ -112,3 +116,103 @@ class QuotaStoreTests(unittest.TestCase):
             dashboard._refresh_account_quota(root)
         self.assertEqual(quota_store.read_codex_quota_snapshot(), (self.quota, None, None))
         self.assertFalse(routing.database().exists())
+
+    def test_ready_snapshot_read_does_not_take_writer_lock(self):
+        account = "acct:ready"
+        quota_store.save_codex_quota_snapshot(self.quota, None, None, account_key=account)
+        with closing(sqlite3.connect(quota_store.database(), timeout=0.1)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("""INSERT INTO codex_quota_snapshots(account_key,quota,source_path,
+                source_signature,updated_ms) VALUES('acct:pending','{}',NULL,NULL,0)""")
+            started = time.monotonic()
+            self.assertEqual(quota_store.read_codex_quota_snapshot(account),
+                             (self.quota, None, None))
+            self.assertLess(time.monotonic() - started, 2,
+                            "a ready read must not wait for the writer lock")
+            writer.rollback()
+
+    def test_concurrent_initialization_imports_legacy_once(self):
+        self.sessions.mkdir()
+        self.path.write_text('{"type":"event_msg"}\n', encoding="utf-8")
+        stamp = quota_store.run_models.signature(self.path)
+        routing.save_codex_quota_snapshot(self.quota, self.path, stamp)
+        account = "acct:parallel"
+        barrier = Barrier(4)
+
+        def read():
+            barrier.wait(timeout=5)
+            return quota_store.read_codex_quota_snapshot(account)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: read(), range(4)))
+        self.assertEqual(results, [(self.quota, self.path, stamp)] * 4)
+        with closing(sqlite3.connect(quota_store.database())) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM codex_quota_snapshots").fetchone(), (1,))
+
+        # A later legacy write must not overwrite the account's imported row.
+        routing.save_codex_quota_snapshot(dict(self.quota, updated_ms=5000), self.path, stamp)
+        self.assertEqual(quota_store.read_codex_quota_snapshot(account),
+                         (self.quota, self.path, stamp))
+
+    def test_account_switch_rejects_inflight_and_unattributed_snapshots(self):
+        # An account-server sample with no verifiable source cannot be attributed.
+        routing.save_codex_quota_snapshot(dict(self.quota, updated_ms=9000), None, None)
+        auth = self.home / "auth.json"
+        counter = [0]
+
+        def set_account(name):
+            counter[0] += 1
+            auth.write_text(json.dumps({"tokens": {"account_id": name}}), encoding="utf-8")
+            stamp = time.time_ns() + counter[0] * 1_000_000_000
+            os.utime(auth, ns=(stamp, stamp))
+
+        set_account("account-a")
+        state = {"root": None}
+        with patch.multiple(dashboard, CODEX_HOME=self.home, SESSIONS_DIR=self.sessions,
+                            STATE_DB=self.home / "state_missing.sqlite",
+                            _QUOTA_STATE=state, _QUOTA_FILE_CACHE=OrderedDict(),
+                            _QUOTA_SCOPES={}):
+            root_a = dashboard._quota_root()
+            self.assertIsNone(quota_store.read_codex_quota_snapshot(root_a[2]))
+            dashboard._save_quota(self.quota)
+            self.assertEqual(quota_store.read_codex_quota_snapshot(root_a[2]),
+                             (self.quota, None, None))
+
+            started, release = Event(), Event()
+
+            def slow_sample():
+                started.set()
+                self.assertTrue(release.wait(5))
+                return dict(self.quota, updated_ms=8000)
+
+            with patch.object(dashboard, "account_rate_limits", side_effect=slow_sample):
+                worker = Thread(target=dashboard._refresh_account_quota, args=(state["root"],))
+                worker.start()
+                self.assertTrue(started.wait(5))
+                set_account("account-b")
+                root_b = dashboard._quota_scope()
+                set_account("account-a")
+                root_a2 = dashboard._quota_scope()
+                self.assertEqual(root_a[2], root_a2[2])
+                self.assertNotEqual(root_a[3], root_a2[3],
+                                    "returning to the same account must advance the epoch")
+                release.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+
+            # The in-flight sample from the old epoch is discarded.
+            self.assertEqual(quota_store.read_codex_quota_snapshot(root_a[2]),
+                             (self.quota, None, None))
+            self.assertIsNone(quota_store.read_codex_quota_snapshot(root_b[2]))
+
+    def test_verification_read_never_creates_or_repairs_the_quota_database(self):
+        with patch.dict(os.environ, {"ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY": "1"}):
+            self.assertIsNone(quota_store.read_codex_quota_snapshot("acct:missing"))
+        self.assertFalse(quota_store.database().exists())
+
+        quota_store.database().write_bytes(b"not a sqlite database")
+        with patch.dict(os.environ, {"ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY": "1"}):
+            self.assertIsNone(quota_store.read_codex_quota_snapshot("acct:missing"))
+        self.assertEqual(quota_store.database().read_bytes(), b"not a sqlite database")
+        # A damaged store is reported as unavailable instead of raising on reads.
+        self.assertIsNone(quota_store.read_codex_quota_snapshot("acct:missing"))

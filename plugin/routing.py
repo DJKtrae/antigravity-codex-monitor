@@ -13,7 +13,7 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from executables import cached_codex_version, cached_version, executable as discover_executable, ready_executable as executable
 from codex_paths import codex_home, codex_environment
-from dispatch_log import lease_path, worker_alive
+from dispatch_log import lease_path, process_identity, worker_alive
 from interaction_io import answer_items
 import codex_context
 import legacy_dispatch
@@ -939,7 +939,8 @@ def start_job(db, job_id, executor, *, retry=False, handing_off="", effort_overr
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=os.name != "nt",
                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    trace = {"launch_pid": worker.pid, "workspace_plan": plan.record(),
+    trace = {"launch_pid": worker.pid, "launch_identity": process_identity(worker.pid),
+             "workspace_plan": plan.record(),
              "write_policy": write_policy, "executor_support": executor_support}
     if handing_off:
         trace["wait_for_parent"] = handing_off
@@ -2185,8 +2186,13 @@ def reap_interrupted(conversation=""):
         active = db.execute(f"SELECT id,trace,{attempt} AS attempt_id FROM jobs WHERE {where}", args).fetchall()
     for row in active:
         trace = json.loads(row["trace"])
-        pid = trace.get("worker") or trace.get("launch_pid")
-        if pid and not worker_alive(pid):
+        # The worker records its own creation identity at handoff. Older traces
+        # only carry a PID, so they keep the conservative liveness check.
+        if trace.get("worker"):
+            pid, identity = trace["worker"], trace.get("worker_identity")
+        else:
+            pid, identity = trace.get("launch_pid"), trace.get("launch_identity")
+        if pid and not worker_alive(pid, identity):
             for event in trace.get("events", []):
                 if event.get("phase") == "waiting":
                     event["phase"] = "interrupted"

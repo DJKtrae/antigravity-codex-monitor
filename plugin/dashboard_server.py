@@ -346,8 +346,30 @@ class _QuotaFile(NamedTuple):
     checkpoint: bytes | None
 
 
+_QUOTA_SCOPE_LOCK = threading.Lock()
+_QUOTA_SCOPES = {}
+
+
+def _quota_generation(home, identity):
+    """Advance the refresh epoch whenever the account behind a home changes."""
+    with _QUOTA_SCOPE_LOCK:
+        state = _QUOTA_SCOPES.get(home)
+        if state is None:
+            state = [identity, 0]
+            _QUOTA_SCOPES[home] = state
+        elif state[0] != identity:
+            state[0] = identity
+            state[1] += 1
+        return state[1]
+
+
 def _quota_scope():
-    return path_key(SESSIONS_DIR), quota_store.database()
+    # Identity resolution only stats and reads the local auth file. It never
+    # starts an app-server RPC, so UI polling cannot spawn a process per poll.
+    home = routing.codex_home()
+    identity = quota_store.account_identity(home)
+    return (path_key(SESSIONS_DIR), quota_store.database(), identity,
+            _quota_generation(str(home), identity))
 
 
 def _quota_root():
@@ -363,7 +385,7 @@ def _quota_root():
             # The quota store's one-time v17 import uses the original ledger,
             # including when the current dispatch ledger is isolated.
             with routing.use_ledger(routing.shared_database()):
-                record = quota_store.read_codex_quota_snapshot()
+                record = quota_store.read_codex_quota_snapshot(root[2])
             if record:
                 quota, path, stamp = record
                 if (not isinstance(quota, dict) or type(quota.get("updated_ms")) is not int
@@ -459,7 +481,9 @@ def _save_quota(quota, path=None, stamp=None):
         return
     _QUOTA_STATE["saved"] = quota
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1":
-        _QUOTA_STATE["save_pending"] = (quota, path, stamp)
+        root = _QUOTA_STATE.get("root")
+        account = root[2] if isinstance(root, tuple) and len(root) > 2 else None
+        _QUOTA_STATE["save_pending"] = (quota, path, stamp, account)
         _flush_quota_snapshot()
 
 
@@ -467,9 +491,16 @@ def _flush_quota_snapshot():
     pending = _QUOTA_STATE["save_pending"]
     if pending is None or time.monotonic() < _QUOTA_STATE["save_after"]:
         return
+    root = _QUOTA_STATE.get("root")
+    if root is None or root != _quota_scope() or pending[3] != root[2]:
+        # The account changed after this observation. Never attribute an old
+        # account's sample (or an in-flight refresh) to the new account.
+        _QUOTA_STATE.update(save_pending=None, save_after=0)
+        return
     try:
         with routing.use_ledger(routing.shared_database()):
-            _QUOTA_STATE["saved"] = quota_store.save_codex_quota_snapshot(*pending)
+            _QUOTA_STATE["saved"] = quota_store.save_codex_quota_snapshot(
+                pending[0], pending[1], pending[2], account_key=pending[3])
     except (OSError, sqlite3.Error, ValueError) as exc:
         _QUOTA_STATE["save_after"] = time.monotonic() + _QUOTA_SAVE_RETRY_SEC
         _LOG.warning("quota_snapshot_save_failed category=%s", type(exc).__name__)
@@ -2733,7 +2764,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 agy_snapshot = agy_quota_state(force=agy_quota_mode == "force",
                                                want=agy_quota_mode == "want")
                 files = compute_fingerprint(sid, did, force_scan=force_scan, agy_quota=agy_snapshot)
-                ticket = panel_ticket(self.headers)
+                ticket = panel_ticket(getattr(self, "headers", {}))
                 if ticket is not None and not selected and ticket["conversation_id"]:
                     # The trusted ticket replaces the unbound panel's chat scope.
                     selected = ticket["conversation_id"]

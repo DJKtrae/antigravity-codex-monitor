@@ -28,7 +28,54 @@ def stamp():
     return datetime.now(timezone.utc).isoformat()
 
 
-def worker_alive(pid):
+def process_identity(pid):
+    """Return an opaque creation identity for a live process, or ``None``.
+
+    Comparing this with :func:`worker_alive` prevents a recycled PID from being
+    mistaken for the original worker. Unsupported platforms and permission
+    errors return ``None`` so callers fall back to the conservative PID check.
+    """
+    if type(pid) is not int or pid <= 0:
+        return None
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            created = wintypes.FILETIME()
+            exited = wintypes.FILETIME()
+            kernel_time = wintypes.FILETIME()
+            user_time = wintypes.FILETIME()
+            if not kernel.GetProcessTimes(wintypes.HANDLE(handle), ctypes.byref(created),
+                                          ctypes.byref(exited), ctypes.byref(kernel_time),
+                                          ctypes.byref(user_time)):
+                return None
+            stamp = (created.dwHighDateTime << 32) | created.dwLowDateTime
+            return f"win:{stamp}"
+        finally:
+            kernel.CloseHandle(wintypes.HANDLE(handle))
+    if sys.platform == "linux":
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()
+            start = fields[19]  # field 22 (starttime); state is field 3
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        except (OSError, IndexError):
+            return None
+        return f"linux:{boot}:{start.decode('ascii', errors='replace')}"
+    return None
+
+
+def worker_alive(pid, identity=None):
+    if identity is not None:
+        current = process_identity(pid)
+        if current is not None:
+            return current == identity
+        # Cannot inspect the process (unsupported platform or insufficient
+        # permission): retain the conservative PID check below.
     if os.name != "nt":
         try:
             os.kill(pid, 0)

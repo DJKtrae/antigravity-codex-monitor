@@ -309,6 +309,26 @@ class ResourceLeaseTests(unittest.TestCase):
         self.assertEqual(self.leases("late"), [])
         self.assertFalse(target.exists())
 
+    @unittest.skipUnless(routing.process_identity(os.getpid()) is not None,
+                         "process creation identity is unavailable on this platform")
+    def test_reaper_distinguishes_pid_reuse_and_keeps_unknown_owner(self):
+        self.submit("reused")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET updated=0,trace=? WHERE id='reused'",
+                       (json.dumps({"worker": os.getpid(), "worker_identity": "stale:identity"}),))
+        routing.reap_interrupted()
+        self.assertEqual(self.job("reused")["status"], "aborted")
+        self.assertEqual(self.leases("reused"), [])
+
+        # A trace from an older build has no creation identity: keep it.
+        self.submit("unknown")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET updated=0,trace=? WHERE id='unknown'",
+                       (json.dumps({"worker": os.getpid()}),))
+        routing.reap_interrupted()
+        self.assertEqual(self.job("unknown")["status"], "running")
+        self.assertTrue(self.leases("unknown"))
+
     def test_stale_attempt_and_v6_running_worker(self):
         self.submit("old")
         with routing.connection(True) as db:
