@@ -1398,7 +1398,7 @@ function renderContext(turn?: Turn, executor?: Executor): void {
     error || (compacting ? tr("Codex 正在整理对话，完成后将更新用量。") :
     queued ? tr("本轮结束后压缩，不打断当前任务。") :
     !measured ? (compactions ? tr("等待 Codex 上报压缩后的用量。") : tr("等待 Codex 上报上下文用量。")) :
-    !action && !turn.dispatch_id && !demoMode ? tr("独立会话请在原 Codex 客户端压缩。") :
+    !action && !turn.dispatch_id && !demoMode ? tr("独立 Codex 会话无法在这里压缩；上下文接近上限时建议新开任务。") :
     high ? tr("继续同一任务时可以压缩上下文，切换任务时建议新建会话。") : '');
   const btn = bar.querySelector<HTMLButtonElement>('#ctx-compact')!;
   const dismiss = bar.querySelector<HTMLButtonElement>('#ctx-dismiss')!;
