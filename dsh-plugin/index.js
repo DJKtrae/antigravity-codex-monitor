@@ -17,6 +17,11 @@ const sessionPath = '/codex-monitor/panel-session';
 const followupBase = '/internal/dsh-followup/v1';
 const followupCacheFile = 'dsh-followup-delivered.json';
 const followupIdleMs = 2000;
+const followupKinds = ['terminal', 'question'];
+const followupBatchLimit = 5;
+const followupSessionIntervalMs = 5000;
+const followupClaimLimit = 10;
+const followupTitleLimit = 60;
 const backoff = [1, 2, 4, 8, 16, 30];
 const scopeTtlMs = 120_000;
 const claimWindowMs = 10_000;
@@ -228,6 +233,11 @@ export function supervise(publish, {
               : panel.changed === false && !Object.hasOwn(panel, 'capabilities')
                 ? lastState?.capabilities.dispatch === true : panel.capabilities?.dispatch === true;
             next = { status: 'ready', port, capabilities: { dispatch } };
+            // P5b: the daemon declares which notification kinds it understands.
+            // A P5a daemon omits the field and remains terminal-only.
+            if (Array.isArray(panel.supported_kinds)) {
+              next.supportedKinds = panel.supported_kinds.filter(kind => followupKinds.includes(kind));
+            }
             if (typeof result.health?.instance_id === 'string') next.instanceId = result.health.instance_id;
             if (typeof result.health?.ledger_id === 'string') next.ledgerId = result.health.ledger_id;
             if (typeof result.health?.profile === 'string') next.profile = result.health.profile;
@@ -236,7 +246,8 @@ export function supervise(publish, {
             next = { status: 'ready', port, capabilities: { dispatch: false }, stateError: error.message };
           }
           if (signal.aborted) return;
-          if (next.capabilities.dispatch !== lastState?.capabilities.dispatch || next.stateError !== lastState?.stateError) {
+          if (next.capabilities.dispatch !== lastState?.capabilities.dispatch || next.stateError !== lastState?.stateError
+              || (next.supportedKinds || []).join(',') !== (lastState?.supportedKinds || []).join(',')) {
             publish(next);
             lastState = next;
           }
@@ -322,24 +333,111 @@ export function monitorLanguage(ctx, config = {}) {
   return String(value || '').toLowerCase().startsWith('en') ? 'en' : 'zh';
 }
 
-export function followupMessage(item, language = 'zh') {
-  const payload = item?.payload && typeof item.payload === 'object' ? item.payload : {};
-  const status = payload.status || item?.status || '';
-  const executor = {codex: 'Codex', dsh: 'DSH', claude: 'Claude Code', agy: 'Antigravity'}[payload.executor];
+const executorNames = {codex: 'Codex', dsh: 'DSH', claude: 'Claude Code', agy: 'Antigravity'};
+
+function itemPayload(item) {
+  return item?.payload && typeof item.payload === 'object' ? item.payload : {};
+}
+
+function itemKind(item) {
+  const kind = item?.kind || itemPayload(item).kind;
+  return kind === 'question' || item?.question_id ? 'question' : 'terminal';
+}
+
+function itemStatus(item) {
+  return itemPayload(item).status || item?.status || '';
+}
+
+function itemAttempt(item) {
+  return item?.attempt_id || itemPayload(item).attempt_id || '';
+}
+
+function itemActor(item, english) {
+  const executor = executorNames[itemPayload(item).executor];
+  return executor ? (english ? ` (${executor})` : `（${executor}）`) : '';
+}
+
+function itemTitle(item) {
+  const value = itemPayload(item).title;
+  if (typeof value !== 'string') return '';
+  // Only a short label may enter the model context; never the question body.
+  return value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim()
+    .slice(0, followupTitleLimit);
+}
+
+function terminalLine(item, english) {
+  const status = itemStatus(item);
   const dispatch = item?.dispatch_id || '';
-  const english = language === 'en';
+  const actor = itemActor(item, english);
   const statusText = english
     ? ({completed: 'completed', failed: 'failed', aborted: 'was aborted'}[status] || status)
     : ({completed: '已完成', failed: '执行失败', aborted: '已中止'}[status] || status);
-  const hint = english
-    ? ({completed: 'View the result in Monitor.', failed: 'View the error details in Monitor.',
-        aborted: 'View the task details in Monitor.'}[status] || 'View the dispatch in Monitor.')
-    : ({completed: '在 Monitor 查看结果。', failed: '在 Monitor 查看错误详情。',
-        aborted: '在 Monitor 查看任务详情。'}[status] || '在 Monitor 查看这笔派单。');
-  const actor = executor ? (english ? ` (${executor})` : `（${executor}）`) : '';
-  return english
-    ? `Codex Monitor · Dispatch ${dispatch} ${statusText}${actor}. ${hint}`
-    : `Codex Monitor · 派单 ${dispatch} ${statusText}${actor}。${hint}`;
+  return english ? `Dispatch ${dispatch} ${statusText}${actor}`
+    : `派单 ${dispatch} ${statusText}${actor}`;
+}
+
+function questionLine(item, mergedStatus, english) {
+  const dispatch = item?.dispatch_id || '';
+  const actor = itemActor(item, english);
+  const title = itemTitle(item);
+  const label = title ? (english ? `: ${title}` : `：${title}`) : '';
+  let text;
+  if (english) {
+    text = mergedStatus === 'completed' ? `Dispatch ${dispatch} completed, awaiting an answer${actor}`
+      : mergedStatus === 'failed' ? `Dispatch ${dispatch} failed, still awaiting an answer${actor}`
+        : mergedStatus === 'aborted' ? `Dispatch ${dispatch} was aborted, still awaiting an answer${actor}`
+          : `Dispatch ${dispatch} is awaiting an answer${actor}`;
+  } else {
+    text = mergedStatus === 'completed' ? `派单 ${dispatch} 本轮完成，等待回答${actor}`
+      : mergedStatus === 'failed' ? `派单 ${dispatch} 执行失败，仍有待答问题${actor}`
+        : mergedStatus === 'aborted' ? `派单 ${dispatch} 已中止，仍有待答问题${actor}`
+          : `派单 ${dispatch} 等待回答${actor}`;
+  }
+  return text + label;
+}
+
+export function followupMessage(input, language = 'zh') {
+  const english = language === 'en';
+  const list = (Array.isArray(input) ? input : [input]).filter(item => item && typeof item === 'object');
+  if (list.length === 1 && itemKind(list[0]) !== 'question') {
+    const item = list[0];
+    const status = itemStatus(item);
+    const actor = itemActor(item, english);
+    const dispatch = item?.dispatch_id || '';
+    const statusText = english
+      ? ({completed: 'completed', failed: 'failed', aborted: 'was aborted'}[status] || status)
+      : ({completed: '已完成', failed: '执行失败', aborted: '已中止'}[status] || status);
+    const hint = english
+      ? ({completed: 'View the result in Monitor.', failed: 'View the error details in Monitor.',
+          aborted: 'View the task details in Monitor.'}[status] || 'View the dispatch in Monitor.')
+      : ({completed: '在 Monitor 查看结果。', failed: '在 Monitor 查看错误详情。',
+          aborted: '在 Monitor 查看任务详情。'}[status] || '在 Monitor 查看这笔派单。');
+    return english
+      ? `Codex Monitor · Dispatch ${dispatch} ${statusText}${actor}. ${hint}`
+      : `Codex Monitor · 派单 ${dispatch} ${statusText}${actor}。${hint}`;
+  }
+  const questions = list.filter(item => itemKind(item) === 'question');
+  const lines = [];
+  let hasQuestion = false;
+  for (const item of list) {
+    if (itemKind(item) === 'question') {
+      // A completion and a new question from the same attempt share one line.
+      const sibling = list.find(other => itemKind(other) !== 'question'
+        && other?.dispatch_id === item?.dispatch_id
+        && itemAttempt(other) === itemAttempt(item)
+        && ['completed', 'failed', 'aborted'].includes(itemStatus(other)));
+      lines.push(questionLine(item, sibling ? itemStatus(sibling) : '', english));
+      hasQuestion = true;
+    } else if (!questions.some(question => question?.dispatch_id === item?.dispatch_id
+        && itemAttempt(question) === itemAttempt(item))) {
+      lines.push(terminalLine(item, english));
+    }
+  }
+  const hint = hasQuestion
+    ? (english ? 'Open the question in Monitor, or reply here and include the dispatch ID.'
+      : '在 Monitor 打开问题，或在此对话回复并明确派单编号。')
+    : (english ? 'View the details in Monitor.' : '在 Monitor 查看详情。');
+  return `Codex Monitor · ${lines.join('\n')}。${hint}`;
 }
 
 function followupCachePath(directory) {
@@ -367,9 +465,9 @@ function writeFollowupCache(directory, records) {
   }
 }
 
-function rememberFollowup(directory, notification, state) {
+function rememberFollowup(directory, notification, state, revision = 0) {
   const records = readFollowupCache(directory);
-  records[notification] = {state, at: Date.now()};
+  records[notification] = {state, at: Date.now(), revision};
   const keys = Object.keys(records);
   if (keys.length > 500) {
     keys.sort((one, two) => (records[one]?.at || 0) - (records[two]?.at || 0));
@@ -398,81 +496,153 @@ async function followupRequest(fetchImpl, port, credential, action, payload) {
   return response.json();
 }
 
+function followupRevision(item) {
+  if (itemKind(item) !== 'question') return 0;
+  const value = item?.revision ?? itemPayload(item).revision ?? 0;
+  const revision = Number(value);
+  return Number.isFinite(revision) ? revision : 0;
+}
+
+function cachedFollowupSkippable(cached, item) {
+  if (!cached) return false;
+  // A question reopened at a higher revision must be sent again; terminal
+  // facts and already-seen revisions acknowledge without another wake-up.
+  return itemKind(item) !== 'question' || Number(cached.revision || 0) >= followupRevision(item);
+}
+
+function followupKey(item) {
+  return {notification_id: item.notification_id, lease_token: item.lease_token};
+}
+
+function followupSort(one, two) {
+  const priority = (itemKind(two) === 'question' ? 1 : 0) - (itemKind(one) === 'question' ? 1 : 0);
+  if (priority) return priority;
+  const time = (Number(one?.created_ms) || 0) - (Number(two?.created_ms) || 0);
+  if (time) return time;
+  return String(one?.notification_id || '').localeCompare(String(two?.notification_id || ''));
+}
+
 export async function consumeDshFollowups(ctx, {
   port, credential = '', hostInstance = '', profile = '', ledgerId = '',
   activeSessionId = '', directory = runtimeDir(), language = 'zh',
-  fetchImpl = fetch, limit = 5, leaseMs = 30000,
+  fetchImpl = fetch, limit = followupClaimLimit, leaseMs = 30000,
+  kinds = followupKinds, sessionBatchAt = new Map(), now = () => Date.now(),
 } = {}) {
   if (!port || !credential || !hostInstance) return {skipped: 'unavailable'};
   // Without a host agent handle the timer receipt remains the only channel.
   if (!followupSupported(ctx)) return {skipped: 'unsupported'};
   const base = {host_instance: hostInstance, profile_id: profile, ledger_id: ledgerId};
+  const requestedKinds = (Array.isArray(kinds) ? kinds : followupKinds)
+    .filter(kind => followupKinds.includes(kind));
+  const settle = async (kind, payload) => {
+    try {
+      await followupRequest(fetchImpl, port, credential, kind, {...base, ...payload});
+      return true;
+    } catch {
+      return false;
+    }
+  };
   let claimed;
   try {
     claimed = await followupRequest(fetchImpl, port, credential, 'claim', {
       ...base, active_session_id: activeSessionId, limit, lease_ms: leaseMs,
+      ...(requestedKinds.length ? {kinds: requestedKinds} : {}),
     });
   } catch (error) {
-    return {error: error.message, claimed: 0, delivered: [], failed: []};
+    return {error: error.message, claimed: 0, delivered: [], failed: [], deferred: []};
   }
   const items = Array.isArray(claimed?.items) ? claimed.items : [];
   const delivered = [];
   const failed = [];
+  const deferred = [];
+  const groups = new Map();
   for (const item of items) {
-    if (!item || typeof item.notification_id !== 'string' || typeof item.host_session_id !== 'string') {
-      continue;
-    }
-    const settle = async (kind, payload) => {
-      try {
-        await followupRequest(fetchImpl, port, credential, kind, {...base, ...payload});
-        return true;
-      } catch {
-        return false;
+    if (!item || typeof item.notification_id !== 'string' || typeof item.host_session_id !== 'string') continue;
+    if (!groups.has(item.host_session_id)) groups.set(item.host_session_id, []);
+    groups.get(item.host_session_id).push(item);
+  }
+  for (const [session, group] of groups) {
+    group.sort(followupSort);
+    const cached = readFollowupCache(directory);
+    const toSend = group.filter(item => !cachedFollowupSkippable(cached[item.notification_id], item));
+    const alreadySent = group.filter(item => cachedFollowupSkippable(cached[item.notification_id], item));
+    const batch = toSend.slice(0, followupBatchLimit);
+    const overflow = toSend.slice(followupBatchLimit);
+    const ackReplay = async () => {
+      if (!alreadySent.length) return;
+      const acked = await settle('ack', {items: alreadySent.map(followupKey)});
+      for (const item of alreadySent) {
+        if (acked) delivered.push(item.notification_id);
+        else failed.push({notification_id: item.notification_id, reason: 'ack_pending', settled: false});
       }
     };
-    const cached = readFollowupCache(directory)[item.notification_id];
-    if (!cached) {
-      let agent;
-      try {
-        agent = agentService(ctx).get(item.host_session_id);
-      } catch {
-        agent = null;
-      }
-      const send = typeof agent?.followup === 'function' ? agent.followup.bind(agent)
-        : typeof agent?.agent?.followup === 'function' ? agent.agent.followup.bind(agent.agent) : null;
-      if (!send) {
-        // A deleted or archived chat cannot be woken. Suppress future claims
-        // instead of repeatedly retrying the same wake-up.
-        const settled = await settle('fail', {
-          items: [{notification_id: item.notification_id, lease_token: item.lease_token}],
-          reason: 'agent_missing', undeliverable: true,
-        });
-        failed.push({notification_id: item.notification_id, reason: 'agent_missing', settled});
-        continue;
-      }
-      // Record intent first: if the host dies after followup but before ACK,
-      // the restart acknowledges without waking the chat a second time.
-      rememberFollowup(directory, item.notification_id, 'sending');
-      try {
-        await send(followupMessage(item, language));
-      } catch (error) {
-        forgetFollowup(directory, item.notification_id);
-        const settled = await settle('fail', {
-          items: [{notification_id: item.notification_id, lease_token: item.lease_token}],
-          reason: 'followup_failed', undeliverable: false,
-        });
-        failed.push({notification_id: item.notification_id, reason: 'followup_failed', settled});
-        continue;
-      }
-      rememberFollowup(directory, item.notification_id, 'delivered');
+    if (!batch.length) {
+      await ackReplay();
+      continue;
     }
-    const acked = await settle('ack', {
-      items: [{notification_id: item.notification_id, lease_token: item.lease_token}],
-    });
-    if (acked) delivered.push(item.notification_id);
-    else failed.push({notification_id: item.notification_id, reason: 'ack_pending', settled: false});
+    const lastBatchAt = sessionBatchAt.get(session);
+    if (lastBatchAt !== undefined && now() - lastBatchAt < followupSessionIntervalMs) {
+      // One batch per session per five seconds; the rest keeps its queue row.
+      const settled = await settle('fail', {
+        items: [...batch, ...overflow].map(followupKey), reason: 'rate_limited', undeliverable: false,
+      });
+      for (const item of [...batch, ...overflow]) {
+        deferred.push({notification_id: item.notification_id, reason: 'rate_limited', settled});
+      }
+      await ackReplay();
+      continue;
+    }
+    let agent;
+    try {
+      agent = agentService(ctx).get(session);
+    } catch {
+      agent = null;
+    }
+    const send = typeof agent?.followup === 'function' ? agent.followup.bind(agent)
+      : typeof agent?.agent?.followup === 'function' ? agent.agent.followup.bind(agent.agent) : null;
+    if (!send) {
+      // A deleted or archived chat cannot be woken. Suppress future claims
+      // instead of repeatedly retrying the same wake-up.
+      const settled = await settle('fail', {
+        items: [...batch, ...overflow].map(followupKey), reason: 'agent_missing', undeliverable: true,
+      });
+      for (const item of batch) failed.push({notification_id: item.notification_id, reason: 'agent_missing', settled});
+      for (const item of overflow) deferred.push({notification_id: item.notification_id, reason: 'agent_missing', settled});
+      await ackReplay();
+      continue;
+    }
+    // Record intent first: if the host dies after followup but before ACK,
+    // the restart acknowledges without waking the chat a second time.
+    const revisions = new Map(batch.map(item => [item.notification_id, followupRevision(item)]));
+    for (const item of batch) rememberFollowup(directory, item.notification_id, 'sending', revisions.get(item.notification_id));
+    try {
+      await send(followupMessage(batch, language));
+    } catch (error) {
+      for (const item of batch) forgetFollowup(directory, item.notification_id);
+      const settled = await settle('fail', {
+        items: [...batch, ...overflow].map(followupKey), reason: 'followup_failed', undeliverable: false,
+      });
+      for (const item of batch) failed.push({notification_id: item.notification_id, reason: 'followup_failed', settled});
+      for (const item of overflow) deferred.push({notification_id: item.notification_id, reason: 'followup_failed', settled});
+      await ackReplay();
+      continue;
+    }
+    for (const item of batch) rememberFollowup(directory, item.notification_id, 'delivered', revisions.get(item.notification_id));
+    sessionBatchAt.set(session, now());
+    if (overflow.length) {
+      // The message limit is five items; the remainder waits in the ledger.
+      const settled = await settle('fail', {
+        items: overflow.map(followupKey), reason: 'batch_limit', undeliverable: false,
+      });
+      for (const item of overflow) deferred.push({notification_id: item.notification_id, reason: 'batch_limit', settled});
+    }
+    const acked = await settle('ack', {items: [...batch, ...alreadySent].map(followupKey)});
+    for (const item of [...batch, ...alreadySent]) {
+      if (acked) delivered.push(item.notification_id);
+      else failed.push({notification_id: item.notification_id, reason: 'ack_pending', settled: false});
+    }
   }
-  return {claimed: items.length, delivered, failed};
+  return {claimed: items.length, delivered, failed, deferred};
 }
 
 export function startDshFollowup(ctx, config, stateOf, sessionOf) {
@@ -480,6 +650,7 @@ export function startDshFollowup(ctx, config, stateOf, sessionOf) {
   let stopped = false;
   let timer;
   let failures = 0;
+  const sessionBatchAt = new Map();
   const credential = typeof config.credential === 'function'
     ? config.credential : () => config.credential || '';
   const profile = typeof config.profile === 'function'
@@ -504,10 +675,15 @@ export function startDshFollowup(ctx, config, stateOf, sessionOf) {
         schedule(followupIdleMs);
         return;
       }
+      // The daemon advertises which kinds it stores. A daemon that predates
+      // P5b omits the field; keep the terminal-only contract in that case.
+      const supported = Array.isArray(state.supportedKinds) && state.supportedKinds.length
+        ? state.supportedKinds.filter(kind => followupKinds.includes(kind)) : ['terminal'];
       result = await consumeDshFollowups(ctx, {
         port, credential: secret, hostInstance, profile: profile(),
         ledgerId: typeof state.ledgerId === 'string' ? state.ledgerId : '',
         activeSessionId: sessionOf(), directory, language: language(),
+        kinds: supported.length ? supported : ['terminal'], sessionBatchAt,
       });
     } catch (error) {
       result = {error: error?.message || 'followup_failed'};

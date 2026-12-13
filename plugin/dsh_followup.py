@@ -14,6 +14,7 @@ it never talks to a host and never renders user-visible text.
 from contextlib import nullcontext
 import hashlib
 import json
+import re
 import sqlite3
 import uuid
 
@@ -21,8 +22,10 @@ import monitor_context
 import routing
 
 TERMINAL = ("completed", "failed", "aborted")
-STATES = ("pending", "leased", "delivered", "undeliverable")
+KINDS = ("terminal", "question")
+STATES = ("pending", "leased", "delivered", "undeliverable", "suppressed")
 HOST_TTL_MS = 15_000
+QUESTION_TITLE_LIMIT = 80
 DEFAULT_LEASE_MS = 30_000
 MAX_LEASE_MS = 120_000
 BACKOFF_MS = (2_000, 4_000, 8_000, 16_000, 30_000, 60_000)
@@ -53,8 +56,12 @@ def install_schema(db):
         dispatch_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
         conversation_id TEXT NOT NULL,
         host_session_id TEXT NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('completed','failed','aborted')),
+        kind TEXT NOT NULL DEFAULT 'terminal' CHECK(kind IN ('terminal','question')),
+        question_id TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'question'
+            CHECK(status IN ('completed','failed','aborted','question')),
         attempt_id TEXT NOT NULL DEFAULT '',
+        revision INTEGER NOT NULL DEFAULT 0,
         created_ms INTEGER NOT NULL,
         leased_ms INTEGER,
         lease_until_ms INTEGER,
@@ -63,14 +70,52 @@ def install_schema(db):
         delivery_attempts INTEGER NOT NULL DEFAULT 0,
         available_ms INTEGER NOT NULL DEFAULT 0,
         state TEXT NOT NULL DEFAULT 'pending'
-            CHECK(state IN ('pending','leased','delivered','undeliverable')),
+            CHECK(state IN ('pending','leased','delivered','undeliverable','suppressed')),
         last_error TEXT,
         payload TEXT NOT NULL,
-        UNIQUE(dispatch_id, attempt_id, status))""")
+        UNIQUE(dispatch_id, attempt_id, kind, question_id))""")
     db.execute("""CREATE INDEX IF NOT EXISTS dsh_followup_ready
         ON dsh_followup_notifications(state, available_ms, created_ms)""")
     db.execute("""CREATE INDEX IF NOT EXISTS dsh_followup_dispatch
         ON dsh_followup_notifications(dispatch_id)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS dsh_followup_question
+        ON dsh_followup_notifications(dispatch_id, question_id) WHERE kind='question'""")
+
+
+def _columns(db, table):
+    try:
+        return {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+    except sqlite3.Error:
+        return set()
+
+
+def migrate_schema(db):
+    """Upgrade a P5a (v22) notification table without dropping queued facts.
+
+    P5a stored ``(dispatch, attempt, status)`` keyed terminal rows.  P5b adds
+    ``kind``/``question_id``/``revision`` and widens the state machine.  The
+    rebuild preserves every existing row as a terminal notification.
+    """
+    if not _table(db, "dsh_followup_notifications"):
+        install_schema(db)
+        return False
+    if {"kind", "question_id", "revision"} <= _columns(db, "dsh_followup_notifications"):
+        return False
+    db.execute("DROP INDEX IF EXISTS dsh_followup_ready")
+    db.execute("DROP INDEX IF EXISTS dsh_followup_dispatch")
+    db.execute("DROP INDEX IF EXISTS dsh_followup_question")
+    db.execute("ALTER TABLE dsh_followup_notifications RENAME TO dsh_followup_notifications_v22")
+    install_schema(db)
+    db.execute("""INSERT INTO dsh_followup_notifications
+        (notification_id,dispatch_id,conversation_id,host_session_id,kind,question_id,status,
+         attempt_id,revision,created_ms,leased_ms,lease_until_ms,lease_token,delivered_ms,
+         delivery_attempts,available_ms,state,last_error,payload)
+        SELECT notification_id,dispatch_id,conversation_id,host_session_id,'terminal','',status,
+         attempt_id,0,created_ms,leased_ms,lease_until_ms,lease_token,delivered_ms,
+         delivery_attempts,available_ms,state,last_error,payload
+        FROM dsh_followup_notifications_v22""")
+    db.execute("DROP TABLE dsh_followup_notifications_v22")
+    return True
 
 
 def _now(now_ms=None):
@@ -178,8 +223,8 @@ def host_available(*, db=None, now_ms=None, profile=None, ledger_id=None):
             (_now(now_ms), profile, ledger)).fetchone() is not None
 
 
-def notification_id(dispatch_id, attempt_id, status):
-    raw = json.dumps([dispatch_id, attempt_id or "", status], ensure_ascii=False,
+def notification_id(dispatch_id, attempt_id, kind="terminal", question_id=""):
+    raw = json.dumps([dispatch_id, attempt_id or "", kind, question_id or ""], ensure_ascii=False,
                      separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -205,6 +250,7 @@ def enqueue_terminal_in_transaction(db, dispatch_id, status, *, now_ms=None):
         return False
     attempt = row["attempt_id"] or ""
     payload = json.dumps({
+        "kind": "terminal",
         "dispatch_id": dispatch_id,
         "conversation_id": binding["conversation_id"],
         "status": status,
@@ -213,13 +259,135 @@ def enqueue_terminal_in_transaction(db, dispatch_id, status, *, now_ms=None):
     }, ensure_ascii=False, sort_keys=True)
     stamp = _now(now_ms)
     inserted = db.execute("""INSERT OR IGNORE INTO dsh_followup_notifications
-        (notification_id, dispatch_id, conversation_id, host_session_id, status,
-         attempt_id, created_ms, available_ms, payload)
-        VALUES (?,?,?,?,?,?,?,?,?)""",
-        (notification_id(dispatch_id, attempt, status), dispatch_id,
+        (notification_id, dispatch_id, conversation_id, host_session_id, kind, question_id,
+         status, attempt_id, revision, created_ms, available_ms, payload)
+        VALUES (?,?,?,?,'terminal','',?,?,0,?,?,?)""",
+        (notification_id(dispatch_id, attempt, "terminal", ""), dispatch_id,
          binding["conversation_id"], binding["host_session_id"], status, attempt,
          stamp, stamp, payload))
     return inserted.rowcount > 0
+
+
+def _question_title(payload_json):
+    """A short, control-character-free label; never the full question body."""
+    try:
+        payload = json.loads(payload_json) if isinstance(payload_json, str) else payload_json
+    except (TypeError, ValueError):
+        return ""
+    items = payload.get("questions") if isinstance(payload, dict) else payload
+    if isinstance(items, list):
+        item = items[0] if items else None
+    elif isinstance(items, dict):
+        item = items
+    else:
+        item = None
+    if not isinstance(item, dict):
+        return ""
+    value = next((item.get(key) for key in ("header", "title", "question")
+                  if isinstance(item.get(key), str) and item.get(key).strip()), "")
+    value = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", str(value or ""))
+    value = " ".join(value.split())
+    return value[:QUESTION_TITLE_LIMIT]
+
+
+def _question_event_payload(row, conversation):
+    revision = int(row["revision"] or 0)
+    return json.dumps({
+        "kind": "question",
+        "dispatch_id": row["dispatch_id"],
+        "conversation_id": conversation,
+        "question_id": row["question_id"],
+        "attempt_id": row["attempt_id"] or "",
+        "executor": row["executor"] or "",
+        "question_kind": row["kind"] or "",
+        "source": row["source"] or "",
+        "revision": revision,
+        "title": _question_title(row["payload_json"]),
+    }, ensure_ascii=False, sort_keys=True)
+
+
+def _question_row(db, dispatch_id, question_id):
+    return db.execute("""SELECT q.dispatch_id,q.question_id,q.attempt_id,q.revision,q.state,
+            q.payload_json,q.kind,q.source,q.executor,j.conversation,j.executor AS job_executor,
+            j.attempt_id AS job_attempt
+        FROM questions q JOIN jobs j ON j.id=q.dispatch_id
+        WHERE q.dispatch_id=? AND q.question_id=?""",
+        (dispatch_id, question_id)).fetchone()
+
+
+def enqueue_question_in_transaction(db, dispatch_id, question_id, *, now_ms=None):
+    """Persist one question notification for a bound dispatch, idempotently.
+
+    Only the current attempt's still-open question is eligible.  When routing
+    reopens a question with a higher revision, the existing row is re-armed so
+    the host delivers the new revision instead of the stale one.
+    """
+    if (db is None or not _table(db, "dsh_followup_notifications")
+            or not _table(db, "questions")):
+        return False
+    row = _question_row(db, dispatch_id, question_id)
+    if row is None or row["state"] != "open":
+        return False
+    attempt = row["attempt_id"] or ""
+    if attempt != (row["job_attempt"] or ""):
+        return False
+    binding = db.execute("""SELECT conversation_id,host_session_id
+        FROM dsh_followup_bindings WHERE dispatch_id=?""", (dispatch_id,)).fetchone()
+    if binding is None:
+        return False
+    revision = int(row["revision"] or 0)
+    existing = db.execute("""SELECT notification_id,revision,state
+        FROM dsh_followup_notifications
+        WHERE dispatch_id=? AND attempt_id=? AND kind='question' AND question_id=?""",
+        (dispatch_id, attempt, question_id)).fetchone()
+    stamp = _now(now_ms)
+    payload = _question_event_payload(row, binding["conversation_id"])
+    if existing is not None:
+        if int(existing["revision"] or 0) >= revision:
+            return False
+        # A legitimate reopen (revision increased) supersedes the old delivery
+        # attempt.  Undelivered copies are dropped; a delivered copy is only
+        # re-armed for the new revision.
+        db.execute("""UPDATE dsh_followup_notifications
+            SET revision=?,payload=?,state='pending',available_ms=?,
+                leased_ms=NULL,lease_until_ms=NULL,lease_token=NULL,delivered_ms=NULL,
+                delivery_attempts=0,last_error=NULL
+            WHERE notification_id=?""", (revision, payload, stamp, existing["notification_id"]))
+        return True
+    inserted = db.execute("""INSERT OR IGNORE INTO dsh_followup_notifications
+        (notification_id,dispatch_id,conversation_id,host_session_id,kind,question_id,
+         status,attempt_id,revision,created_ms,available_ms,payload)
+        VALUES (?,?,?,?,'question',?,'question',?,?,?,?,?)""",
+        (notification_id(dispatch_id, attempt, "question", question_id), dispatch_id,
+         binding["conversation_id"], binding["host_session_id"], question_id, attempt,
+         revision, stamp, stamp, payload))
+    return inserted.rowcount > 0
+
+
+def suppress_question_in_transaction(db, dispatch_id, question_id, *, reason="", now_ms=None):
+    """Drop an undelivered question notice.  Delivered rows are never recalled."""
+    if db is None or not _table(db, "dsh_followup_notifications"):
+        return 0
+    changed = db.execute("""UPDATE dsh_followup_notifications
+        SET state='suppressed',leased_ms=NULL,lease_until_ms=NULL,lease_token=NULL,last_error=?
+        WHERE dispatch_id=? AND question_id=? AND kind='question'
+          AND state IN ('pending','leased')""", (str(reason or "")[:500], dispatch_id, question_id))
+    return changed.rowcount
+
+
+def suppress_stale_for_attempt_in_transaction(db, dispatch_id, attempt_id):
+    """Attempt end: suppress notices whose question is no longer open."""
+    if db is None or not _table(db, "dsh_followup_notifications"):
+        return 0
+    changed = db.execute("""UPDATE dsh_followup_notifications AS n
+        SET state='suppressed',leased_ms=NULL,lease_until_ms=NULL,lease_token=NULL,
+            last_error='question_closed'
+        WHERE n.kind='question' AND n.dispatch_id=? AND n.attempt_id=?
+          AND n.state IN ('pending','leased')
+          AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.dispatch_id=n.dispatch_id
+              AND q.question_id=n.question_id AND q.attempt_id=n.attempt_id
+              AND q.state='open')""", (dispatch_id, attempt_id or ""))
+    return changed.rowcount
 
 
 def _record_host(db, *, host_instance, profile_scope, ledger_id, active_session_id,
@@ -249,6 +417,9 @@ def _public_item(row, *, now_ms):
         "dispatch_id": row["dispatch_id"],
         "conversation_id": row["conversation_id"],
         "host_session_id": row["host_session_id"],
+        "kind": row["kind"],
+        "question_id": row["question_id"],
+        "revision": int(row["revision"] or 0),
         "status": row["status"],
         "attempt_id": row["attempt_id"],
         "lease_token": row["lease_token"],
@@ -258,48 +429,107 @@ def _public_item(row, *, now_ms):
     }
 
 
+def _refresh_question_before_send(db, row, stamp):
+    """Recheck open state/attempt/revision immediately before leasing.
+
+    Returns True when the row may be leased.  A stale question is suppressed;
+    a reopened question is re-armed at its new revision.
+    """
+    question = _question_row(db, row["dispatch_id"], row["question_id"])
+    attempt = row["attempt_id"] or ""
+    if (question is None or question["state"] != "open"
+            or (question["attempt_id"] or "") != attempt
+            or (question["job_attempt"] or "") != attempt):
+        suppress_question_in_transaction(db, row["dispatch_id"], row["question_id"],
+                                         reason="question_closed")
+        return False
+    revision = int(question["revision"] or 0)
+    current = int(row["revision"] or 0)
+    if revision < current:
+        suppress_question_in_transaction(db, row["dispatch_id"], row["question_id"],
+                                         reason="question_revision_stale")
+        return False
+    if revision > current:
+        binding = db.execute("""SELECT conversation_id FROM dsh_followup_bindings
+            WHERE dispatch_id=?""", (row["dispatch_id"],)).fetchone()
+        conversation = binding["conversation_id"] if binding is not None else row["conversation_id"]
+        payload = _question_event_payload(question, conversation)
+        db.execute("""UPDATE dsh_followup_notifications
+            SET revision=?,payload=?,state='pending',available_ms=?,
+                leased_ms=NULL,lease_until_ms=NULL,lease_token=NULL,delivered_ms=NULL,
+                delivery_attempts=0,last_error=NULL
+            WHERE notification_id=?""", (revision, payload, stamp, row["notification_id"]))
+    return True
+
+
 def _claim_in_transaction(db, *, host_instance, profile_scope, ledger_id,
-                          active_session_id, limit, lease_ms, now_ms):
+                          active_session_id, limit, lease_ms, now_ms, kinds=None):
     _record_host(db, host_instance=host_instance, profile_scope=profile_scope,
                  ledger_id=ledger_id, active_session_id=active_session_id, now_ms=now_ms)
     stamp = _now(now_ms)
     lease_ms = max(1_000, min(int(lease_ms), MAX_LEASE_MS))
-    rows = db.execute("""SELECT * FROM dsh_followup_notifications
-        WHERE (state='pending' AND available_ms<=?)
-           OR (state='leased' AND lease_until_ms<=?)
-        ORDER BY created_ms, notification_id LIMIT ?""",
-        (stamp, stamp, max(1, min(int(limit), 20)))).fetchall()
+    # An older host sends no ``kinds`` and only understands terminal receipts;
+    # question delivery requires the host to opt in explicitly.
+    wanted = [kind for kind in (kinds or ("terminal",)) if kind in KINDS]
+    if not wanted:
+        return {"items": [], "lease_until_ms": stamp + lease_ms, "poll_after_ms": 2_000}
+    limit = max(1, min(int(limit), 20))
+    placeholders = ",".join("?" for _ in wanted)
     items = []
-    for row in rows:
-        token = uuid.uuid4().hex
-        changed = db.execute("""UPDATE dsh_followup_notifications
-            SET state='leased', leased_ms=?, lease_until_ms=?, lease_token=?,
-                delivery_attempts=delivery_attempts+1
-            WHERE notification_id=?
+    seen = set()
+    while len(items) < limit:
+        rows = db.execute(f"""SELECT * FROM dsh_followup_notifications
+            WHERE kind IN ({placeholders})
               AND ((state='pending' AND available_ms<=?)
-                   OR (state='leased' AND lease_until_ms<=?))""",
-            (stamp, stamp + lease_ms, token, row["notification_id"], stamp, stamp))
-        if changed.rowcount:
-            current = db.execute("SELECT * FROM dsh_followup_notifications WHERE notification_id=?",
-                                 (row["notification_id"],)).fetchone()
-            items.append(_public_item(current, now_ms=stamp))
+                   OR (state='leased' AND lease_until_ms<=?))
+            ORDER BY CASE kind WHEN 'question' THEN 0 ELSE 1 END,
+                     created_ms, notification_id LIMIT ?""",
+            (*wanted, stamp, stamp, max(1, (limit - len(items)) * 2))).fetchall()
+        progressed = False
+        for row in rows:
+            if row["notification_id"] in seen:
+                continue
+            seen.add(row["notification_id"])
+            progressed = True
+            if row["kind"] == "question" and not _refresh_question_before_send(db, row, stamp):
+                continue
+            token = uuid.uuid4().hex
+            changed = db.execute("""UPDATE dsh_followup_notifications
+                SET state='leased', leased_ms=?, lease_until_ms=?, lease_token=?,
+                    delivery_attempts=delivery_attempts+1
+                WHERE notification_id=?
+                  AND ((state='pending' AND available_ms<=?)
+                       OR (state='leased' AND lease_until_ms<=?))""",
+                (stamp, stamp + lease_ms, token, row["notification_id"], stamp, stamp))
+            if changed.rowcount:
+                current = db.execute(
+                    "SELECT * FROM dsh_followup_notifications WHERE notification_id=?",
+                    (row["notification_id"],)).fetchone()
+                items.append(_public_item(current, now_ms=stamp))
+                if len(items) >= limit:
+                    break
+        if not progressed:
+            break
     return {"items": items, "lease_until_ms": stamp + lease_ms,
             "poll_after_ms": 2_000}
 
 
 def claim(*, host_instance, profile_scope="", ledger_id="", active_session_id="",
-          limit=5, lease_ms=DEFAULT_LEASE_MS, now_ms=None, db=None):
+          limit=5, lease_ms=DEFAULT_LEASE_MS, now_ms=None, db=None, kinds=None):
     if not routing.is_identity(host_instance or ""):
         raise ValueError("invalid host instance")
     if active_session_id and not routing.is_identity(active_session_id):
         raise ValueError("invalid active session")
+    if kinds is not None:
+        if not isinstance(kinds, (list, tuple)) or not kinds or any(k not in KINDS for k in kinds):
+            raise ValueError("invalid notification kinds")
     with (nullcontext(db) if db is not None else routing.connection(True)) as conn:
         if conn is None:
             return {"items": [], "poll_after_ms": 2_000}
         return _claim_in_transaction(conn, host_instance=host_instance,
                                      profile_scope=profile_scope, ledger_id=ledger_id,
                                      active_session_id=active_session_id, limit=limit,
-                                     lease_ms=lease_ms, now_ms=now_ms)
+                                     lease_ms=lease_ms, now_ms=now_ms, kinds=kinds)
 
 
 def _settle(db, items, *, delivered, reason="", undeliverable=False, now_ms=None):
@@ -317,9 +547,9 @@ def _settle(db, items, *, delivered, reason="", undeliverable=False, now_ms=None
         if row is None:
             results.append({"notification_id": notification, "state": "unknown"})
             continue
-        if row["state"] == "delivered":
-            # A committed ACK retried after a lost response is the same result.
-            results.append({"notification_id": notification, "state": "delivered"})
+        if row["state"] in ("delivered", "suppressed", "undeliverable"):
+            # A committed settlement retried after a lost response is the same result.
+            results.append({"notification_id": notification, "state": row["state"]})
             continue
         if row["state"] != "leased" or not token or row["lease_token"] != token:
             results.append({"notification_id": notification, "state": "retry"})

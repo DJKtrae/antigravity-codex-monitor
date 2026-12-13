@@ -256,6 +256,156 @@ class DshPluginTests(unittest.TestCase):
                              {skipped: 'unavailable'});
         """)
 
+    def test_followup_consumer_merges_questions_batches_and_rate_limits(self):
+        self.run_node("""
+            import assert from 'node:assert/strict';
+            import { mkdtempSync } from 'node:fs';
+            import { tmpdir } from 'node:os';
+            import { join } from 'node:path';
+            import { consumeDshFollowups, followupMessage } from './dsh-plugin/index.js';
+
+            const directory = mkdtempSync(join(tmpdir(), 'monitor-merge-'));
+            const messages = [];
+            const ctx = {agents: {get(session) {
+                assert.equal(session, 'session-a');
+                return {followup(text) { messages.push(text); return Promise.resolve(); }};
+            }}};
+            const base = {port: 18424, credential: 'secret', hostInstance: 'host-1',
+                          profile: 'desktop', ledgerId: 'ledger-1',
+                          activeSessionId: 'session-a', directory, language: 'zh'};
+
+            function item(id, kind, dispatch, attempt, extra = {}) {
+                const revision = extra.revision || 1;
+                return {
+                    notification_id: id, message_id: id, dispatch_id: dispatch,
+                    conversation_id: 'session-a', host_session_id: 'session-a',
+                    kind, question_id: kind === 'question' ? 'q-' + id : '', revision,
+                    status: kind === 'question' ? 'question' : (extra.status || 'completed'),
+                    attempt_id: attempt, lease_token: 'lease-' + id,
+                    created_ms: extra.created_ms || 1,
+                    payload: kind === 'question'
+                        ? {kind: 'question', dispatch_id: dispatch, attempt_id: attempt,
+                           executor: 'claude', revision, title: extra.title || 'Scope'}
+                        : {kind: 'terminal', dispatch_id: dispatch, attempt_id: attempt,
+                           executor: 'claude', status: extra.status || 'completed'},
+                };
+            }
+
+            // A completion and a new question from one attempt share a line;
+            // questions sort ahead of terminal facts and all are acked once.
+            const merged = [
+                item('n1', 'terminal', 'd1', 'a1'),
+                item('n2', 'question', 'd2', 'b1', {created_ms: 2}),
+                item('n3', 'question', 'd1', 'a1', {created_ms: 3}),
+                item('n4', 'question', 'd3', 'c1', {created_ms: 4}),
+            ];
+            const acked = [];
+            let claimCount = 0;
+            const fetchImpl = async (url, request) => {
+                const body = JSON.parse(request.body);
+                if (url.endsWith('/claim')) {
+                    claimCount++;
+                    return {ok: true, status: 200, json: async () => ({items: merged})};
+                }
+                if (url.endsWith('/ack')) {
+                    acked.push(...body.items);
+                    return {ok: true, status: 200, json: async () => ({results: []})};
+                }
+                throw new Error('unexpected ' + url);
+            };
+            const first = await consumeDshFollowups(ctx, {...base, fetchImpl, now: () => 1000});
+            assert.equal(messages.length, 1);
+            assert.equal(claimCount, 1);
+            assert.equal(acked.length, 4);
+            assert.match(messages[0], /派单 d2 等待回答（Claude Code）：Scope/);
+            assert.match(messages[0], /派单 d1 本轮完成，等待回答（Claude Code）：Scope/);
+            assert.match(messages[0], /派单 d3 等待回答/);
+            assert.match(messages[0], /在 Monitor 打开问题，或在此对话回复并明确派单编号。/);
+            assert.ok(!messages[0].includes('\\n派单 d1 已完成'));
+            assert.deepEqual(first.delivered.sort(), ['n1', 'n2', 'n3', 'n4']);
+
+            // Five items per message; the overflow stays queued.
+            const six = Array.from({length: 6}, (_, index) =>
+                item('q' + index, 'question', 's' + index, 'a1', {created_ms: index}));
+            let thirdClaim = 0;
+            const queue = [
+                {items: six},
+                {items: [item('later', 'question', 'later', 'a1')]},
+                {items: [item('later2', 'question', 'later2', 'a1')]},
+            ];
+            const failures = [];
+            const fetchQueue = async (url, request) => {
+                const body = JSON.parse(request.body);
+                if (url.endsWith('/claim')) {
+                    thirdClaim++;
+                    return {ok: true, status: 200, json: async () => queue.shift() || {items: []}};
+                }
+                if (url.endsWith('/fail')) failures.push(body);
+                if (url.endsWith('/ack')) return {ok: true, status: 200, json: async () => ({results: []})};
+                return {ok: true, status: 200, json: async () => ({results: []})};
+            };
+            let clock = 2000;
+            const sessionBatchAt = new Map();
+            const limited = await consumeDshFollowups(ctx, {
+                ...base, fetchImpl: fetchQueue, now: () => clock, sessionBatchAt,
+            });
+            assert.equal(messages.length, 2);
+            assert.equal(messages[1].split('\\n').filter(line => line.includes('等待回答')).length, 5);
+            assert.ok(!messages[1].includes('派单 s5 '));
+            assert.equal(limited.deferred[0].reason, 'batch_limit');
+            assert.ok(failures.some(body => body.reason === 'batch_limit'));
+
+            // The same session cannot receive another batch within five seconds.
+            clock = 2500;
+            const throttled = await consumeDshFollowups(ctx, {
+                ...base, fetchImpl: fetchQueue, now: () => clock, sessionBatchAt,
+            });
+            assert.equal(messages.length, 2);
+            assert.equal(throttled.deferred[0].reason, 'rate_limited');
+            assert.ok(failures.some(body => body.reason === 'rate_limited'));
+
+            clock = 7000;
+            await consumeDshFollowups(ctx, {...base, fetchImpl: fetchQueue, now: () => clock, sessionBatchAt});
+            assert.equal(messages.length, 3);
+            assert.match(messages[2], /派单 later2 等待回答/);
+
+            // A question reopened at a higher revision is sent again; the old
+            // revision is only acknowledged.
+            const revisionDirectory = mkdtempSync(join(tmpdir(), 'monitor-revision-'));
+            const revisions = [
+                item('same', 'question', 'r1', 'a1', {revision: 1}),
+                item('same', 'question', 'r1', 'a1', {revision: 1}),
+                item('same', 'question', 'r1', 'a1', {revision: 2}),
+            ];
+            const revisionMessages = [];
+            const revisionCtx = {agents: {get() {
+                return {followup(text) { revisionMessages.push(text); return Promise.resolve(); }};
+            }}};
+            const revisionFetch = async (url, request) => {
+                if (url.endsWith('/claim')) {
+                    return {ok: true, status: 200, json: async () => ({items: [revisions.shift()]})};
+                }
+                return {ok: true, status: 200, json: async () => ({results: []})};
+            };
+            const revisionBatchAt = new Map();
+            for (const clock of [1000, 7000, 13000]) {
+                await consumeDshFollowups(revisionCtx, {...base, directory: revisionDirectory,
+                    fetchImpl: revisionFetch, now: () => clock, sessionBatchAt: revisionBatchAt});
+            }
+            assert.equal(revisionMessages.length, 2);
+            assert.match(revisionMessages[0], /等待回答/);
+            assert.match(revisionMessages[1], /等待回答/);
+
+            // Fixed templates: failed plus question, and control characters are
+            // stripped from the optional short title.
+            const failed = item('f1', 'terminal', 'd9', 'a9', {status: 'failed'});
+            const question = item('f2', 'question', 'd9', 'a9', {title: 'Scope\\n\\u0007 detail'});
+            assert.match(followupMessage([failed, question], 'zh'), /执行失败，仍有待答问题/);
+            const sanitized = followupMessage(question, 'zh');
+            assert.ok(!sanitized.includes('\\n') && !sanitized.includes('\\u0007'));
+            assert.match(sanitized, /Scope detail/);
+        """)
+
     def test_mcp_registration_resolves_python_profile_and_packaged_server(self):
         patch = (ROOT / "dsh-plugin" / "cordis.patch.yml").read_text("utf-8")
         registration = patch.split("    - id: mcp-codex-monitor\n", 1)[1]
@@ -879,6 +1029,24 @@ class DshFollowupQueueTests(unittest.TestCase):
         with routing.connection(True) as db:
             return dsh_followup.enqueue_terminal_in_transaction(db, dispatch_id, status, now_ms=now)
 
+    form = {"questions": [{
+        "id": "scope", "header": "检查范围", "question": "选择哪项？", "multi_select": True,
+        "allow_free_text": True, "options": [{"label": "甲", "description": "只读检查"}]}]}
+
+    def question(self, dispatch_id, question_id="q1", *, conversation="session-a",
+                 attempt="attempt-1", payload=None, **changes):
+        args = dict(attempt_id=attempt, kind="user_input", source="codex_rpc",
+                    source_event_key="event-" + question_id, reply_route="live_rpc",
+                    payload=self.form if payload is None else payload)
+        args.update(changes)
+        return routing.record_question(conversation, dispatch_id, question_id, **args)
+
+    def claim(self, **changes):
+        args = dict(host_instance="host-1", profile_scope="desktop",
+                    ledger_id=dsh_followup._scope_identity()[1], active_session_id="session-a")
+        args.update(changes)
+        return dsh_followup.claim(**args)
+
     def rows(self, query="SELECT * FROM dsh_followup_notifications ORDER BY created_ms,notification_id"):
         with routing.connection() as db:
             return db.execute(query).fetchall()
@@ -917,6 +1085,168 @@ class DshFollowupQueueTests(unittest.TestCase):
         self.assertTrue(self.bind("lost"))
         self.assertTrue(self.enqueue("lost", "aborted"))
         self.assertEqual([row["dispatch_id"] for row in self.rows()], ["lost"])
+
+    def test_question_notification_is_kind_scoped_deduplicated_and_title_only(self):
+        self.add_job("q")
+        self.assertTrue(self.bind("q"))
+        first = self.question("q")
+        duplicate = self.question("q")
+        self.assertEqual(first["question_id"], duplicate["question_id"])
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["kind"], row["question_id"], row["status"], row["revision"]),
+                         ("question", "q1", "question", 1))
+        payload = json.loads(row["payload"])
+        self.assertEqual((payload["kind"], payload["question_id"], payload["revision"]),
+                         ("question", "q1", 1))
+        self.assertEqual(payload["title"], "检查范围")
+        # The raw question body never enters the notification payload.
+        self.assertNotIn("选择哪项", json.dumps(payload, ensure_ascii=False))
+
+        # The host opts in per kind; terminal-only hosts leave questions queued.
+        stamp = routing.now_ms() + 1000
+        self.assertEqual(self.claim(kinds=["terminal"], now_ms=stamp)["items"], [])
+        # A host that predates kinds asks without the field: terminal only.
+        self.assertEqual(self.claim(now_ms=stamp)["items"], [])
+        item = self.claim(kinds=["question"], now_ms=stamp)["items"][0]
+        self.assertEqual((item["kind"], item["question_id"], item["status"], item["revision"]),
+                         ("question", "q1", "question", 1))
+        self.assertEqual(dsh_followup.acknowledge(
+            [{"notification_id": item["notification_id"], "lease_token": item["lease_token"]}],
+            now_ms=stamp + 1)["results"][0]["state"], "delivered")
+        self.assertEqual(self.claim(kinds=["question"], now_ms=stamp + 2)["items"], [])
+
+        # A dispatch without a DSH binding never produces a question notice.
+        self.add_job("unbound", conversation="other-chat")
+        self.question("unbound", conversation="other-chat")
+        self.assertEqual({row["dispatch_id"] for row in self.rows()}, {"q"})
+
+    def test_answered_question_is_suppressed_before_delivery(self):
+        self.add_job("q")
+        self.assertTrue(self.bind("q"))
+        self.question("q")
+        routing.submit_question_reply("session-a", "q", "q1", "reply-1",
+                                      {"scope": {"answers": ["甲"]}}, attempt_id="attempt-1")
+        row = self.rows()[0]
+        self.assertEqual(row["state"], "suppressed")
+        self.assertEqual(self.claim(kinds=["question"], now_ms=routing.now_ms() + 1000)["items"], [])
+
+    def test_reopened_question_at_higher_revision_is_delivered_again(self):
+        self.add_job("q")
+        self.assertTrue(self.bind("q"))
+        self.question("q")
+        stamp = routing.now_ms() + 1000
+        item = self.claim(kinds=["question"], now_ms=stamp)["items"][0]
+        dsh_followup.acknowledge([{"notification_id": item["notification_id"],
+                                   "lease_token": item["lease_token"]}], now_ms=stamp + 1)
+        with routing.connection(True) as db:
+            db.execute("UPDATE questions SET state='open', revision=revision+1 WHERE dispatch_id='q'")
+            self.assertTrue(dsh_followup.enqueue_question_in_transaction(db, "q", "q1", now_ms=stamp + 2))
+            # The same revision remains idempotent.
+            self.assertFalse(dsh_followup.enqueue_question_in_transaction(db, "q", "q1", now_ms=stamp + 3))
+        row = self.rows()[0]
+        self.assertEqual((row["state"], row["revision"]), ("pending", 2))
+        item = self.claim(kinds=["question"], now_ms=stamp + 4)["items"][0]
+        self.assertEqual(item["revision"], 2)
+        self.assertEqual(item["payload"]["revision"], 2)
+
+    def test_claim_rechecks_open_state_attempt_and_revision(self):
+        # A closed or taken-over question is suppressed instead of delivered.
+        self.add_job("closed")
+        self.assertTrue(self.bind("closed"))
+        self.question("closed", "q-closed", payload=self.form)
+        with routing.connection(True) as db:
+            db.execute("UPDATE questions SET state='closed', revision=revision+1 WHERE question_id='q-closed'")
+        stamp = routing.now_ms() + 1000
+        self.assertEqual(self.claim(kinds=["question"], now_ms=stamp)["items"], [])
+        closed = self.rows("SELECT * FROM dsh_followup_notifications WHERE dispatch_id='closed'")[0]
+        self.assertEqual(closed["state"], "suppressed")
+
+        # A still-open question whose revision advanced is re-armed for delivery.
+        self.add_job("changed")
+        self.assertTrue(self.bind("changed"))
+        self.question("changed", "q-changed")
+        with routing.connection(True) as db:
+            db.execute("UPDATE questions SET revision=revision+1 WHERE question_id='q-changed'")
+        item = self.claim(kinds=["question"], now_ms=stamp + 1)["items"][0]
+        self.assertEqual((item["dispatch_id"], item["revision"]), ("changed", 2))
+
+        # A stale attempt never notifies.
+        self.add_job("stale")
+        self.assertTrue(self.bind("stale"))
+        self.question("stale", "q-stale")
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET attempt_id='attempt-2' WHERE id='stale'")
+        self.assertEqual(self.claim(kinds=["question"], now_ms=stamp + 2)["items"], [])
+        stale = self.rows("SELECT * FROM dsh_followup_notifications WHERE dispatch_id='stale'")[0]
+        self.assertEqual(stale["state"], "suppressed")
+
+    def test_attempt_close_suppresses_pending_notice_but_keeps_open_text_question(self):
+        self.add_job("close")
+        self.assertTrue(self.bind("close"))
+        self.question("close")
+        routing.close_open_questions_for_attempt("close", "attempt-1", keep_text_for_continue=False)
+        self.assertEqual(self.rows("SELECT state FROM dsh_followup_notifications WHERE dispatch_id='close'")[0][0],
+                         "suppressed")
+        self.assertEqual(self.claim(kinds=["question"], now_ms=routing.now_ms() + 1000)["items"], [])
+
+        # A text question kept open at attempt end is still deliverable.
+        self.add_job("text")
+        self.assertTrue(self.bind("text"))
+        self.question("text", "q-text", kind="text_question", source="text",
+                      reply_route="continue_session",
+                      payload=[{"question": "继续只读检查还是停止？"}])
+        with routing.connection(True) as db:
+            dsh_followup.suppress_stale_for_attempt_in_transaction(db, "text", "attempt-1")
+        self.assertEqual(self.rows("SELECT state FROM dsh_followup_notifications WHERE dispatch_id='text'")[0][0],
+                         "pending")
+        item = self.claim(kinds=["question"], now_ms=routing.now_ms() + 1000)["items"][0]
+        self.assertEqual((item["dispatch_id"], item["payload"]["title"]),
+                         ("text", "继续只读检查还是停止？"))
+
+    def test_claim_orders_questions_first_and_respects_the_limit(self):
+        self.add_job("terminal")
+        self.assertTrue(self.bind("terminal"))
+        self.assertTrue(self.enqueue("terminal", "completed", now=1000))
+        self.add_job("question")
+        self.assertTrue(self.bind("question"))
+        self.question("question")
+        claimed = self.claim(kinds=["terminal", "question"], limit=5, now_ms=routing.now_ms() + 1000)
+        self.assertEqual([item["kind"] for item in claimed["items"]], ["question", "terminal"])
+        self.assertEqual(claimed["items"][0]["dispatch_id"], "question")
+
+    def test_v22_notification_rows_migrate_to_terminal_kind(self):
+        self.add_job("legacy")
+        with routing.connection(True) as db:
+            for index in ("dsh_followup_ready", "dsh_followup_dispatch", "dsh_followup_question"):
+                db.execute(f"DROP INDEX IF EXISTS {index}")
+            db.execute("DROP TABLE dsh_followup_notifications")
+            db.execute("""CREATE TABLE dsh_followup_notifications (
+                notification_id TEXT PRIMARY KEY,
+                dispatch_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                conversation_id TEXT NOT NULL, host_session_id TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('completed','failed','aborted')),
+                attempt_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL,
+                leased_ms INTEGER, lease_until_ms INTEGER, lease_token TEXT, delivered_ms INTEGER,
+                delivery_attempts INTEGER NOT NULL DEFAULT 0, available_ms INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(state IN ('pending','leased','delivered','undeliverable')),
+                last_error TEXT, payload TEXT NOT NULL,
+                UNIQUE(dispatch_id, attempt_id, status))""")
+            db.execute("""INSERT INTO dsh_followup_notifications
+                (notification_id,dispatch_id,conversation_id,host_session_id,status,attempt_id,
+                 created_ms,available_ms,payload)
+                VALUES ('old','legacy','session-a','session-a','completed','attempt-1',1000,1000,'{}')""")
+            db.execute("PRAGMA user_version=22")
+            # The next write connection performs the additive P5b migration.
+        with routing.connection(True) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], routing.SCHEMA_VERSION)
+            row = db.execute("""SELECT kind,question_id,revision,status,state
+                FROM dsh_followup_notifications WHERE notification_id='old'""").fetchone()
+        self.assertEqual(tuple(row), ("terminal", "", 0, "completed", "pending"))
+        item = self.claim(kinds=["terminal"], now_ms=2000)["items"][0]
+        self.assertEqual((item["dispatch_id"], item["kind"]), ("legacy", "terminal"))
 
     def test_claim_lease_ack_and_backoff(self):
         self.add_job("one")

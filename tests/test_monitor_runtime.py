@@ -100,7 +100,7 @@ class MonitorRuntimeTests(unittest.TestCase):
                 "data_root": str(self.home / "codex"),
                 "port": port, "pid": result["pid"], "instance_id": payload["instance_id"],
                 "ledger_id": payload["ledger_id"], "profile": os.environ.get("DSH_PROFILE", ""),
-                "supports_write": True,
+                "supports_write": True, "supported_kinds": ["terminal", "question"],
             })
             self.assertRegex(payload["instance_id"], r"^[0-9a-f]{32}$")
             self.assertTrue(payload["ledger_id"])

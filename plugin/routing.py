@@ -31,7 +31,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh", "claude", "agy")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _UNSET = object()
 
@@ -482,6 +482,12 @@ def _ensure_schema(db):
         import dsh_followup
         dsh_followup.install_schema(db)
         db.execute("PRAGMA user_version=22")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 23:
+        # P5b adds question notices. Existing terminal rows keep their meaning;
+        # the table is rebuilt in place so the UNIQUE key can include kind.
+        import dsh_followup
+        dsh_followup.migrate_schema(db)
+        db.execute("PRAGMA user_version=23")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
@@ -1419,6 +1425,10 @@ def _record_question(db, conversation, dispatch_id, question_id, *, attempt_id, 
     _touch_interaction(db, dispatch_id)
     if job["status"] in ("completed", "aborted", "failed"):
         _close_open_questions(db, job, True)
+    # P5b: a still-open question in the current attempt of a bound DSH dispatch
+    # is a durable notification fact, committed with the question itself.
+    import dsh_followup
+    dsh_followup.enqueue_question_in_transaction(db, dispatch_id, qid)
     return _public_question(db.execute("SELECT * FROM questions WHERE dispatch_id=? AND question_id=?",
                                        (dispatch_id, qid)).fetchone())
 
@@ -1466,6 +1476,7 @@ def _get_reply(db, rid):
 
 
 def _continue_reply(db, reply):
+    import dsh_followup
     child = "reply-" + uuid.uuid5(uuid.NAMESPACE_URL, "antigravity-monitor/reply/" + reply["reply_id"]).hex
     parent = reply["dispatch_id"]
     job = _question_job(db, reply["conversation_id"], parent, reply["attempt_id"])
@@ -1483,6 +1494,8 @@ def _continue_reply(db, reply):
             db.execute("INSERT OR REPLACE INTO queued_answers VALUES (?,?)", (reply["reply_id"], head["id"]))
             db.execute("UPDATE questions SET state='answering',revision=revision+1 WHERE dispatch_id=? AND question_id=?",
                        (parent, reply["question_id"]))
+            dsh_followup.suppress_question_in_transaction(db, parent, reply["question_id"],
+                                                          reason="answer_in_flight")
             _touch_interaction(db, parent)
             return
         parent = head["id"]
@@ -1493,6 +1506,8 @@ def _continue_reply(db, reply):
                (child, stamp, reply["reply_id"]))
     db.execute("""UPDATE questions SET state='continued',resolved_ms=?,revision=revision+1
                   WHERE dispatch_id=? AND question_id=?""", (stamp, reply["dispatch_id"], reply["question_id"]))
+    dsh_followup.suppress_question_in_transaction(db, reply["dispatch_id"], reply["question_id"],
+                                                  reason="answer_in_flight")
     _touch_interaction(db, reply["dispatch_id"])
 
 
@@ -1550,6 +1565,11 @@ def submit_question_reply(conversation, dispatch_id, question_id, reply_id, answ
             _continue_reply(db, _get_reply(db, reply_id))
         db.execute("""UPDATE question_notifications SET state='dismissed'
                       WHERE conversation_id=? AND dispatch_id=? AND question_id=? AND state='pending'""", key)
+        # An answer, including one that is still being delivered, suppresses a
+        # notice that has not reached the chat yet.
+        import dsh_followup
+        dsh_followup.suppress_question_in_transaction(db, dispatch_id, question_id,
+                                                      reason="answered")
         return _reply_receipt(_get_reply(db, reply_id))
 
 
@@ -1592,6 +1612,9 @@ def resolve_native_question(dispatch_id, attempt_id, question_id, reason):
                 (reason, now_ms(), *key))
             db.execute("""UPDATE question_notifications SET state='dismissed' WHERE dispatch_id=? AND question_id=?
                 AND state='pending'""", (dispatch_id, question_id))
+            import dsh_followup
+            dsh_followup.suppress_question_in_transaction(db, dispatch_id, question_id,
+                                                          reason="question_withdrawn")
             _touch_interaction(db, dispatch_id)
 
 
@@ -1607,6 +1630,9 @@ def mark_reply_delivered(reply_id, *, delivery_note=""):
                       WHERE reply_id=?""", (stamp, stamp, delivery_note, reply_id))
         db.execute("""UPDATE questions SET state='delivered',resolved_ms=?,revision=revision+1
                       WHERE dispatch_id=? AND question_id=?""", (stamp, reply["dispatch_id"], reply["question_id"]))
+        import dsh_followup
+        dsh_followup.suppress_question_in_transaction(db, reply["dispatch_id"], reply["question_id"],
+                                                      reason="answered")
         _touch_interaction(db, reply["dispatch_id"])
         return _reply_receipt(_get_reply(db, reply_id))
 
@@ -1626,6 +1652,7 @@ def mark_reply_fallback_continue(reply_id):
 
 
 def _close_open_questions(db, job, keep_text_for_continue):
+    import dsh_followup
     trace = json.loads(job["trace"])
     sid = continuation_session(job["executor"], trace, job["native_session_id"])
     workdir = trace.get("workdir")
@@ -1643,6 +1670,7 @@ def _close_open_questions(db, job, keep_text_for_continue):
             db.execute("UPDATE questions SET state=?,resolved_ms=?,revision=revision+1 WHERE dispatch_id=? AND question_id=?",
                        (state, now_ms(), *key))
             db.execute("UPDATE question_notifications SET state='dismissed' WHERE dispatch_id=? AND question_id=? AND state='pending'", key)
+            dsh_followup.suppress_question_in_transaction(db, *key, reason="question_closed")
         _touch_interaction(db, job["id"])
 
 
@@ -1652,10 +1680,12 @@ def update_forwarded_answer(db, job, *, delivered=False):
         return
     stamp = now_ms()
     parent, qid = forwarded["dispatch_id"], forwarded["question_id"]
+    import dsh_followup
     if delivered:
         db.execute("""UPDATE question_replies SET state='delivered',delivered_ms=?,updated_ms=?
                       WHERE reply_id=?""", (stamp, stamp, forwarded["reply_id"]))
         db.execute("UPDATE questions SET state='delivered',revision=revision+1 WHERE dispatch_id=? AND question_id=?", (parent, qid))
+        dsh_followup.suppress_question_in_transaction(db, parent, qid, reason="answered")
     else:
         attempted = bool(json.loads(job["trace"]).get("sending_prompt"))
         state = "uncertain" if attempted else "failed"
@@ -1665,6 +1695,8 @@ def update_forwarded_answer(db, job, *, delivered=False):
         if not attempted:
             db.execute("UPDATE questions SET state='open',resolved_ms=NULL,revision=revision+1 WHERE dispatch_id=? AND question_id=?", (parent, qid))
             db.execute("UPDATE question_notifications SET state='pending',notified_ms=NULL WHERE dispatch_id=? AND question_id=?", (parent, qid))
+            # A legitimate reopen at a higher revision is a new notification fact.
+            dsh_followup.enqueue_question_in_transaction(db, parent, qid)
     _touch_interaction(db, parent)
 
 
@@ -1705,6 +1737,8 @@ def finish_question_attempt(db, dispatch_id, attempt_id):
             db.execute("UPDATE questions SET state='open',resolved_ms=NULL,revision=revision+1 WHERE dispatch_id=? AND question_id=?",
                        (reply["dispatch_id"], reply["question_id"]))
             db.execute("UPDATE question_notifications SET state='pending' WHERE dispatch_id=? AND question_id=?", (reply["dispatch_id"], reply["question_id"]))
+            import dsh_followup
+            dsh_followup.enqueue_question_in_transaction(db, reply["dispatch_id"], reply["question_id"])
             _touch_interaction(db, reply["dispatch_id"])
         db.execute("RELEASE forward_answer")
     # An accepted answer has never left the database. A claimed answer may already be on the wire.
@@ -1763,6 +1797,10 @@ def finish_question_attempt(db, dispatch_id, attempt_id):
                 db.execute("UPDATE dispatch_steers SET state='failed',error_message=?,updated_ms=? WHERE steer_id=?",
                            (msg, now_ms(), steer["steer_id"]))
                 _touch_interaction(db, dispatch_id)
+    # Attempt end: questions that were closed, expired or taken over must not
+    # wake the chat later.  Still-open continuable text questions stay queued.
+    import dsh_followup
+    dsh_followup.suppress_stale_for_attempt_in_transaction(db, dispatch_id, attempt_id)
 
 
 def _steer_receipt(row, *, replayed=False):

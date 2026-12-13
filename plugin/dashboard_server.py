@@ -2858,11 +2858,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 active = data.get("active_session_id", "")
                 if active and not routing.is_identity(active):
                     raise ValueError("invalid active session")
+                kinds = data.get("kinds")
+                if kinds is not None:
+                    if (not isinstance(kinds, list) or not kinds
+                            or any(kind not in dsh_followup.KINDS for kind in kinds)):
+                        raise ValueError("invalid kinds")
+                    kinds = list(dict.fromkeys(kinds))
                 result = dsh_followup.claim(
                     host_instance=host_instance, profile_scope=profile,
                     ledger_id=requested_ledger or panel_auth.ledger_id(),
                     active_session_id=active,
-                    limit=limit, lease_ms=lease)
+                    limit=limit, lease_ms=lease, kinds=kinds)
             else:
                 raw_items = data.get("items")
                 if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 20:
@@ -2907,6 +2913,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "ledger_id": panel_auth.ledger_id(),
             "profile": panel_auth.profile_id(),
             "supports_write": SUPPORTS_WRITE,
+            "supported_kinds": list(dsh_followup.KINDS),
         }
         log_status = diagnostics_log_status()
         if log_status["degraded"]:
@@ -3054,6 +3061,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "conversation_id": selected or "",
                             "capabilities": state_capabilities(selected or ""),
                             "supports_write": SUPPORTS_WRITE,
+                            "supported_kinds": list(dsh_followup.KINDS),
                             "auth": {"required": True, "supported": SUPPORTS_WRITE},
                             "sandbox": sandbox, "write_sandbox": sandbox["write"]}
                 else:
@@ -3078,7 +3086,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     data.update(language=language, changed=True, fingerprint=fp, history_query=query,
                                 conversation_id=selected or "", history_scope=history_scope,
                                 supports_history_scope=True, capabilities=state_capabilities(selected or ""),
-                                supports_write=SUPPORTS_WRITE,
+                                supports_write=SUPPORTS_WRITE, supported_kinds=list(dsh_followup.KINDS),
                                 auth={"required": True, "supported": SUPPORTS_WRITE},
                                 agy_quota=agy_snapshot)
                     if scope.host == "dsh":
