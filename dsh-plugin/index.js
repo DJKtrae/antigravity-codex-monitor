@@ -8,7 +8,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 export const name = 'codex-monitor';
-export const inject = ['webServer'];
+// ``agents`` provides the per-session agent handle used for follow-up
+// delivery. Cordis raises when an uninjected service is read from ``ctx``, so
+// the plugin must declare it even though it is only used after a dispatch.
+export const inject = ['webServer', 'agents'];
 
 const server = fileURLToPath(new URL('./monitor/dashboard_server.py', import.meta.url));
 const launcher = fileURLToPath(new URL('./monitor/monitor_runtime.py', import.meta.url));
@@ -27,6 +30,35 @@ const scopeTtlMs = 120_000;
 const claimWindowMs = 10_000;
 const maxClaimsPerWindow = 12;
 const boundActions = ['language', 'dispatch', 'settings', 'compact', 'delete', 'projects', 'update'];
+
+
+function contextServiceType(ctx, name) {
+  try {
+    return typeof ctx?.[name];
+  } catch {
+    return 'requires_inject';
+  }
+}
+
+
+function serviceLookupType(ctx, name) {
+  try {
+    return typeof ctx?.get === 'function' ? typeof ctx.get(name) : 'no_get';
+  } catch {
+    return 'error';
+  }
+}
+
+
+function writeHostDiagnostics(directory, data) {
+  try {
+    mkdirSync(directory, {recursive: true});
+    writeFileSync(join(directory, 'host-diagnostics.json'),
+      JSON.stringify({updated_ms: Date.now(), ...data}, null, 2) + '\n');
+  } catch {
+    // Diagnostics are optional and must never break the host plugin.
+  }
+}
 
 export function runtimeDir(localAppData = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')) {
   return process.env.ANTIGRAVITY_MONITOR_RUNTIME_DIR || join(localAppData, 'CodexMonitor');
@@ -646,10 +678,19 @@ export async function consumeDshFollowups(ctx, {
 }
 
 export function startDshFollowup(ctx, config, stateOf, sessionOf) {
-  if (!followupSupported(ctx)) return {supported: false, dispose() {}};
+  const diagnosticDir = config.runtimeDir || runtimeDir();
+  if (!followupSupported(ctx)) {
+    writeHostDiagnostics(diagnosticDir, {
+      reason: 'unsupported',
+      agents_property: contextServiceType(ctx, 'agents'),
+      agents_service: serviceLookupType(ctx, 'agents'),
+    });
+    return {supported: false, dispose() {}};
+  }
   let stopped = false;
   let timer;
   let failures = 0;
+  let lastDiagnostic = '';
   const sessionBatchAt = new Map();
   const credential = typeof config.credential === 'function'
     ? config.credential : () => config.credential || '';
@@ -658,6 +699,12 @@ export function startDshFollowup(ctx, config, stateOf, sessionOf) {
   const directory = config.runtimeDir || runtimeDir();
   const hostInstance = config.hostInstance || randomUUID();
   const language = () => monitorLanguage(ctx, config);
+  const diagnose = data => {
+    const key = JSON.stringify(data);
+    if (key === lastDiagnostic) return;
+    lastDiagnostic = key;
+    writeHostDiagnostics(directory, data);
+  };
   const schedule = delay => {
     if (stopped) return;
     timer = setTimeout(run, Math.max(0, delay));
@@ -671,6 +718,8 @@ export function startDshFollowup(ctx, config, stateOf, sessionOf) {
       const port = typeof state.port === 'number' ? state.port : 0;
       const secret = credential();
       if (state.status !== 'ready' || !port || !secret) {
+        diagnose({reason: 'not_ready', status: state.status || '', port: !!port,
+          credential: !!secret, supported_kinds: state.supportedKinds || []});
         failures = 0;
         schedule(followupIdleMs);
         return;
@@ -689,9 +738,12 @@ export function startDshFollowup(ctx, config, stateOf, sessionOf) {
       result = {error: error?.message || 'followup_failed'};
     }
     if (result?.error) {
+      diagnose({reason: 'claim_error', error: result.error});
       failures++;
       schedule(Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5)));
     } else {
+      diagnose({reason: 'ok', claimed: Number(result?.claimed) || 0,
+        delivered: Array.isArray(result?.delivered) ? result.delivered.length : 0});
       failures = 0;
       schedule(followupIdleMs);
     }
@@ -1002,6 +1054,13 @@ export function apply(ctx, config = {}) {
       credential, profile: profileName, runtimeDir: directory, hostInstance,
       language: config.language,
     }, () => state, observeConversation);
+    writeHostDiagnostics(directory, {
+      reason: followup?.supported === true ? 'started' : 'unsupported',
+      agents_property: contextServiceType(ctx, 'agents'),
+      agents_service: serviceLookupType(ctx, 'agents'),
+      credential: credential() ? 'present' : 'missing',
+      profile: profileName(),
+    });
     monitor.retry();
     return () => {
       unregisterStatus();
