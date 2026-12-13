@@ -28,6 +28,9 @@ window.__ModuleLoader__.load({
       const writable = state.status === 'ready' && state.capabilities?.dispatch === true;
       const writableRef = useRef(writable);
       writableRef.current = writable;
+      // The host advertises that a finished dispatch is reported back to this
+      // chat. Without it the existing timer/status-tool receipt still applies.
+      const notify = ready && state.notifications === true;
       const params = new URLSearchParams({ lang: english ? 'en' : 'zh-CN' });
       if (!writable) params.set('readonly', '1');
       if (typeof location !== 'undefined' && location.origin) params.set('host_origin', location.origin);
@@ -185,6 +188,10 @@ window.__ModuleLoader__.load({
         ready && !writable && h('span', {
           style: { padding: '2px 6px', borderRadius: '6px', background: 'var(--dsw-alias-interactive-bg-hover, #8883)' },
         }, local('只读', 'Read-only')),
+        notify && h('span', {
+          title: local('派单完成后会把结果通知到这条对话', 'Finished dispatches are reported back to this chat'),
+          style: { padding: '2px 6px', borderRadius: '6px', background: 'var(--dsw-alias-interactive-bg-hover, #8883)' },
+        }, local('自动通知', 'Auto-notify')),
         h('button', {
           type: 'button', onClick: retry, disabled: retrying,
           style: {

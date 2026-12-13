@@ -15,6 +15,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 import dispatch_status
+import dsh_followup
 import event_followup
 from followup_hook import receipt_filename
 import model_catalog
@@ -806,16 +807,27 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
         context = _panel_context(conversation_id, cwd)
         if receipt:
             context["dispatch_receipt"] = receipt
+            host = monitor_context.resolve()["host"]
             with routing.connection() as db:
                 watched = event_followup.watched(db, receipt["dispatch_id"])
-            if receipt["status"] in ("pending", "running") or receipt.get("parent_dispatch_id") or followup_mode or watched:
-                context["followup_mode"] = "event" if watched else "timer"
+                dsh_channel = (host == "dsh" and followup_mode != "timer" and not watched
+                               and dsh_followup.bound(receipt["dispatch_id"], db=db)
+                               and dsh_followup.host_available(db=db))
+            if (receipt["status"] in ("pending", "running") or receipt.get("parent_dispatch_id")
+                    or followup_mode or watched or dsh_channel):
+                if dsh_channel:
+                    context.update(followup_mode="event", followup_channel="dsh_host",
+                                   followup_kinds=list(dsh_followup.TERMINAL))
+                else:
+                    context["followup_mode"] = "event" if watched else "timer"
+                    if host == "dsh":
+                        context["followup_channel"] = "timer"
                 # A DSH-hosted caller has no Antigravity conversation directory to
                 # read a receipt from. Point it at the status tool instead.
-                context["followup_host"] = monitor_context.resolve()["host"]
+                context["followup_host"] = host
                 if context["followup_host"] != "dsh":
                     context["followup_artifact"] = receipt_filename(receipt["dispatch_id"])
-                if not watched and followup_mode in ("auto", "event") and not receipt.get("replayed"):
+                if not watched and not dsh_channel and followup_mode in ("auto", "event") and not receipt.get("replayed"):
                     context["followup_fallback"] = "Monitor event sidecar or App conversation status unavailable."
         target = receipt["dispatch_id"] if receipt else focus_dispatch_id
         state = _compact_state(context=context, dispatch_id=target, conversation=conversation_id,
@@ -833,7 +845,10 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
     if receipt:
         message = _dispatch_message(receipt, state["route_executor"])
         if state.get("followup_mode") == "event":
-            message += " Monitor sidecar will notify this conversation. No timer or listener command is needed."
+            if state.get("followup_channel") == "dsh_host":
+                message += " " + localize("Monitor 会把派单结果通知到这条 DSH 对话。无需安排定时器。")
+            else:
+                message += " Monitor sidecar will notify this conversation. No timer or listener command is needed."
         elif "followup_artifact" in state:
             if state.get("followup_fallback"):
                 message += " " + state["followup_fallback"]

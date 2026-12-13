@@ -12,8 +12,10 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
+import dsh_followup
 import event_followup as events
 import followup_hook
+import monitor_context
 import routing
 
 
@@ -75,15 +77,61 @@ print(json.dumps({'response':payload}))
         with patch.dict(os.environ, DSH_PROFILE="desk", ANTIGRAVITY_MONITOR_HOST="dsh"):
             timer = events.switch(self.owner, "first", "timer")
             self.assertEqual(timer["followup_mode"], "timer")
+            self.assertEqual(timer["followup_channel"], "timer")
             self.assertNotIn("followup_artifact", timer)
             self.assertEqual(timer["followup_tool"], "get_dispatch_status")
             self.assertIn("get_dispatch_status", timer["followup_hint"])
             self.assertNotIn("followup_fallback", timer)
             fallback = events.switch(self.owner, "first", "event")
             self.assertEqual(fallback["followup_mode"], "timer")
+            self.assertEqual(fallback["followup_channel"], "timer")
             self.assertEqual(fallback["followup_fallback"],
                              "Monitor event sidecar or App conversation status unavailable.")
             self.assertNotIn("followup_artifact", fallback)
+            # Once the DSH host consumer is live, an auto/event selection uses
+            # the host channel; an explicit timer keeps the status-tool receipt.
+            with routing.connection(True) as db:
+                self.assertTrue(dsh_followup.bind_in_transaction(db, self.owner, "first"))
+            dsh_followup.claim(host_instance="event-host",
+                               profile_scope=monitor_context.current_scope().profile,
+                               ledger_id=dsh_followup._scope_identity()[1],
+                               active_session_id=self.owner)
+            hosted = events.switch(self.owner, "first", "auto")
+            self.assertEqual(hosted["followup_mode"], "event")
+            self.assertEqual(hosted["followup_channel"], "dsh_host")
+            self.assertEqual(hosted["followup_kinds"], list(dsh_followup.TERMINAL))
+            self.assertNotIn("followup_artifact", hosted)
+            explicit = events.switch(self.owner, "first", "timer")
+            self.assertEqual(explicit["followup_mode"], "timer")
+            self.assertEqual(explicit["followup_channel"], "timer")
+            self.assertNotIn("followup_artifact", explicit)
+            # The MCP receipt uses the same channel and never promises a timer.
+            import panel_auth
+            import server
+            runtime = self.root / "runtime"
+            with patch.dict(os.environ, ANTIGRAVITY_MONITOR_RUNTIME_DIR=str(runtime)):
+                panel_auth.write_trusted_scope({
+                    "version": 1, "host_instance": "receipt-host", "profile_id": "desk",
+                    "ledger_id": panel_auth.ledger_id(), "conversation_id": self.owner,
+                    "scope_generation": 1, "allowed_actions": sorted(panel_auth.BOUND_ACTIONS),
+                    "expires_at_ms": int(time.time() * 1000) + 60_000,
+                })
+                self.addCleanup(panel_auth.clear_trusted_scope, runtime / panel_auth.SCOPE_FILE)
+                with patch.object(server, "_panel_context", return_value={}), \
+                        patch.object(server, "_compact_state",
+                                     side_effect=lambda **options: {
+                                         "route_executor": None,
+                                         **(options.get("context") or {})}):
+                    receipt = lambda: {"dispatch_id": "first", "executor": "dsh",
+                                       "status": "running", "replayed": False}
+                    result = server._route_result(receipt, self.owner, followup_mode="auto")
+                    explicit = server._route_result(receipt, self.owner, followup_mode="timer")
+                state = result.structured_content
+                self.assertEqual(state["followup_channel"], "dsh_host")
+                self.assertIn("通知到这条 DSH 对话", result.content[0].text)
+                self.assertNotIn("get_dispatch_status", result.content[0].text)
+                self.assertEqual(explicit.structured_content["followup_mode"], "timer")
+                self.assertIn("get_dispatch_status", explicit.content[0].text)
         with patch.dict(os.environ, DSH_PROFILE="", ANTIGRAVITY_MONITOR_HOST="antigravity"):
             antigravity = events.switch(self.owner, "first", "timer")
         self.assertEqual(antigravity["followup_mode"], "timer")

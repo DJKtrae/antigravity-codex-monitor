@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import textwrap
@@ -16,6 +17,10 @@ from plugin import dsh_groups
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "plugin"))
+
+import dsh_followup
+import routing
 PACK_PATH = ROOT / "dsh-plugin" / "pack.py"
 PACK_SPEC = importlib.util.spec_from_file_location("dsh_pack", PACK_PATH)
 pack = importlib.util.module_from_spec(PACK_SPEC)
@@ -112,6 +117,7 @@ class DshPluginTests(unittest.TestCase):
                 [{status: 'ready', port: 18424}, true],
                 [{status: 'ready', port: 18424, capabilities: {dispatch: false}}, true],
                 [{status: 'ready', port: 18424, capabilities: {dispatch: true}}, false],
+                [{status: 'ready', port: 18424, capabilities: {dispatch: true}, notifications: true}, false],
             ]) {
                 let client;
                 let monitor;
@@ -138,6 +144,8 @@ class DshPluginTests(unittest.TestCase):
                 const frame = tree.children.find(node => node?.tag === 'iframe');
                 const badge = tree.children[0].children.some(node => node?.children?.includes('Read-only'));
                 assert.equal(badge, readonly === true);
+                const notify = tree.children[0].children.some(node => node?.children?.includes('Auto-notify'));
+                assert.equal(notify, state.notifications === true);
                 assert.equal(!!frame, readonly !== undefined);
                 if (frame) {
                     const url = new URL(frame.props.src);
@@ -146,6 +154,106 @@ class DshPluginTests(unittest.TestCase):
                     assert.equal(url.searchParams.get('readonly'), readonly ? '1' : null);
                 }
             }
+        """)
+
+    def test_followup_consumer_wakes_the_original_agent_once_and_degrades(self):
+        self.run_node("""
+            import assert from 'node:assert/strict';
+            import { mkdtempSync, readFileSync } from 'node:fs';
+            import { tmpdir } from 'node:os';
+            import { join } from 'node:path';
+            import { consumeDshFollowups, followupMessage, followupSupported,
+                     monitorLanguage } from './dsh-plugin/index.js';
+
+            const directory = mkdtempSync(join(tmpdir(), 'monitor-followup-'));
+            const messages = [];
+            const calls = [];
+            const item = {
+                notification_id: 'n1', message_id: 'n1', dispatch_id: 'd1',
+                conversation_id: 'session-a', host_session_id: 'session-a',
+                status: 'completed', attempt_id: 'a1', lease_token: 'lease-1',
+                payload: {dispatch_id: 'd1', status: 'completed', executor: 'claude'},
+            };
+            const deliverable = {
+                agents: {get(session) {
+                    assert.equal(session, 'session-a');
+                    return {followup(text) { messages.push(text); return Promise.resolve(); }};
+                }},
+            };
+            const options = {port: 18424, credential: 'secret', hostInstance: 'host-1',
+                             profile: 'desktop', ledgerId: 'ledger-1',
+                             activeSessionId: 'session-a', directory, language: 'en'};
+            let acks = 0;
+            let claims = 0;
+            const fetchImpl = async (url, request) => {
+                calls.push([url, request]);
+                const body = JSON.parse(request.body);
+                if (url.endsWith('/claim')) {
+                    claims++;
+                    assert.equal(request.headers.Authorization, 'Bearer secret');
+                    assert.equal(request.headers['X-Monitor-Action'], 'dsh_followup_claim');
+                    assert.equal(body.active_session_id, 'session-a');
+                    return {ok: true, status: 200, json: async () => ({items: [item]})};
+                }
+                if (url.endsWith('/ack')) {
+                    acks++;
+                    assert.equal(body.items[0].notification_id, 'n1');
+                    assert.equal(body.items[0].lease_token, 'lease-1');
+                    return {ok: true, status: 200, json: async () => ({results: []})};
+                }
+                throw new Error('unexpected ' + url);
+            };
+
+            assert.equal(followupSupported({}), false);
+            assert.equal(followupSupported(deliverable), true);
+            assert.equal(monitorLanguage({}, {language: 'en-US'}), 'en');
+            assert.match(followupMessage(item, 'zh'), /派单 d1 已完成（Claude Code）。在 Monitor 查看结果。/);
+            assert.match(followupMessage(item, 'en'), /Dispatch d1 completed \\(Claude Code\\)/);
+
+            const first = await consumeDshFollowups(deliverable, {...options, fetchImpl});
+            assert.deepEqual(first.delivered, ['n1']);
+            assert.equal(first.failed.length, 0);
+            assert.equal(messages.length, 1);
+            assert.match(messages[0], /Dispatch d1 completed/);
+            assert.equal(acks, 1);
+            assert.ok(readFileSync(join(directory, 'dsh-followup-delivered.json'), 'utf8').includes('n1'));
+
+            // The ACK response was lost: the same row is claimed again after the
+            // lease expires, but the host acknowledges without a second wake-up.
+            const second = await consumeDshFollowups(deliverable, {...options, fetchImpl});
+            assert.deepEqual(second.delivered, ['n1']);
+            assert.equal(messages.length, 1);
+            assert.equal(acks, 2);
+            assert.equal(claims, 2);
+
+            // A deleted or missing agent is marked undeliverable, not retried.
+            let fail;
+            const missing = {agents: {get() { return undefined; }}};
+            const missingFetch = async (url, request) => {
+                const body = JSON.parse(request.body);
+                if (url.endsWith('/claim')) return {ok: true, status: 200, json: async () => ({items: [
+                    {...item, notification_id: 'n2', lease_token: 'lease-2', host_session_id: 'gone'}]})};
+                fail = {url, body};
+                return {ok: true, status: 200, json: async () => ({results: []})};
+            };
+            const third = await consumeDshFollowups(missing, {...options, fetchImpl: missingFetch});
+            assert.equal(third.failed[0].reason, 'agent_missing');
+            assert.ok(fail.url.endsWith('/fail'));
+            assert.equal(fail.body.undeliverable, true);
+            assert.equal(fail.body.reason, 'agent_missing');
+            assert.equal(messages.length, 1);
+
+            // No host agent API: no claim is attempted, so timer receipts stay.
+            let unsupportedCalls = 0;
+            const unsupported = await consumeDshFollowups({}, {
+                ...options, fetchImpl: async () => { unsupportedCalls++; throw new Error('no'); },
+            });
+            assert.deepEqual(unsupported, {skipped: 'unsupported'});
+            assert.equal(unsupportedCalls, 0);
+
+            // A missing credential or host instance is a silent degradation.
+            assert.deepEqual(await consumeDshFollowups(deliverable, {...options, credential: '', fetchImpl}),
+                             {skipped: 'unavailable'});
         """)
 
     def test_mcp_registration_resolves_python_profile_and_packaged_server(self):
@@ -735,3 +843,213 @@ class DshPluginTests(unittest.TestCase):
         lowered = workflow.lower()
         for forbidden in ("dsh plugin add", "model download", "huggingface"):
             self.assertNotIn(forbidden, lowered)
+
+
+class DshFollowupQueueTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        env = patch.dict(os.environ, {
+            "HOME": str(self.root), "USERPROFILE": str(self.root),
+            "CODEX_HOME": str(self.root), "DSH_HOME": str(self.root / "dsh"),
+            "ANTIGRAVITY_MONITOR_RUNTIME_DIR": str(self.root / "runtime"),
+            "DSH_PROFILE": "desktop", "ANTIGRAVITY_MONITOR_HOST": "dsh",
+            "ANTIGRAVITY_MONITOR_DATA_MODE": "shared",
+            "ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY": "0",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        routing.migrate_existing_database()
+
+    def add_job(self, dispatch_id, *, conversation="session-a", attempt="attempt-1",
+                status="running", cancel_requested=0):
+        with routing.connection(True) as db:
+            db.execute("""INSERT INTO jobs
+                (id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,updated,
+                 attempt_id,cancel_requested)
+                VALUES (?,?,'test',?,'read-only','low','','dsh',?,1,1,1,?,?)""",
+                (dispatch_id, conversation, str(self.root), status, attempt, cancel_requested))
+
+    def bind(self, dispatch_id, conversation="session-a"):
+        with routing.connection(True) as db:
+            return dsh_followup.bind_in_transaction(db, conversation, dispatch_id)
+
+    def enqueue(self, dispatch_id, status, now=None):
+        with routing.connection(True) as db:
+            return dsh_followup.enqueue_terminal_in_transaction(db, dispatch_id, status, now_ms=now)
+
+    def rows(self, query="SELECT * FROM dsh_followup_notifications ORDER BY created_ms,notification_id"):
+        with routing.connection() as db:
+            return db.execute(query).fetchall()
+
+    def test_binding_and_terminal_enqueue_are_dsh_only_and_idempotent(self):
+        self.add_job("one")
+        self.assertTrue(self.bind("one"))
+        self.assertTrue(self.enqueue("one", "completed", now=1000))
+        # A second terminal write for the same attempt/status is a no-op.
+        self.assertFalse(self.enqueue("one", "completed", now=2000))
+        rows = self.rows()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["dispatch_id"], "one")
+        self.assertEqual(row["conversation_id"], "session-a")
+        self.assertEqual(row["host_session_id"], "session-a")
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual(row["attempt_id"], "attempt-1")
+        self.assertEqual(json.loads(row["payload"])["executor"], "dsh")
+        # Non-terminal facts never enqueue.
+        self.assertFalse(self.enqueue("one", "running"))
+
+        # A dispatch created outside a DSH host has no binding and no queue row.
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_HOST="antigravity",
+                        DSH_PROFILE="", ANTIGRAVITY_MONITOR_DATA_MODE="shared"):
+            self.add_job("two", conversation="chat-2")
+            self.assertFalse(self.bind("two", "chat-2"))
+            self.assertFalse(self.enqueue("two", "completed"))
+        self.assertEqual({row["dispatch_id"] for row in self.rows()}, {"one"})
+
+    def test_explicit_cancel_aborted_is_not_notified_but_crash_abort_is(self):
+        self.add_job("cancelled", cancel_requested=1)
+        self.assertTrue(self.bind("cancelled"))
+        self.assertFalse(self.enqueue("cancelled", "aborted"))
+        self.add_job("lost", cancel_requested=0)
+        self.assertTrue(self.bind("lost"))
+        self.assertTrue(self.enqueue("lost", "aborted"))
+        self.assertEqual([row["dispatch_id"] for row in self.rows()], ["lost"])
+
+    def test_claim_lease_ack_and_backoff(self):
+        self.add_job("one")
+        self.assertTrue(self.bind("one"))
+        self.assertTrue(self.enqueue("one", "completed", now=1000))
+        claimed = dsh_followup.claim(host_instance="host-1", profile_scope="desktop",
+                                     ledger_id="", active_session_id="session-a", now_ms=1000)
+        self.assertEqual(len(claimed["items"]), 1)
+        item = claimed["items"][0]
+        self.assertEqual(item["dispatch_id"], "one")
+        self.assertEqual(item["status"], "completed")
+        self.assertEqual(item["lease_until_ms"], 31000)
+        with routing.connection() as db:
+            self.assertEqual(tuple(db.execute(
+                "SELECT state,delivery_attempts FROM dsh_followup_notifications").fetchone()),
+                ("leased", 1))
+        # The same lease is not handed out twice.
+        self.assertEqual(dsh_followup.claim(host_instance="host-1", profile_scope="desktop",
+                                            now_ms=1000)["items"], [])
+        # A stale token cannot settle the row.
+        stale = dsh_followup.acknowledge([{"notification_id": item["notification_id"],
+                                           "lease_token": "wrong"}], now_ms=1001)
+        self.assertEqual(stale["results"][0]["state"], "retry")
+        acked = dsh_followup.acknowledge([{"notification_id": item["notification_id"],
+                                           "lease_token": item["lease_token"]}], now_ms=1002)
+        self.assertEqual(acked["results"][0]["state"], "delivered")
+        # A committed ACK retried after a lost response returns the same result.
+        again = dsh_followup.acknowledge([{"notification_id": item["notification_id"],
+                                           "lease_token": item["lease_token"]}], now_ms=1003)
+        self.assertEqual(again["results"][0]["state"], "delivered")
+        self.assertEqual(dsh_followup.claim(host_instance="host-1", profile_scope="desktop",
+                                            now_ms=1004)["items"], [])
+
+        self.add_job("two")
+        self.assertTrue(self.bind("two"))
+        self.assertTrue(self.enqueue("two", "failed", now=2000))
+        retry = dsh_followup.claim(host_instance="host-1", profile_scope="desktop", now_ms=2000)
+        burden = retry["items"][0]
+        deferred = dsh_followup.defer([{"notification_id": burden["notification_id"],
+                                        "lease_token": burden["lease_token"]}],
+                                      reason="transport", now_ms=2000)
+        self.assertEqual(deferred["results"][0]["state"], "pending")
+        self.assertEqual(deferred["results"][0]["available_ms"], 4000)
+        self.assertEqual(dsh_followup.claim(host_instance="host-1", profile_scope="desktop",
+                                            now_ms=3999)["items"], [])
+        retried = dsh_followup.claim(host_instance="host-1", profile_scope="desktop", now_ms=4000)
+        self.assertEqual(len(retried["items"]), 1)
+        self.assertEqual(retried["items"][0]["dispatch_id"], "two")
+        suppressed = dsh_followup.defer([{"notification_id": retried["items"][0]["notification_id"],
+                                          "lease_token": retried["items"][0]["lease_token"]}],
+                                        reason="agent_missing", undeliverable=True, now_ms=4001)
+        self.assertEqual(suppressed["results"][0]["state"], "undeliverable")
+        self.assertEqual(dsh_followup.claim(host_instance="host-1", profile_scope="desktop",
+                                            now_ms=500000)["items"], [])
+
+    def test_host_restart_does_not_replay_delivered_rows_and_leases_expire(self):
+        self.add_job("one")
+        self.assertTrue(self.bind("one"))
+        self.assertTrue(self.enqueue("one", "completed", now=1000))
+        claimed = dsh_followup.claim(host_instance="host-old", profile_scope="desktop",
+                                     lease_ms=5000, now_ms=1000)["items"][0]
+        # Host restarts with a new instance id; the delivered row is gone...
+        dsh_followup.acknowledge([{"notification_id": claimed["notification_id"],
+                                   "lease_token": claimed["lease_token"]}], now_ms=1001)
+        self.assertEqual(dsh_followup.claim(host_instance="host-new", profile_scope="desktop",
+                                            now_ms=1002)["items"], [])
+        # ...while an unacknowledged lease is retried after expiry, never duplicated.
+        self.add_job("two")
+        self.assertTrue(self.bind("two"))
+        self.assertTrue(self.enqueue("two", "completed", now=2000))
+        first = dsh_followup.claim(host_instance="host-old", profile_scope="desktop",
+                                   lease_ms=5000, now_ms=2000)["items"][0]
+        self.assertEqual(dsh_followup.claim(host_instance="host-new", profile_scope="desktop",
+                                            now_ms=6999)["items"], [])
+        second = dsh_followup.claim(host_instance="host-new", profile_scope="desktop",
+                                    lease_ms=5000, now_ms=7000)["items"][0]
+        self.assertEqual(first["notification_id"], second["notification_id"])
+        with routing.connection() as db:
+            self.assertEqual(tuple(db.execute("""SELECT state,delivery_attempts
+                FROM dsh_followup_notifications WHERE dispatch_id='two'""").fetchone()),
+                ("leased", 2))
+
+    def test_prepare_binds_the_originating_dsh_session_before_the_attempt(self):
+        with patch.object(routing, "executable", return_value=None):
+            receipt = routing.prepare("session-a", "prepared", "Inspect",
+                                      str(self.root), followup_mode="timer", defer_start=True)
+        self.assertEqual(receipt["dispatch_id"], "prepared")
+        with routing.connection() as db:
+            binding = db.execute("""SELECT conversation_id,host_session_id
+                FROM dsh_followup_bindings WHERE dispatch_id='prepared'""").fetchone()
+        self.assertEqual(tuple(binding), ("session-a", "session-a"))
+
+    def test_shared_daemon_binds_only_a_trusted_dsh_panel_scope(self):
+        import panel_auth
+        import time
+        runtime = self.root / "runtime"
+        trusted = runtime / panel_auth.SCOPE_FILE
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_HOST="antigravity",
+                        DSH_PROFILE="desktop", ANTIGRAVITY_MONITOR_DATA_MODE="shared"):
+            with patch.object(routing, "executable", return_value=None):
+                routing.prepare("session-a", "no-scope", "Inspect", str(self.root),
+                                followup_mode="timer", defer_start=True)
+            with routing.connection() as db:
+                self.assertIsNone(db.execute(
+                    "SELECT 1 FROM dsh_followup_bindings WHERE dispatch_id='no-scope'").fetchone())
+            panel_auth.write_trusted_scope({
+                "version": 1, "host_instance": "dsh-panel", "profile_id": "desktop",
+                "ledger_id": panel_auth.ledger_id(), "conversation_id": "session-a",
+                "scope_generation": 1, "allowed_actions": sorted(panel_auth.BOUND_ACTIONS),
+                "expires_at_ms": int(time.time() * 1000) + 60_000,
+            })
+            self.addCleanup(lambda: trusted.unlink(missing_ok=True))
+            with patch.object(routing, "executable", return_value=None):
+                routing.prepare("session-a", "dsh-panel", "Inspect", str(self.root),
+                                followup_mode="timer", defer_start=True)
+                routing.prepare("other-chat", "other-panel", "Inspect", str(self.root),
+                                followup_mode="timer", defer_start=True)
+            with routing.connection() as db:
+                bound = {row[0] for row in db.execute(
+                    "SELECT dispatch_id FROM dsh_followup_bindings")}
+        self.assertEqual(bound, {"dsh-panel"})
+
+    def test_live_host_presence_switches_projection_to_event(self):
+        self.add_job("one")
+        self.assertTrue(self.bind("one"))
+        self.assertFalse(dsh_followup.host_available(now_ms=1000))
+        dsh_followup.claim(host_instance="host-1", profile_scope="desktop",
+                           ledger_id=dsh_followup._scope_identity()[1],
+                           active_session_id="session-a", now_ms=1000)
+        self.assertTrue(dsh_followup.host_available(now_ms=2000))
+        self.assertFalse(dsh_followup.host_available(now_ms=1000 + dsh_followup.HOST_TTL_MS + 1))
+        with patch.object(routing, "now_ms", return_value=2000):
+            with routing.connection() as db:
+                mode = db.execute(f"""SELECT {routing.followup_mode_column(db)}
+                    FROM jobs WHERE id='one'""").fetchone()[0]
+        self.assertEqual(mode, "event")

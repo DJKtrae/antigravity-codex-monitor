@@ -180,9 +180,11 @@ def switch(conversation, dispatch, mode):
     routing.identity(conversation)
     routing.identity(dispatch)
     result = dict(dispatch_id=dispatch, followup_mode="timer")
-    if monitor_context.resolve()["host"] == "dsh":
+    dsh_host = monitor_context.resolve()["host"] == "dsh"
+    if dsh_host:
         # A DSH conversation has no Antigravity artifacts directory. Keep the
         # timer contract, but point at the status tool instead of a file.
+        result["followup_channel"] = "timer"
         result["followup_tool"] = "get_dispatch_status"
         result["followup_hint"] = "Use get_dispatch_status with the dispatch ID to check progress."
     else:
@@ -191,6 +193,12 @@ def switch(conversation, dispatch, mode):
         if not db.execute("SELECT 1 FROM jobs WHERE id=? AND conversation=?", (dispatch, conversation)).fetchone():
             raise ValueError("Dispatch not found in this conversation.")
         if mode in ("auto", "event"):
+            if dsh_host and not watched(db, dispatch):
+                import dsh_followup
+                if dsh_followup.bound(dispatch, db=db) and dsh_followup.host_available(db=db):
+                    result.update(followup_mode="event", followup_channel="dsh_host",
+                                  followup_kinds=list(dsh_followup.TERMINAL))
+                    return result
             if register_in_transaction(db, conversation, dispatch):
                 result["followup_mode"] = "event"
                 return result

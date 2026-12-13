@@ -31,7 +31,7 @@ ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh", "claude", "agy")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _UNSET = object()
 
@@ -476,6 +476,12 @@ def _ensure_schema(db):
             # keep their local resource_leases table.
             db.execute("ALTER TABLE jobs ADD COLUMN reservation_id TEXT")
         db.execute("PRAGMA user_version=21")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 22:
+        # Additive DSH-host follow-up queue. Older builds simply ignore the
+        # tables and keep their timer/App-sidecar receipts.
+        import dsh_followup
+        dsh_followup.install_schema(db)
+        db.execute("PRAGMA user_version=22")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
@@ -1336,6 +1342,9 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""",
         (conversation, actual_parent_id, reply, origin, effort, codex_speed, codex_model, dsh_model, dsh_allow_flag,
          dispatch_id, cwd, parent["mode"], session, stamp, stamp, int(origin == "agent")))
+    # A continuation inherits the verified target of its parent's conversation.
+    import dsh_followup
+    dsh_followup.bind_in_transaction(db, conversation, dispatch_id)
     # The insert trigger inherits the parent's event watch. A new child also needs a live receiver.
     import event_followup
     if event_followup.watched(db, dispatch_id) and not event_followup.available(db, conversation):
@@ -1984,6 +1993,9 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
                        (job_id, *spec, agy_model if agy_supplied else None, stamp, stamp, codex_speed))
             db.execute("INSERT INTO dispatch_inputs(id,speed,agy_model) VALUES (?,?,?)",
                        (job_id, codex_speed, agy_model if agy_supplied else None))
+            # The originating DSH chat is fixed before the attempt can finish.
+            import dsh_followup
+            dsh_followup.bind_in_transaction(db, conversation, job_id)
             if event_followup.requested_mode(followup_mode) in ("auto", "event"):
                 event_followup.register_in_transaction(db, conversation, job_id)
         if defer_start:
@@ -2541,6 +2553,10 @@ def reap_interrupted(conversation=""):
                 if updated.rowcount:
                     release_resources(db, row["id"], row["attempt_id"])
                     finish_question_attempt(db, row["id"], row["attempt_id"])
+                    # A lost worker is an aborted terminal fact. P5a reports it;
+                    # an explicit user cancellation is filtered out enqueue-side.
+                    import dsh_followup
+                    dsh_followup.enqueue_terminal_in_transaction(db, row["id"], "aborted")
                 if updated.rowcount and trace.get("event_store"):
                     db.execute("""UPDATE job_events SET event=json_set(event,'$.phase','interrupted')
                                   WHERE job_id=? AND json_extract(event,'$.phase')='waiting'""", (row["id"],))
@@ -2661,9 +2677,22 @@ def finish_turn(turn, ended_ms, format_time, *, ended_at=None):
 
 
 def followup_mode_column(db):
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='event_watches'").fetchone():
-        return "CASE WHEN EXISTS (SELECT 1 FROM event_watches WHERE dispatch=jobs.id) THEN 'event' ELSE 'timer' END AS followup_mode"
-    return "'timer' AS followup_mode"
+    tables = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+        "('event_watches','dsh_followup_bindings','dsh_followup_hosts')")}
+    cases = []
+    if "event_watches" in tables:
+        cases.append("EXISTS (SELECT 1 FROM event_watches WHERE dispatch=jobs.id)")
+    if "dsh_followup_bindings" in tables and "dsh_followup_hosts" in tables:
+        # A DSH-host dispatch is an event delivery only while a host consumer
+        # holds a fresh presence lease. Offline hosts keep the timer receipt.
+        cases.append(
+            "EXISTS (SELECT 1 FROM dsh_followup_bindings b WHERE b.dispatch_id=jobs.id) "
+            "AND EXISTS (SELECT 1 FROM dsh_followup_hosts h WHERE h.expires_ms>"
+            f"{now_ms()})")
+    if not cases:
+        return "'timer' AS followup_mode"
+    return f"CASE WHEN {' OR '.join(cases)} THEN 'event' ELSE 'timer' END AS followup_mode"
 
 
 def merge_sessions(sessions, limit, requested, repo_identity, format_time, conversation="", *, summary_only=False,

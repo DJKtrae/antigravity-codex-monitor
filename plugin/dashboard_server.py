@@ -9,6 +9,7 @@ import cli_updates
 import dispatch_workspace
 import dispatch_log
 import dsh_control
+import dsh_followup
 import dsh_groups
 import workspace_names
 import legacy_dispatch
@@ -75,8 +76,12 @@ _POST_ACTIONS = {
     "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update",
     "/api/panel/session": "panel_session", "/api/panel/revoke": "panel_revoke",
     "/api/runtime/handshake": "runtime_handshake",
+    "/internal/dsh-followup/v1/claim": "dsh_followup_claim",
+    "/internal/dsh-followup/v1/ack": "dsh_followup_ack",
+    "/internal/dsh-followup/v1/fail": "dsh_followup_fail",
 }
 PANEL_HOST_ACTIONS = frozenset({"panel_session", "panel_revoke"})
+FOLLOWUP_HOST_ACTIONS = frozenset({"dsh_followup_claim", "dsh_followup_ack", "dsh_followup_fail"})
 RUNTIME_HOST_ACTIONS = frozenset({"runtime_handshake"})
 SUPPORTS_WRITE = True
 _GET_ACTIONS = {
@@ -2556,6 +2561,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if action in PANEL_HOST_ACTIONS:
             self.handle_panel_host(action, request_id)
             return
+        if action in FOLLOWUP_HOST_ACTIONS:
+            self.handle_dsh_followup(action, request_id)
+            return
         if (self.headers.get("Origin") != "http://" + self.headers["Host"]
                 or self.headers.get("X-Monitor-Action") != action
                 or self.headers.get_content_type() != "application/json"):
@@ -2756,6 +2764,103 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "profile_id": record["profile_id"],
             "capabilities": panel_auth.capabilities_for(record["allowed_actions"]),
         })
+
+    def handle_dsh_followup(self, action, request_id):
+        """Host-only pull protocol for durable DSH terminal notifications.
+
+        The route is never reachable from a browser page: it requires the
+        per-user runtime credential, is served only on the loopback listener
+        and carries no panel ticket. A short lease makes claim retryable while
+        an ACK is idempotent.
+        """
+        if (self.headers.get("X-Monitor-Action") != action
+                or self.headers.get_content_type() != "application/json"):
+            self.update_json({"error": localize("无效的宿主请求"), "code": "forbidden"}, 403)
+            self.drain_rejected_request()
+            return
+        authorization = self.headers.get("Authorization", "")
+        token = (authorization[7:].strip() if authorization.startswith("Bearer ")
+                 else self.headers.get("X-Monitor-Host-Credential", ""))
+        if not panel_auth.credential_matches(token):
+            self.update_json({"error": localize("宿主凭据无效"), "code": "panel_auth_required"}, 403)
+            self.drain_rejected_request()
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = -1
+        if size <= 0 or size > 16384:
+            self.update_json({"error": localize("请求大小无效"), "code": "request_too_large"}, 413)
+            self.finish_rejected_upload(max(0, size))
+            return
+        try:
+            data = json.loads(self.rfile.read(size))
+        except (OSError, ValueError):
+            self.update_json({"error": localize("无效的请求"), "code": "invalid_request"}, 400)
+            return
+        if not isinstance(data, dict):
+            self.update_json({"error": localize("无效的请求"), "code": "invalid_request"}, 400)
+            return
+        host_instance = data.get("host_instance")
+        if not routing.is_identity(host_instance or ""):
+            self.update_json({"error": localize("无效的宿主实例"), "code": "invalid_request"}, 400)
+            return
+        profile = data.get("profile_id", "")
+        if profile != panel_auth.profile_id():
+            self.update_json({"error": localize("当前实例不支持该 profile"), "code": "unsupported_scope"}, 409)
+            return
+        requested_ledger = data.get("ledger_id", "")
+        if requested_ledger and requested_ledger != panel_auth.ledger_id():
+            self.update_json({"error": localize("当前实例不支持该账本"), "code": "unsupported_scope"}, 409)
+            return
+        try:
+            if action == "dsh_followup_claim":
+                limit = data.get("limit", 5)
+                lease = data.get("lease_ms", dsh_followup.DEFAULT_LEASE_MS)
+                if type(limit) is not int or not 1 <= limit <= 20:
+                    raise ValueError("invalid limit")
+                if type(lease) is not int or not 1_000 <= lease <= dsh_followup.MAX_LEASE_MS:
+                    raise ValueError("invalid lease")
+                active = data.get("active_session_id", "")
+                if active and not routing.is_identity(active):
+                    raise ValueError("invalid active session")
+                result = dsh_followup.claim(
+                    host_instance=host_instance, profile_scope=profile,
+                    ledger_id=requested_ledger or panel_auth.ledger_id(),
+                    active_session_id=active,
+                    limit=limit, lease_ms=lease)
+            else:
+                raw_items = data.get("items")
+                if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 20:
+                    raise ValueError("invalid items")
+                items = []
+                for item in raw_items:
+                    if not isinstance(item, dict):
+                        raise ValueError("invalid item")
+                    notification = item.get("notification_id")
+                    lease_token = item.get("lease_token")
+                    if (not isinstance(notification, str) or not notification
+                            or len(notification) > 128
+                            or not isinstance(lease_token, str) or not lease_token
+                            or len(lease_token) > 128):
+                        raise ValueError("invalid item")
+                    items.append({"notification_id": notification, "lease_token": lease_token})
+                if action == "dsh_followup_ack":
+                    result = dsh_followup.acknowledge(items)
+                else:
+                    reason = data.get("reason", "")
+                    if not isinstance(reason, str):
+                        raise ValueError("invalid reason")
+                    undeliverable = (bool(data.get("undeliverable"))
+                                     or reason in ("agent_missing", "session_archived"))
+                    result = dsh_followup.defer(items, reason=reason[:500],
+                                                undeliverable=undeliverable)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            _LOG.warning("request_failed action=%s category=%s request_id=%s",
+                         action, type(exc).__name__, request_id)
+            self.update_json({"error": str(exc), "code": "invalid_request"}, 400)
+            return
+        self.update_json(result)
 
     def _health_payload(self, scope):
         health = {

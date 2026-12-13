@@ -94,6 +94,13 @@ def save(job, trace, status="running", *, native_session=None):
                     kind="text_question", source="text", source_event_key="final-text",
                     reply_route="continue_session", payload=[candidate])
             routing.finish_question_attempt(db, job["id"], attempt)
+            # Persist the DSH-host notification in the same transaction as the
+            # terminal state. The helper is idempotent per attempt/status and
+            # ignores an explicit user cancellation.
+            import dsh_followup
+            final = db.execute("SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
+            if final is not None:
+                dsh_followup.enqueue_terminal_in_transaction(db, job["id"], final[0])
             if trace.get("can_queue_compaction"):
                 import manual_compaction
                 compact = manual_compaction.take_queued(db, job["id"], attempt, trace)

@@ -14,6 +14,9 @@ const server = fileURLToPath(new URL('./monitor/dashboard_server.py', import.met
 const launcher = fileURLToPath(new URL('./monitor/monitor_runtime.py', import.meta.url));
 const statePath = '/codex-monitor/status';
 const sessionPath = '/codex-monitor/panel-session';
+const followupBase = '/internal/dsh-followup/v1';
+const followupCacheFile = 'dsh-followup-delivered.json';
+const followupIdleMs = 2000;
 const backoff = [1, 2, 4, 8, 16, 30];
 const scopeTtlMs = 120_000;
 const claimWindowMs = 10_000;
@@ -287,6 +290,240 @@ export function hostConversation(ctx) {
   }
 }
 
+function agentService(ctx) {
+  // Cordis exposes an injected service on the context; a host that does not
+  // inject ``agents`` can still resolve it through ``get`` when available.
+  try {
+    if (ctx?.agents) return ctx.agents;
+    return typeof ctx?.get === 'function' ? ctx.get('agents') : null;
+  } catch {
+    return null;
+  }
+}
+
+export function followupSupported(ctx) {
+  return typeof agentService(ctx)?.get === 'function';
+}
+
+export function monitorLanguage(ctx, config = {}) {
+  const candidates = [];
+  try {
+    candidates.push(typeof config.language === 'function' ? config.language() : config.language);
+  } catch { /* A host language probe must never break delivery. */ }
+  for (const name of ['language', 'locale', 'i18n']) {
+    try {
+      let value = ctx?.get?.(name);
+      if (typeof value === 'function') value = value();
+      candidates.push(value?.current ?? value?.language ?? value);
+    } catch { /* Optional host services. */ }
+  }
+  candidates.push(process.env.DSH_LANG, process.env.LC_ALL, process.env.LANG);
+  const value = candidates.find(item => typeof item === 'string' && item.trim());
+  return String(value || '').toLowerCase().startsWith('en') ? 'en' : 'zh';
+}
+
+export function followupMessage(item, language = 'zh') {
+  const payload = item?.payload && typeof item.payload === 'object' ? item.payload : {};
+  const status = payload.status || item?.status || '';
+  const executor = {codex: 'Codex', dsh: 'DSH', claude: 'Claude Code', agy: 'Antigravity'}[payload.executor];
+  const dispatch = item?.dispatch_id || '';
+  const english = language === 'en';
+  const statusText = english
+    ? ({completed: 'completed', failed: 'failed', aborted: 'was aborted'}[status] || status)
+    : ({completed: '已完成', failed: '执行失败', aborted: '已中止'}[status] || status);
+  const hint = english
+    ? ({completed: 'View the result in Monitor.', failed: 'View the error details in Monitor.',
+        aborted: 'View the task details in Monitor.'}[status] || 'View the dispatch in Monitor.')
+    : ({completed: '在 Monitor 查看结果。', failed: '在 Monitor 查看错误详情。',
+        aborted: '在 Monitor 查看任务详情。'}[status] || '在 Monitor 查看这笔派单。');
+  const actor = executor ? (english ? ` (${executor})` : `（${executor}）`) : '';
+  return english
+    ? `Codex Monitor · Dispatch ${dispatch} ${statusText}${actor}. ${hint}`
+    : `Codex Monitor · 派单 ${dispatch} ${statusText}${actor}。${hint}`;
+}
+
+function followupCachePath(directory) {
+  return join(directory, followupCacheFile);
+}
+
+export function readFollowupCache(directory = runtimeDir()) {
+  try {
+    const data = JSON.parse(readFileSync(followupCachePath(directory), 'utf8').replace(/^\uFEFF/, ''));
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeFollowupCache(directory, records) {
+  try {
+    mkdirSync(directory, {recursive: true});
+    const target = followupCachePath(directory);
+    const temporary = target + '.tmp';
+    writeFileSync(temporary, JSON.stringify(records), {encoding: 'utf8', mode: 0o600});
+    renameSync(temporary, target);
+  } catch {
+    // Delivery still succeeds; a restart may resend at most once.
+  }
+}
+
+function rememberFollowup(directory, notification, state) {
+  const records = readFollowupCache(directory);
+  records[notification] = {state, at: Date.now()};
+  const keys = Object.keys(records);
+  if (keys.length > 500) {
+    keys.sort((one, two) => (records[one]?.at || 0) - (records[two]?.at || 0));
+    for (const key of keys.slice(0, keys.length - 500)) delete records[key];
+  }
+  writeFollowupCache(directory, records);
+}
+
+function forgetFollowup(directory, notification) {
+  const records = readFollowupCache(directory);
+  delete records[notification];
+  writeFollowupCache(directory, records);
+}
+
+async function followupRequest(fetchImpl, port, credential, action, payload) {
+  const response = await fetchImpl(`http://127.0.0.1:${port}${followupBase}/${action}`, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Monitor-Action': `dsh_followup_${action}`,
+      'Authorization': `Bearer ${credential}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+export async function consumeDshFollowups(ctx, {
+  port, credential = '', hostInstance = '', profile = '', ledgerId = '',
+  activeSessionId = '', directory = runtimeDir(), language = 'zh',
+  fetchImpl = fetch, limit = 5, leaseMs = 30000,
+} = {}) {
+  if (!port || !credential || !hostInstance) return {skipped: 'unavailable'};
+  // Without a host agent handle the timer receipt remains the only channel.
+  if (!followupSupported(ctx)) return {skipped: 'unsupported'};
+  const base = {host_instance: hostInstance, profile_id: profile, ledger_id: ledgerId};
+  let claimed;
+  try {
+    claimed = await followupRequest(fetchImpl, port, credential, 'claim', {
+      ...base, active_session_id: activeSessionId, limit, lease_ms: leaseMs,
+    });
+  } catch (error) {
+    return {error: error.message, claimed: 0, delivered: [], failed: []};
+  }
+  const items = Array.isArray(claimed?.items) ? claimed.items : [];
+  const delivered = [];
+  const failed = [];
+  for (const item of items) {
+    if (!item || typeof item.notification_id !== 'string' || typeof item.host_session_id !== 'string') {
+      continue;
+    }
+    const settle = async (kind, payload) => {
+      try {
+        await followupRequest(fetchImpl, port, credential, kind, {...base, ...payload});
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const cached = readFollowupCache(directory)[item.notification_id];
+    if (!cached) {
+      let agent;
+      try {
+        agent = agentService(ctx).get(item.host_session_id);
+      } catch {
+        agent = null;
+      }
+      const send = typeof agent?.followup === 'function' ? agent.followup.bind(agent)
+        : typeof agent?.agent?.followup === 'function' ? agent.agent.followup.bind(agent.agent) : null;
+      if (!send) {
+        // A deleted or archived chat cannot be woken. Suppress future claims
+        // instead of repeatedly retrying the same wake-up.
+        const settled = await settle('fail', {
+          items: [{notification_id: item.notification_id, lease_token: item.lease_token}],
+          reason: 'agent_missing', undeliverable: true,
+        });
+        failed.push({notification_id: item.notification_id, reason: 'agent_missing', settled});
+        continue;
+      }
+      // Record intent first: if the host dies after followup but before ACK,
+      // the restart acknowledges without waking the chat a second time.
+      rememberFollowup(directory, item.notification_id, 'sending');
+      try {
+        await send(followupMessage(item, language));
+      } catch (error) {
+        forgetFollowup(directory, item.notification_id);
+        const settled = await settle('fail', {
+          items: [{notification_id: item.notification_id, lease_token: item.lease_token}],
+          reason: 'followup_failed', undeliverable: false,
+        });
+        failed.push({notification_id: item.notification_id, reason: 'followup_failed', settled});
+        continue;
+      }
+      rememberFollowup(directory, item.notification_id, 'delivered');
+    }
+    const acked = await settle('ack', {
+      items: [{notification_id: item.notification_id, lease_token: item.lease_token}],
+    });
+    if (acked) delivered.push(item.notification_id);
+    else failed.push({notification_id: item.notification_id, reason: 'ack_pending', settled: false});
+  }
+  return {claimed: items.length, delivered, failed};
+}
+
+export function startDshFollowup(ctx, config, stateOf, sessionOf) {
+  if (!followupSupported(ctx)) return {supported: false, dispose() {}};
+  let stopped = false;
+  let timer;
+  let failures = 0;
+  const credential = typeof config.credential === 'function'
+    ? config.credential : () => config.credential || '';
+  const profile = typeof config.profile === 'function'
+    ? config.profile : () => config.profile?.name || process.env.DSH_PROFILE || 'desktop';
+  const directory = config.runtimeDir || runtimeDir();
+  const hostInstance = config.hostInstance || randomUUID();
+  const language = () => monitorLanguage(ctx, config);
+  const schedule = delay => {
+    if (stopped) return;
+    timer = setTimeout(run, Math.max(0, delay));
+    timer.unref?.();
+  };
+  const run = async () => {
+    if (stopped) return;
+    let result;
+    try {
+      const state = stateOf() || {};
+      const port = typeof state.port === 'number' ? state.port : 0;
+      const secret = credential();
+      if (state.status !== 'ready' || !port || !secret) {
+        failures = 0;
+        schedule(followupIdleMs);
+        return;
+      }
+      result = await consumeDshFollowups(ctx, {
+        port, credential: secret, hostInstance, profile: profile(),
+        ledgerId: typeof state.ledgerId === 'string' ? state.ledgerId : '',
+        activeSessionId: sessionOf(), directory, language: language(),
+      });
+    } catch (error) {
+      result = {error: error?.message || 'followup_failed'};
+    }
+    if (result?.error) {
+      failures++;
+      schedule(Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5)));
+    } else {
+      failures = 0;
+      schedule(followupIdleMs);
+    }
+  };
+  schedule(0);
+  return {supported: true, dispose() { stopped = true; if (timer) clearTimeout(timer); }};
+}
+
 function sameHostOrigin(request) {
   const origin = request.headers.origin;
   const host = request.headers.host;
@@ -408,13 +645,7 @@ export function apply(ctx, config = {}) {
       return conversation;
     }
 
-    function refreshScope() {
-      const previous = activeConversation;
-      const conversation = currentConversation();
-      if (conversation !== previous) {
-        // A chat switch invalidates grants bound to the previous conversation.
-        revokeNow();
-      }
+    function writeScope(conversation) {
       try {
         writeTrustedScope({
           version: 1,
@@ -429,6 +660,28 @@ export function apply(ctx, config = {}) {
       } catch {
         // An unwritable runtime directory leaves the stdio surface read-only.
       }
+    }
+
+    function refreshScope() {
+      const previous = activeConversation;
+      const conversation = currentConversation();
+      if (conversation !== previous) {
+        // A chat switch invalidates grants bound to the previous conversation.
+        revokeNow();
+      }
+      writeScope(conversation);
+    }
+
+    function observeConversation() {
+      // The follow-up poll runs while the host is alive. Pick up a chat switch
+      // quickly so MCP calls from the new chat stay in the trusted scope.
+      const previous = activeConversation;
+      const conversation = currentConversation();
+      if (conversation !== previous) {
+        revokeNow();
+        writeScope(conversation);
+      }
+      return conversation;
     }
 
     function revokeNow() {
@@ -446,6 +699,11 @@ export function apply(ctx, config = {}) {
       if (next.status === 'ready' && next.capabilities?.dispatch === true && !credential()) {
         // Without the host-held runtime credential no grant can be minted.
         next = { ...next, capabilities: { ...next.capabilities, dispatch: false } };
+      }
+      if (next.status === 'ready' && followupSupported(ctx) && credential()) {
+        // The pane can show the active delivery channel without exposing any
+        // dispatch or authorization detail.
+        next = { ...next, notifications: true };
       }
       state = next;
       const event = `data: ${JSON.stringify(state)}\n\n`;
@@ -564,10 +822,15 @@ export function apply(ctx, config = {}) {
       },
     });
 
+    const followup = startDshFollowup(ctx, {
+      credential, profile: profileName, runtimeDir: directory, hostInstance,
+      language: config.language,
+    }, () => state, observeConversation);
     monitor.retry();
     return () => {
       unregisterStatus();
       unregisterSession();
+      followup.dispose();
       monitor.dispose();
       if (scopeTimer) clearInterval(scopeTimer);
       clearTrustedScope(directory);

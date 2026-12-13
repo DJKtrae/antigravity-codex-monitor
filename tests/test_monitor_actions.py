@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
 import dashboard_server
 import dispatch_worker
 import dispatch_workspace
+import dsh_followup
 import model_catalog
 import monitor_actions
 import monitor_context
@@ -360,6 +361,74 @@ class MonitorActionTests(unittest.TestCase):
                 with patch.object(routing, "executable", return_value="dsh"):
                     status, result = call(settings, {"conversation_id": "room", "action": "executor", "executor": "dsh"})
                     self.assertEqual((status, result["state"]["route_executor"]), (200, "dsh"))
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+    def test_dsh_followup_host_pull_protocol_leases_and_acknowledges(self):
+        self.stack.enter_context(patch.object(dashboard_server.DashboardHandler, "log_message"))
+        with routing.connection(True) as db:
+            db.execute("""INSERT INTO jobs
+                (id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,updated,
+                 attempt_id,cancel_requested)
+                VALUES ('job-1','room','test',?,'read-only','low','','dsh','running',1,1,1,'attempt-1',0)""",
+                (str(self.home),))
+            self.assertTrue(dsh_followup.bind_in_transaction(db, "room", "job-1"))
+            self.assertTrue(dsh_followup.enqueue_terminal_in_transaction(db, "job-1", "completed"))
+        auth = dashboard_server.panel_auth
+        credential = auth.credential()
+        self.assertTrue(credential)
+        with dashboard_server.ThreadingHTTPServer(("127.0.0.1", 0), dashboard_server.DashboardHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                port = server.server_port
+                base = {"host_instance": "host-http", "profile_id": auth.profile_id(),
+                        "ledger_id": auth.ledger_id(), "active_session_id": "room"}
+                def post(path, data, extra=None):
+                    headers = {"Content-Type": "application/json",
+                               "X-Monitor-Action": "dsh_followup_" + path.rsplit("/", 1)[-1],
+                               "Authorization": "Bearer " + credential}
+                    conn = HTTPConnection("127.0.0.1", port, timeout=5)
+                    try:
+                        conn.request("POST", path, json.dumps(data), {**headers, **(extra or {})})
+                        response = conn.getresponse()
+                        return response.status, json.load(response)
+                    finally:
+                        conn.close()
+
+                claim = "/internal/dsh-followup/v1/claim"
+                self.assertEqual(post(claim, base, {"Authorization": "Bearer wrong"})[0], 403)
+                self.assertEqual(post(claim, base, {"X-Monitor-Action": "panel_session"})[0], 403)
+                self.assertEqual(post(claim, {**base, "profile_id": "other"})[0], 409)
+                self.assertEqual(post(claim, {**base, "ledger_id": "other"})[0], 409)
+                status, result = post(claim, base)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(result["items"]), 1)
+                item = result["items"][0]
+                self.assertEqual((item["dispatch_id"], item["status"], item["host_session_id"]),
+                                 ("job-1", "completed", "room"))
+                # Another claim cannot take an active lease.
+                self.assertEqual(post(claim, base)[1]["items"], [])
+
+                ack = "/internal/dsh-followup/v1/ack"
+                wrong = post(ack, {**base, "items": [{"notification_id": item["notification_id"],
+                                                       "lease_token": "wrong"}]})
+                self.assertEqual(wrong[0], 200)
+                self.assertEqual(wrong[1]["results"][0]["state"], "retry")
+                acked = post(ack, {**base, "items": [{"notification_id": item["notification_id"],
+                                                       "lease_token": item["lease_token"]}]})
+                self.assertEqual(acked[0], 200)
+                self.assertEqual(acked[1]["results"][0]["state"], "delivered")
+                # A retried ACK after a lost response returns the same result.
+                self.assertEqual(post(ack, {**base, "items": [
+                    {"notification_id": item["notification_id"], "lease_token": item["lease_token"]}]})[1]
+                    ["results"][0]["state"], "delivered")
+                self.assertEqual(post(claim, base)[1]["items"], [])
+                # A malformed or oversized batch never reaches the queue.
+                self.assertEqual(post(ack, {**base, "items": []})[0], 400)
+                self.assertEqual(post(ack, {**base, "items": [{"notification_id": "x"}]})[0], 400)
             finally:
                 server.shutdown()
                 thread.join()
