@@ -3113,6 +3113,49 @@ class DashboardHTTPServer(ThreadingHTTPServer):
                    getattr(_REQUEST_CONTEXT, "request_id", "-"))
 
 
+def workspace_in_use_targets():
+    """Checkouts referenced by tasks that are still running."""
+    targets = set()
+    with routing.connection() as db:
+        if db is None:
+            return targets
+        for row in db.execute("SELECT trace FROM jobs WHERE status='running'"):
+            try:
+                trace = json.loads(row["trace"] or "{}")
+            except ValueError:
+                continue
+            target = dispatch_workspace.plan_target(trace)
+            if target:
+                targets.add(target)
+    return targets
+
+
+def sweep_worktrees(dry_run=False):
+    try:
+        return dispatch_workspace.sweep_checkouts(in_use=workspace_in_use_targets(), dry_run=dry_run)
+    except OSError as exc:
+        _LOG.warning("worktree_sweep_failed category=%s", type(exc).__name__)
+        return {"removed": [], "skipped": [], "reclaimed_bytes": 0, "dry_run": bool(dry_run)}
+
+
+def start_worktree_sweeper(interval=24 * 3600):
+    """Sweep stale checkouts once at startup, then daily. Opt out with 0."""
+    if os.environ.get("ANTIGRAVITY_MONITOR_WORKTREE_SWEEP", "1") == "0":
+        return None
+
+    def loop():
+        while True:
+            summary = sweep_worktrees()
+            if summary.get("removed"):
+                _LOG.info("worktree_sweep removed=%s reclaimed_bytes=%s",
+                          len(summary["removed"]), summary.get("reclaimed_bytes", 0))
+            time.sleep(max(3600, interval))
+
+    thread = threading.Thread(target=loop, name="worktree-sweeper", daemon=True)
+    thread.start()
+    return thread
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int)
@@ -3132,6 +3175,7 @@ if __name__ == "__main__":
                 # Create the runtime credential before the host can probe a healthy
                 # daemon; the host reads it to authenticate its ticket claim.
                 panel_auth.credential()
+                start_worktree_sweeper()
                 _install_thread_exception_logging()
                 try:
                     if scope.policy["data_mode"] != "shared":

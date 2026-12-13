@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import time
 
 import routing
 
@@ -883,3 +884,190 @@ def working_directory(job, resume_directory=None, *, plan=None):
             lock.execute("INSERT OR REPLACE INTO submodule_layouts VALUES (?,?)", (str(target), json.dumps(layout)))
         lock.commit()
     return workdir
+
+
+def worktrees_root():
+    return scratch_root() / "worktrees"
+
+
+def plan_target(trace):
+    """The managed checkout a task ran in, if its trace recorded one."""
+    if not isinstance(trace, dict):
+        return None
+    record = trace.get("workspace_plan") or {}
+    target = record.get("target") if isinstance(record, dict) else None
+    if target:
+        try:
+            return physical_path(target)
+        except OSError:
+            return None
+    workdir = trace.get("workdir")
+    if not workdir:
+        return None
+    try:
+        path = physical_path(workdir)
+        root = physical_path(worktrees_root())
+    except OSError:
+        return None
+    if path == root or not path.is_relative_to(root):
+        return None
+    return root / path.relative_to(root).parts[0]
+
+
+def managed_checkout(target):
+    """Return the direct child of worktrees/ for a target, else None."""
+    try:
+        path = physical_path(target)
+        root = physical_path(worktrees_root())
+    except OSError:
+        return None
+    if path.parent != root or not path.is_dir():
+        return None
+    return path
+
+
+def checkout_repo(target):
+    marker = target / ".git"
+    if not marker.is_file():
+        return None
+    try:
+        text = marker.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    try:
+        gitdir = (target / text[len("gitdir:"):].strip()).resolve()
+    except OSError:
+        return None
+    # <repo>/.git/worktrees/<name>
+    if gitdir.parent.name != "worktrees" or gitdir.parent.parent.name != ".git":
+        return None
+    return gitdir.parent.parent.parent
+
+
+def checkout_dirty(target):
+    """True when the checkout has tracked or untracked changes we must keep."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(target), "status", "--porcelain", "--ignore-submodules=none"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return result.returncode != 0 or bool(result.stdout.strip())
+
+
+def remove_checkout(target, *, force=False):
+    """Remove one managed checkout; uncommitted work is preserved unless forced."""
+    path = managed_checkout(target)
+    if path is None:
+        return {"path": str(target), "removed": False, "reason": "outside"}
+    repo = checkout_repo(path)
+    if repo is None:
+        return {"path": str(path), "removed": False, "reason": "not_worktree"}
+    if not force and checkout_dirty(path):
+        return {"path": str(path), "removed": False, "reason": "dirty"}
+    try:
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(path)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=180, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"path": str(path), "removed": False, "reason": "git_error", "detail": str(exc)[:300]}
+    try:
+        subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"path": str(path), "removed": True, "repo": str(repo)}
+
+
+def release_checkouts(targets):
+    """Remove the checkouts recorded for a deleted conversation, best effort."""
+    unique = {str(value): value for value in targets if value}
+    results = []
+    for target in (unique[key] for key in sorted(unique)):
+        try:
+            results.append(remove_checkout(target))
+        except OSError as exc:
+            results.append({"path": str(target), "removed": False, "reason": "error",
+                            "detail": str(exc)[:300]})
+    return results
+
+
+def sweep_checkouts(*, ttl_days=None, in_use=(), dry_run=False, leftover_hours=24):
+    """Remove stale managed checkouts and interrupted staging directories.
+
+    ``in_use`` holds checkout paths referenced by running tasks. Dirty
+    checkouts, young checkouts and anything outside ``worktrees/`` are kept.
+    """
+    try:
+        ttl = int(ttl_days if ttl_days is not None
+                  else os.environ.get("ANTIGRAVITY_MONITOR_WORKTREE_TTL_DAYS", "7"))
+    except (TypeError, ValueError):
+        ttl = 7
+    ttl_seconds = max(0, ttl) * 86_400
+    root = worktrees_root()
+    summary = {"root": str(root), "removed": [], "skipped": [],
+               "reclaimed_bytes": 0, "dry_run": bool(dry_run)}
+    try:
+        if not root.is_dir():
+            return summary
+        entries = sorted(root.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return summary
+    busy = set()
+    for value in in_use:
+        try:
+            busy.add(canonical_key(value))
+        except OSError:
+            continue
+    now = time.time()
+    repos = set()
+    for entry in entries:
+        try:
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            age = now - entry.stat().st_mtime
+        except OSError:
+            continue
+        if not (entry / ".git").is_file():
+            # Interrupted staging (TemporaryDirectory) or a half-created checkout.
+            if age < max(1, leftover_hours) * 3600:
+                continue
+            if dry_run:
+                summary["removed"].append({"path": str(entry), "reason": "leftover", "dry_run": True})
+                continue
+            try:
+                size = sum(item.stat().st_size for item in entry.rglob("*") if item.is_file())
+                shutil.rmtree(entry)
+            except OSError as exc:
+                summary["skipped"].append({"path": str(entry), "reason": "error", "detail": str(exc)[:200]})
+                continue
+            summary["removed"].append({"path": str(entry), "reason": "leftover", "bytes": size})
+            summary["reclaimed_bytes"] += size
+            continue
+        path = managed_checkout(entry)
+        if path is None:
+            continue
+        repo = checkout_repo(path)
+        if repo is not None:
+            repos.add(repo)
+        if canonical_key(path) in busy:
+            summary["skipped"].append({"path": str(path), "reason": "in_use"})
+            continue
+        if age < ttl_seconds:
+            summary["skipped"].append({"path": str(path), "reason": "young"})
+            continue
+        if checkout_dirty(path):
+            summary["skipped"].append({"path": str(path), "reason": "dirty"})
+            continue
+        if dry_run:
+            summary["removed"].append({"path": str(path), "dry_run": True})
+            continue
+        result = remove_checkout(path)
+        (summary["removed"] if result.get("removed") else summary["skipped"]).append(result)
+    for repo in repos:
+        try:
+            subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return summary

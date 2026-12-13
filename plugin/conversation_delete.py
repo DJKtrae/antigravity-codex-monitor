@@ -18,6 +18,7 @@ from typing import NamedTuple
 import dispatch_log
 import codex_context
 import dsh_control
+import dispatch_workspace
 from executables import codex_command
 from interaction_io import stdout_queue
 import dsh_groups
@@ -299,9 +300,11 @@ def deletion(dispatch_id, session_id, conversation_id="", all_history=False, con
             raise
         try:
             with routing.connection(True) as db:
+                targets = _workspace_targets(db, group)
                 finish_deletion(db, group, launches)
                 db.execute("DELETE FROM deleting_sessions WHERE revision=?", (revision,))
             recover_launcher_cleanup(path)
+            _release_workspaces(targets)
         finally:
             # A partial native cleanup still reopens the entry for a retry; the
             # next confirmation rescans the family and revision.
@@ -312,6 +315,38 @@ def deletion(dispatch_id, session_id, conversation_id="", all_history=False, con
 def _prompt_title(text):
     first = next((line.strip() for line in str(text or "").splitlines() if line.strip()), "")
     return first[:180]
+
+
+def _workspace_targets(db, group):
+    """Checkouts recorded by the tasks about to be deleted, grouped by owner."""
+    if not group:
+        return {}
+    placeholders = ",".join("?" for _ in group)
+    targets = {}
+    for row in db.execute(f"SELECT id,conversation,trace FROM jobs WHERE id IN ({placeholders})",
+                          tuple(group)):
+        try:
+            trace = json.loads(row["trace"] or "{}")
+        except ValueError:
+            continue
+        target = dispatch_workspace.plan_target(trace)
+        if target:
+            targets.setdefault(row["conversation"], set()).add(target)
+    return targets
+
+
+def _release_workspaces(targets):
+    """Remove checkouts for conversations that no longer have any task."""
+    if not targets:
+        return []
+    results = []
+    with routing.connection() as db:
+        for owner, paths in targets.items():
+            if db is not None and db.execute(
+                    "SELECT 1 FROM jobs WHERE conversation=? LIMIT 1", (owner,)).fetchone():
+                continue
+            results.extend(dispatch_workspace.release_checkouts(paths))
+    return results
 
 
 def deletion_plan(db, path, dispatch_id, session_id, scope, *, monitor_only=False):
