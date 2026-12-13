@@ -159,7 +159,11 @@ def profile_id():
 
 
 def actions_for(conversation_id):
-    return set(DEFAULT_ACTIONS if not conversation_id else BOUND_ACTIONS)
+    # The DSH host cannot resolve the active chat yet, so its ticket carries no
+    # conversation. Such a grant is ledger-wide: it still needs the host-issued
+    # ticket, but it may act on any task in this ledger so reply/continue keeps
+    # working. A bound grant stays restricted to its conversation.
+    return set(BOUND_ACTIONS | DEFAULT_ACTIONS if not conversation_id else BOUND_ACTIONS)
 
 
 def capabilities_for(actions):
@@ -200,20 +204,18 @@ def authorize_actions(allowed_actions, bound_conversation, action, conversation_
     requested = conversation_id or ""
     if action == "settings":
         if requested:
-            if not bound or requested != bound:
+            if bound and requested != bound:
                 raise PanelAuthError("panel_forbidden", "The panel grant is bound to another conversation")
-            return bound
+            return bound or requested
         # New-chat defaults are a separate grant and never a back door into a
         # conversation.
         if bound or "defaults" not in allowed:
             raise PanelAuthError("panel_forbidden", "The panel grant does not allow new-chat defaults")
         return ""
     if action in CONVERSATION_ACTIONS:
-        if requested and requested != bound:
+        if requested and bound and requested != bound:
             raise PanelAuthError("panel_forbidden", "The panel grant is bound to another conversation")
-        if not bound:
-            raise PanelAuthError("panel_forbidden", "The panel grant has no conversation scope")
-        return bound
+        return bound or requested
     return requested
 
 

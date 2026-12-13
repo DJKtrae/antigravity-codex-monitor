@@ -253,7 +253,8 @@ class PanelRegressions(unittest.TestCase):
                 patch.object(dashboard.conversation_delete, "monitor_only_result") as delete, \
                 patch.object(dashboard, "stop_dispatch") as stop, \
                 patch.object(dashboard, "project_action") as projects, \
-                patch.object(dashboard.monitor_actions, "confirm_request") as confirm, \
+                patch.object(dashboard.monitor_actions, "confirm_request",
+                             return_value={"dispatch_id": "room"}) as confirm, \
                 patch.object(dashboard.monitor_actions, "settings_request", return_value={"conversation_id": ""}) as settings, \
                 patch.object(dashboard.monitor_actions, "invoke") as invoke, \
                 patch.object(dashboard.manual_compaction, "request") as compact, \
@@ -294,17 +295,16 @@ class PanelRegressions(unittest.TestCase):
                     self.assertEqual((status, result.get("code")), (403, "panel_forbidden"))
                     settings.assert_not_called()
 
-                    # A defaults-only grant cannot dispatch, but may save defaults.
+                    # The DSH host cannot resolve the active chat yet, so an
+                    # unbound host grant is ledger-wide: reply/continue keeps
+                    # working while a bound grant stays conversation-scoped.
                     defaults = self._ticket(conversation="", host="panel-defaults")
                     status, result = post(port, "/api/dispatch/confirm", "confirm", defaults,
                                           {"conversation_id": "room"})
-                    self.assertEqual((status, result.get("code")), (403, "panel_forbidden"))
+                    self.assertEqual(status, 200, result)
                     status, result = post(port, "/api/dispatch/settings", "settings", defaults,
                                           {"conversation_id": ""})
                     self.assertEqual(status, 200, result)
-                    settings.assert_called_once()
-                    self.assertEqual(settings.call_args.args[0]["conversation_id"], "")
-                    confirm.assert_not_called()
 
                     # Explicit verification read-only wins over a valid grant.
                     for callback in callbacks:

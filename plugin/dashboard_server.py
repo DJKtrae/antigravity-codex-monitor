@@ -3003,7 +3003,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     selected = ticket["conversation_id"]
 
                 def state_capabilities(conversation):
-                    if ticket is not None and conversation and conversation != ticket["conversation_id"]:
+                    if (ticket is not None and ticket["conversation_id"] and conversation
+                            and conversation != ticket["conversation_id"]):
                         # The panel can read history in another chat but may not
                         # present write controls for it.
                         return dict(panel_auth.SAFE_CAPABILITIES)
