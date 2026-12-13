@@ -1582,7 +1582,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     brand.textContent = executorLabel(route || undefined);
     medal.innerHTML = executorIcon(route || undefined);
   }
-  const showRoute = bound && !pending && (!!route || (isDshPanel && available.length > 0));
+  const showRoute = bound && !pending && (!!route || available.length > 0);
   toolbarModelExecutor = route === 'dsh' ? 'dsh' : route === 'claude' ? 'claude'
     : route === 'agy' ? 'agy' : 'codex';
   const modelActions = document.getElementById('empty-model-actions');

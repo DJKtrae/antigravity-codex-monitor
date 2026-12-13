@@ -30,6 +30,7 @@ class WorkerRegressions(unittest.TestCase):
         env = patch.dict(os.environ, CODEX_HOME=str(self.root / "codex"), DSH_HOME=str(self.root / "dsh"),
                          ANTIGRAVITY_SCRATCH_DIR=str(self.root / "scratch"),
                          ANTIGRAVITY_MONITOR_CODEX_PATH=str(self.root / "no-codex"),
+                         ANTIGRAVITY_MONITOR_CLAUDE_PATH=str(self.root / "no-claude"),
                          ANTIGRAVITY_MONITOR_AGY_PATH=str(self.root / "no-agy"))
         env.start()
         self.addCleanup(env.stop)
