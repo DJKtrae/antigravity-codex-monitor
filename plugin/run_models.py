@@ -204,6 +204,20 @@ def labels(job, trace):
         logged_model, logged_effort = dispatcher(job)
         model, effort = logged_model or model, logged_effort or effort
     result = {"dispatcher_model": model, "dispatcher_effort": effort}
+    if job["executor"] == "claude":
+        result["model"] = trace.get("model") or trace.get("claude_model", "")
+        if trace.get("claude_effort"):
+            result["effort"] = trace["claude_effort"]
+    if job["executor"] == "agy":
+        # Only a model the CLI explicitly reports is an observed run model.
+        reported = trace.get("reported_model")
+        if isinstance(reported, str) and reported:
+            result["model"] = reported
+            display = trace.get("reported_model_display")
+            if isinstance(display, str) and display:
+                result["model_display"] = display
+        # The panel's generic medium effort has no meaning for agy; its
+        # intensity is already part of the chosen model ID.
     if job["executor"] == "dsh":
         model, effort = trace.get("model", ""), trace.get("effort", "")
         display = trace.get("model_display", "")

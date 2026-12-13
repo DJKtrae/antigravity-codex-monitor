@@ -248,6 +248,35 @@ def terminal_codex(*, system_only=False):
 
 
 def _installed_cli(name):
+    if name == "agy":
+        windows = sys.platform == "win32"
+        extensions = (".exe",) if windows else ("",)
+        override = os.environ.get("ANTIGRAVITY_MONITOR_AGY_PATH")
+        if override:
+            path = absolute(override)
+            if path and (not windows or path.suffix.lower() in extensions) and path.is_file() and os.access(path, os.X_OK):
+                return str(path)
+            return None
+        # Antigravity installs outside PATH; check PATH first, then its per-user bin.
+        folders = os.environ.get("PATH", os.defpath).split(os.pathsep)
+        if windows:
+            folders += list(windows_path_dirs())
+        folders.append(Path.home() / ".gemini/bin")
+        return _first_cli(name, folders, extensions)
+    if name == "claude":
+        override = os.environ.get("ANTIGRAVITY_MONITOR_CLAUDE_PATH")
+        windows = sys.platform == "win32"
+        if override:
+            path = absolute(override)
+            return str(path) if (path and (not windows or path.suffix.lower() == ".exe")
+                                 and path.is_file() and os.access(path, os.X_OK)) else None
+        folders = os.environ.get("PATH", os.defpath).split(os.pathsep)
+        folders += [Path.home() / ".local/bin"]
+        if windows:
+            folders += list(windows_path_dirs())
+            if local := absolute(os.environ.get("LOCALAPPDATA")):
+                folders.append(local / "Microsoft/WinGet/Links")
+        return _first_cli(name, folders, (".exe",) if windows else ("",))
     if name not in ("codex", "dsh"):
         raise ValueError(f"Unknown executor: {name}")
     windows = sys.platform == "win32"
@@ -307,12 +336,17 @@ def codex_version(probe):
     return match.group(1) if match else ""
 
 
-def cached_codex_version(path):
+def cached_version(name, path):
     # ready_executable has just probed this path. Do not start a second CLI or
     # read release metadata to display the installed version in a live panel.
-    with _version_locks["codex"]:
-        entry = _version_cache["codex"].get(path)
-        return codex_version(entry[2]) if entry else ""
+    with _version_locks[name]:
+        entry = _version_cache[name].get(path)
+        return entry[2] if entry else None
+
+
+def cached_codex_version(path):
+    result = cached_version("codex", path)
+    return codex_version(result) if result else ""
 
 
 def _managed_version(path, *, timeout=2, info=None):
@@ -470,13 +504,17 @@ def codex_command(path, *, allow_custom=False):
     raise ValueError(localize("找不到与 npm Codex 配套的安全启动程序"))
 
 
-_version_cache = {name: {} for name in ("codex", "dsh")}
-_version_locks = {name: Lock() for name in ("codex", "dsh")}
+_version_cache = {name: {} for name in ("codex", "dsh", "claude", "agy")}
+_version_locks = {name: Lock() for name in _version_cache}
 
 
 def _probe(name, path, *, timeout=8):
     try:
-        command = codex_command(path) if name == "codex" else npm_dsh_command(path, os.environ) or [path]
+        command = [path]
+        if name == "codex":
+            command = codex_command(path)
+        elif name == "dsh":
+            command = npm_dsh_command(path, os.environ) or command
         result = subprocess.run([*command, "--version"], stdin=subprocess.DEVNULL, capture_output=True,
                                 timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -534,4 +572,4 @@ def ready_executable(name):
 
 if __name__ == "__main__":
     with use_language(os.environ.get("ANTIGRAVITY_MONITOR_PROBE_LANG") or active_language()):
-        print(json.dumps({name: probe(name) for name in ("codex", "dsh")}, ensure_ascii=True))
+        print(json.dumps({name: probe(name) for name in _version_cache}, ensure_ascii=True))

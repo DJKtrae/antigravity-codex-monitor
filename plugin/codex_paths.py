@@ -44,7 +44,7 @@ def codex_environment():
     # The dispatch clients use their own auth stores. Only Monitor settings from the
     # host's namespace are part of the dispatch environment.
     settings = {"ANTIGRAVITY_SCRATCH_DIR", *("ANTIGRAVITY_MONITOR_" + suffix for suffix in (
-        "CODEX_PATH", "DSH_PATH", "CODEX_MODEL", "CODEX_MODEL_POLICY", "CODEX_TRANSPORT",
+        "CODEX_PATH", "DSH_PATH", "CLAUDE_PATH", "CODEX_MODEL", "CODEX_MODEL_POLICY", "CODEX_TRANSPORT",
         "DSH_EFFORT", "DSH_STORED_AUTH", "PYTHON", "VERIFY_READ_ONLY", "WRITE_SANDBOX"))}
     env = {key: os.environ[key] for key in os.environ if "ANTIGRAVITY" not in key.upper() or key.upper() in settings}
     env["CODEX_HOME"] = str(codex_home())

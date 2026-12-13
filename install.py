@@ -377,7 +377,7 @@ def install_locked(args, target, config=None, *, protected=()):
                                                 os.environ.get('ANTIGRAVITY_MONITOR_FOLLOWUP_MODE', 'auto'))
     service_env = monitor_env(monitor, target)
     desktop_home = dsh_home(service_env, cwd=target, resolve=False)
-    change = dsh_groups.desktop_change(target, data_home=desktop_home) if target == DEFAULT_TARGET.resolve() else None
+    change = dsh_groups.desktop_change(enable=False, data_home=desktop_home) if target == DEFAULT_TARGET.resolve() else None
     def finish():
         if expected:
             verify(argparse.Namespace(target_dir=target, python=py['path'], panel_only=True))
@@ -459,13 +459,7 @@ def install_locked(args, target, config=None, *, protected=()):
             raise
         if backup:
             shutil.rmtree(backup)
-    grouped = bool(change)
-    if grouped:
-        try:
-            subprocess.run([py['path'], str(target / 'workspace_names.py')], check=True, env=service_env, cwd=target)
-        except (OSError, subprocess.SubprocessError) as exc:
-            warning = localize("插件已安装，已有工作区名称同步失败：{0}", exc)
-    return {'installed':str(target), 'version':version, 'major_upgrade':notice, 'python':py, 'warning':warning, 'standalone_skill_conflict':info['standalone_skill_conflict'], 'dsh_desktop_groups':grouped}
+    return {'installed':str(target), 'version':version, 'major_upgrade':notice, 'python':py, 'warning':warning, 'standalone_skill_conflict':info['standalone_skill_conflict'], 'dsh_desktop_groups':False}
 
 
 def verify(args):
@@ -570,7 +564,7 @@ def uninstall_locked(target):
                 entry = config.get('mcpServers', {}).get(monitor_connection(config), {})
                 desktop_home = dsh_home(monitor_env(entry, target), cwd=target, resolve=False)
                 try:
-                    change = dsh_groups.desktop_change(target, enable=False, data_home=desktop_home)
+                    change = dsh_groups.desktop_change(enable=False, data_home=desktop_home)
                 except ValueError as exc:
                     warning = localize("已保留原 DSH 配置，请手动移除 antigravity-monitor workspace groups 分组段。{0}", exc)
             with tempfile.TemporaryDirectory(dir=target.parent, prefix=f'.{target.name}-uninstall-') as staging:

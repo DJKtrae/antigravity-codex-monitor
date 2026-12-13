@@ -820,7 +820,7 @@ class MonitorTests(unittest.TestCase):
     def test_mcp_tool_input_schema_metadata(self):
         server = load('monitor_server_schema', ROOT/'plugin/server.py')
         tools = asyncio.run(server.mcp.list_tools())
-        self.assertEqual(len(tools), 28)
+        self.assertEqual(len(tools), 30)
         for tool in tools:
             wire = tool.model_dump(by_alias=True)
             with self.subTest(tool=wire['name']):
@@ -1884,7 +1884,8 @@ const context = {
   document: { getElementById: (id) => id === 'chat-feed' ? feed : null, querySelectorAll: () => [] },
   app: null, refreshConversationMenu: undefined, stopFeedback: new Map(), expandedKeys: new Set(), userToggledTraces: new Map(), earlierEvents: new Map(),
   GEMINI_SVG: '', OPENAI_SVG: '', DSH_SVG: '', autoFollow: false, searchQuery: '', selectedSid: null,
-  pinnedTarget: null, runningAtPinRelease: null,
+  pinnedTarget: null, runningAtPinRelease: null, isDshPanel: false, readOnly: false, forceReadOnly: false,
+  readOnlySyncFailed: false, dispatchEnabled: () => true, showHiddenProjects: false,
 };
 vm.runInNewContext(languageModule + '\nObject.assign(this, languageModule);\n' + syntax + '\nObject.assign(this, syntax);\n' + code, context);
 const fileRead = {tool:'read', is_shell:false, cmd:'read example.md'};
@@ -1980,13 +1981,15 @@ const code = require('esbuild').buildSync({stdin:{contents, loader:'ts', resolve
   bundle:true, format:'esm', treeShaking:false, write:false}).outputFiles[0].text;
 
 const sidebar = {
+  setAttribute(){}, classList:{toggle(){}},
   querySelectorAll() {
     this.buttons = Array.from(this.innerHTML.matchAll(/data-sid="([^"]+)"/g),
       ([, sid]) => ({ dataset: { sid } }));
     return this.buttons;
   },
 };
-const trigger = {focus(){}}, picker = {contains(){return true}, addEventListener(){}}, menu = {}, feed = {querySelectorAll: () => [], addEventListener(){}}, meta = {};
+const trigger = {focus(){}}, picker = {contains(){return true}, addEventListener(){}}, menu = {setAttribute(){}, classList:{toggle(){}}}, feed = {querySelectorAll: () => [], addEventListener(){}};
+const meta = {removeAttribute(){}, setAttribute(){}, classList:{toggle(){}}};
 const nodes = { 'side-list': sidebar, 'task-picker': picker, 'task-options': menu, 'task-trigger': trigger, 'chat-feed': feed, 'thread-meta': meta };
 const window = {};
 window.parent = window;
@@ -2175,7 +2178,7 @@ function session(session_id, project, turns) {
   panel.read('wireControls()');
   const {nodes, picks} = panel;
   const bound = {sessions: [], conversation_id:'chat-A', write_sandbox:'full-access', configured_fast:true, codex_model_policy:'inherit_only',
-                 executors:{codex:{available:true},dsh:{available:true}}};
+                 capabilities:{dispatch:true}, executors:{codex:{available:true},dsh:{available:true}}};
   const pending = {...bound, pending_choice:{dispatch_id:'first',prompt:'Read project'}};
   {
     const ui = fixture({controls:true});

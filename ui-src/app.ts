@@ -3,12 +3,14 @@ import {
   applyDocumentTheme,
 } from '@modelcontextprotocol/ext-apps';
 import { bindShell, language, tr, type Language } from './language';
-import { wireConversationMenu, type DeleteReply, type StopTarget } from './conversation-menu';
+import { wireConversationMenu, type DeleteReply, type StopTarget, type Target } from './conversation-menu';
 import { wireUpdates, type UpdateAction, type UpdateState } from './updates';
-import { wireQuota, type CodexQuota } from './quota';
+import { wireQuota, type AgyQuota, type CodexQuota } from './quota';
 import { diffRows, highlightCode, highlightCommand, renderCommandOutput } from './highlighting';
 
-type Executor = 'codex' | 'dsh';
+const executors = ['codex', 'dsh', 'claude', 'agy'] as const;
+type Executor = typeof executors[number];
+type ModelExecutor = Executor;
 type CodexSpeed = 'inherit' | 'standard' | 'fast';
 type Availability = Record<Executor, { available: boolean; label?: string; reason?: string; version?: string }>;
 type FileSummary = { path: string; kind: string; move_path?: string };
@@ -64,6 +66,8 @@ type Turn = {
   model_display?: string;
   launch_codex_model?: string;
   requested_codex_model?: string;
+  launch_agy_model?: string;
+  requested_agy_model?: string;
   codex_model_source?: "request" | "panel" | "env" | "cli";
   dispatcher_model?: string;
   dispatcher_effort?: string;
@@ -87,7 +91,7 @@ type Session = {
   executor?: Executor;
   conversation_id?: string;
   dispatch_ids?: string[];
-  direction?: 'ag_to_codex' | 'ag_to_dsh' | 'local_codex';
+  direction?: 'ag_to_codex' | 'ag_to_dsh' | 'ag_to_claude' | 'ag_to_agy' | 'local_codex';
   cwd: string;
   project: string;
   display_title?: string;
@@ -103,8 +107,13 @@ type Session = {
   followup_mode?: FollowupMode;
   turns: Turn[];
 };
+type HiddenProject = {key: string; name?: string; root?: string; source?: string; hidden_ms?: number};
 type DashboardState = {
+  capabilities?: {dispatch?: boolean; models?: boolean; delete?: boolean; agy_models?: boolean; agy_quota?: boolean};
+  hidden_projects?: HiddenProject[];
   supports_history_previews?: boolean;
+  supports_history_scope?: boolean;
+  history_scope?: 'all' | 'current';
   new_chat_defaults?: boolean;
   language?: Language;
   pending_questions?: QuestionNotice[];
@@ -126,11 +135,16 @@ type DashboardState = {
   model_policy_managed?: boolean;
   next_codex_effort?: string | null;
   default_codex_model?: string | null;
-  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; codex_speed?: CodexSpeed | null } | null;
+  default_claude_model?: string | null;
+  next_claude_effort?: string | null;
+  claude_fallback?: string | null;
+  default_agy_model?: string | null;
+  pending_choice?: { dispatch_id: string; prompt: string; followup_mode?: FollowupMode; cwd?: string; mode?: string; effort?: string; requested_codex_model?: string | null; requested_dsh_model?: string | null; requested_dsh_allow_subagents?: boolean | null; requested_claude_model?: string | null; requested_claude_effort?: string | null; requested_claude_fallback?: string | null; requested_agy_model?: string | null; codex_speed?: CodexSpeed | null } | null;
   executors?: Availability;
   generated_at?: string;
   server_time_ms?: number;
   codex_quota?: CodexQuota | null;
+  agy_quota?: AgyQuota | null;
   fingerprint?: string;
   focus_session_id?: string;
   focus_dispatch_id?: string;
@@ -140,8 +154,53 @@ type DashboardState = {
 };
 export type { DashboardState, Turn, Session, Executor, CodexSpeed };
 
-const isWebMode = window.parent === window;
+const isDshPanel = typeof location === 'undefined' ? false : location.pathname === '/dsh';
+const isWebMode = window.parent === window || isDshPanel;
+const pageParams: {get(key: string): string | null} = typeof URLSearchParams === 'undefined'
+  ? {get: () => null}
+  : new URLSearchParams(typeof location === 'undefined' ? '' : location.search);
+const forceReadOnly = pageParams.get('readonly') === '1';
+// DSH uses the dispatch API only for the actions advertised by /api/state.
+const readOnly = isDshPanel || forceReadOnly;
 let demoMode = false;
+let showHiddenProjects = false;
+const projectTrashIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>';
+const projectHideIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.8 10S5.6 5.6 10 5.6s7.2 4.4 7.2 4.4-2.8 4.4-7.2 4.4S2.8 10 2.8 10Z"/><circle cx="10" cy="10" r="2.1"/><path d="M3.6 3.6l12.8 12.8"/></svg>';
+let panelLanguage = readOnly ? pageParams.get('lang') : null;
+let lastReadOnlySync = 0;
+let readOnlySyncFailed = false;
+
+function dispatchEnabled(): boolean {
+  return isDshPanel ? !forceReadOnly && !readOnlySyncFailed && state.capabilities?.dispatch === true : !readOnly;
+}
+
+function modelSettingsEnabled(): boolean {
+  return dispatchEnabled() && (!isDshPanel || state.capabilities?.models === true);
+}
+
+function dshConversationBound(): boolean {
+  return !!state.conversation_id && (viewedConversation === null || state.conversation_id === viewedConversation);
+}
+
+function dshModelDefaultsBound(): boolean {
+  return state.new_chat_defaults === true && !state.conversation_id && !viewedConversation;
+}
+
+async function dispatchApi<T>(path: string, fallback: string, body?: Record<string, unknown>): Promise<T> {
+  const response = await fetch(path, {
+    cache: 'no-store', signal: AbortSignal.timeout(30000),
+    ...(body ? {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Monitor-Action': path.split('/').at(-1)!},
+      body: JSON.stringify(body),
+    } : {}),
+  }).catch(() => { throw Error(fallback); });
+  const data = await response.json().catch(() => null);
+  if (typeof data?.error === 'string' && data.error) throw Error(data.error);
+  if (!response.ok) throw Error(`${fallback} (HTTP ${response.status})`);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error(fallback);
+  return data as T;
+}
 
 const newApp = () => new App({ name: 'Codex Monitor', version: '2.8.0' }, {});
 let app = isWebMode ? null : newApp();
@@ -176,7 +235,14 @@ let connecting = false;
 let retryAfter = 0;
 let retryDelay = 500;
 let allHistory = isWebMode;
+let lastGoodHistoryScope = allHistory;
+let historyScopePending = false;
+let historyScopeFailed = '';
+let historyScopeBaselineReset = false;
 let refreshExecutors = false;
+let forceQuotaPending = false;
+let forceAgyQuotaPending = false;
+let quotaCardOpen = false;
 let searchTimer = 0;
 type EventPage = { start: number; end: number; events: TurnEvent[] };
 const earlierEvents = new Map<string, EventPage>();
@@ -261,7 +327,16 @@ function esc(s: unknown): string {
 }
 
 function executorLabel(executor?: Executor): string {
+  if (executor === 'claude') return 'Claude Code';
+  if (executor === 'agy') return 'Antigravity';
   return executor === 'dsh' ? 'DSH' : 'Codex';
+}
+
+function executorIcon(executor?: Executor, mini = false): string {
+  if (executor === 'claude') return mini ? '<span class="mini-icon claude-icon" aria-hidden="true">C</span>' : '<span class="claude-icon" aria-hidden="true">C</span>';
+  if (executor === 'agy') return mini ? MINI_GEMINI_SVG : GEMINI_SVG;
+  if (executor === 'dsh') return mini ? MINI_DSH_SVG : DSH_SVG;
+  return mini ? MINI_OPENAI_SVG : OPENAI_SVG;
 }
 
 let lastSessionTurnKey = '';
@@ -393,6 +468,8 @@ function latestTaskActivity(s: Session): {text: string; waiting?: boolean} {
     }
   }
   if (s.status !== 'running') return {text: tr("状态待核实")};
+  if (taskExecutor(s) === 'claude') return {text: tr("等待 Claude Code 返回首条活动…"), waiting: true};
+  if (taskExecutor(s) === 'agy') return {text: tr("等待 Antigravity 返回首条活动…"), waiting: true};
   return {text: taskExecutor(s) === 'dsh' ? tr("等待 DSH 返回首条活动…") : tr("等待 Codex 启动并写入活动…"), waiting:true};
 }
 
@@ -404,20 +481,290 @@ function taskTitle(session: Session): string {
   return shortened || firstLine || executorLabel(session.executor) + tr(" 任务");
 }
 
+function conversationGovernanceEnabled(): boolean {
+  if (typeof forceReadOnly !== 'undefined' && forceReadOnly) return false;
+  // DSH exposes only the monitor_only branch once the panel advertises it.
+  return typeof isDshPanel !== 'undefined' && isDshPanel
+    ? state.capabilities?.delete === true
+    : typeof readOnly === 'undefined' || !readOnly;
+}
+
+// A legacy row may only borrow Session.conversation_id when a single dispatch
+// maps one-to-one to it. Never fill an owner from the page's current chat.
+function turnOwner(session: Session, turn: Turn): string {
+  if (turn.conversation_id) return turn.conversation_id;
+  const ids = (session.dispatch_ids || []).filter(Boolean);
+  if (!session.conversation_id || !turn.dispatch_id || !ids.includes(turn.dispatch_id)) return '';
+  // Legacy snapshots may omit turn owners entirely. Only borrow the row's own
+  // Session.conversation_id when the row has no competing owner information
+  // (one dispatch, or no turn anywhere carries a conversation).
+  const unambiguous = ids.length === 1
+    || (session.turns || []).every(t => !t.dispatch_id || !t.conversation_id);
+  return unambiguous ? session.conversation_id : '';
+}
+
+function conversationHasDeleteTarget(session: Session): boolean {
+  if (!session.dispatch_ids?.length) return false;
+  const turns = session.turns || [];
+  const last = turns.at(-1);
+  if (last?.dispatch_id && !turnOwner(session, last)) return false;
+  return turns.some(t => !!t.dispatch_id && !!turnOwner(session, t));
+}
+
 function conversationRow(session: Session, list: string, selectButton: string): string {
-  if (!session.dispatch_ids?.length) return selectButton;
+  if (!conversationGovernanceEnabled() || !conversationHasDeleteTarget(session)) return selectButton;
   return `<div class="conversation-row">${selectButton}<button type="button" class="conversation-more"
     data-more-session="${esc(session.session_id)}" data-list="${list}" aria-label="${tr("{0} · 更多操作", esc(taskTitle(session)))}"
     aria-haspopup="menu" aria-controls="conversation-menu" aria-expanded="false" title="${tr("更多操作")}">
     <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="3" r="1.35"/><circle cx="8" cy="8" r="1.35"/><circle cx="8" cy="13" r="1.35"/></svg></button></div>`;
 }
 
+function historyScopeConversation(): string {
+  return viewedConversation || state.conversation_id || '';
+}
+
+function historyScopeSupported(): boolean {
+  if (!isDshPanel) return true;
+  // Unknown until the first response. The request itself is harmless for old
+  // services; a missing echo then locks the panel back to all history.
+  return state.supports_history_scope !== false;
+}
+
+function syncHistoryScopeBusy(): void {
+  for (const id of ['side-list', 'task-options']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.setAttribute('aria-busy', String(historyScopePending));
+    el.classList.toggle('is-scope-pending', historyScopePending);
+  }
+}
+
+function syncHistoryScopeControls(): void {
+  const scopes = [...document.querySelectorAll<HTMLSelectElement>('[data-history-scope]')];
+  const supported = historyScopeSupported();
+  const hasCurrent = !!historyScopeConversation();
+  if (isDshPanel && (!supported || !hasCurrent)) allHistory = true;
+  let hint = '';
+  if (isDshPanel) {
+    if (!supported) hint = tr("历史范围暂不可用");
+    else if (!hasCurrent) hint = tr("选择一个有关联的任务后可查看当前对话");
+    else if (historyScopeFailed) hint = historyScopeFailed;
+  }
+  for (const scope of scopes) {
+    const current = scope.querySelector<HTMLOptionElement>('option[value="current"]');
+    if (isDshPanel) {
+      scope.disabled = !supported;
+      scope.value = allHistory ? 'all' : 'current';
+      if (current) current.disabled = !supported || !hasCurrent;
+      scope.title = hint || tr("历史范围");
+    } else {
+      scope.value = allHistory ? 'all' : 'current';
+      scope.disabled = isWebMode;
+      if (current) current.disabled = false;
+      scope.title = tr("历史范围");
+    }
+  }
+  for (const note of document.querySelectorAll<HTMLElement>('[data-history-scope-hint]')) {
+    note.textContent = hint;
+    note.hidden = !hint;
+  }
+  syncHistoryScopeBusy();
+}
+
+function changeHistoryScope(select: HTMLSelectElement): void {
+  const next = select.value === 'current' ? 'current' : 'all';
+  if (choiceBusy || (isDshPanel && (!historyScopeSupported() || (next === 'current' && !historyScopeConversation())))) {
+    syncHistoryScopeControls();
+    return;
+  }
+  if ((next === 'all') === allHistory) { syncHistoryScopeControls(); return; }
+  allHistory = next === 'all';
+  historyScopePending = true;
+  historyScopeFailed = '';
+  historyScopeBaselineReset = true;
+  window.clearTimeout(searchTimer);
+  searchTimer = 0;
+  pinnedTarget = null;
+  pinResolved = false;
+  document.getElementById('task-picker')?.removeAttribute('open');
+  (document.getElementById('delete-dialog') as HTMLDialogElement | null)?.close();
+  document.getElementById('more-menu')?.setAttribute('hidden', '');
+  stateEpoch++;
+  lastFingerprint = '';
+  syncHistoryScopeControls();
+  void pollNow();
+}
+
+function settleHistoryScope(next: DashboardState): void {
+  if (!isDshPanel) return;
+  const actual = next.history_scope === 'current' ? 'current' : next.history_scope === 'all' ? 'all' : null;
+  if (actual) {
+    if (actual !== (allHistory ? 'all' : 'current')) allHistory = actual === 'all';
+    lastGoodHistoryScope = allHistory;
+    historyScopePending = false;
+    if (next.supports_history_scope === false) historyScopeFailed = tr("历史范围暂不可用");
+    else historyScopeFailed = '';
+  } else if (historyScopePending) {
+    // Older services ignore the parameter and do not echo a scope.
+    allHistory = lastGoodHistoryScope;
+    historyScopePending = false;
+    historyScopeFailed = tr("历史范围暂不可用");
+  }
+  syncHistoryScopeControls();
+}
+
+type ProjectDialogMode = 'hide' | 'restore' | 'delete';
+type ProjectDialogTarget = {mode: ProjectDialogMode; key: string; name: string; root: string;
+  revision?: string; opener?: HTMLButtonElement | null};
+let projectDialogTarget: ProjectDialogTarget | null = null;
+let projectDialogBusy = false;
+
+async function handleProjectAction(button: HTMLButtonElement): Promise<void> {
+  if (button.hasAttribute('data-show-hidden')) {
+    showHiddenProjects = !showHiddenProjects;
+    render();
+    [...document.querySelectorAll<HTMLButtonElement>('[data-show-hidden]')]
+      .find(el => el.getClientRects().length)?.focus({preventScroll:true});
+    return;
+  }
+  const mode: ProjectDialogMode = button.hasAttribute('data-project-restore') ? 'restore'
+    : button.hasAttribute('data-project-delete') ? 'delete' : 'hide';
+  const key = (mode === 'restore' ? button.dataset.projectRestore
+    : mode === 'delete' ? button.dataset.projectDelete : button.dataset.projectHide) || '';
+  if (!key) return;
+  await openProjectDialog(mode, key, button.dataset.projectName || '', button.dataset.projectRoot || '', button);
+}
+
+async function openProjectDialog(mode: ProjectDialogMode, key: string, name: string, root: string,
+    opener?: HTMLButtonElement): Promise<void> {
+  const dialog = document.getElementById('project-dialog') as HTMLDialogElement | null;
+  if (!dialog) return;
+  const title = dialog.querySelector<HTMLElement>('[data-project-title]')!;
+  const detail = dialog.querySelector<HTMLElement>('[data-project-detail]')!;
+  const error = dialog.querySelector<HTMLElement>('[data-project-error]')!;
+  const heading = dialog.querySelector<HTMLElement>('#project-heading');
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-project-cancel]')!;
+  const confirm = dialog.querySelector<HTMLButtonElement>('[data-project-confirm]')!;
+  projectDialogTarget = {mode, key, name, root, opener};
+  if (heading) heading.textContent = mode === 'restore' ? tr("恢复项目？")
+    : mode === 'delete' ? tr("删除项目？") : tr("隐藏项目？");
+  title.textContent = name || key;
+  error.hidden = true;
+  error.textContent = '';
+  confirm.textContent = mode === 'restore' ? tr("恢复项目") : mode === 'delete' ? tr("删除项目") : tr("隐藏项目");
+  confirm.disabled = mode !== 'restore';
+  detail.textContent = mode === 'restore'
+    ? tr("恢复后，该项目会重新出现在项目列表中。")
+    : tr("正在核对项目范围…");
+  dialog.showModal();
+  cancel.focus();
+  if (mode === 'restore') return;
+  if (mode === 'delete') {
+    try {
+      const response = await fetch('/api/projects', {method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-Monitor-Action': 'projects'},
+        body: JSON.stringify({action: 'delete', key, name, root})});
+      const data = await response.json();
+      if (!dialog.open || projectDialogTarget?.key !== key) return;
+      if (!response.ok || data.error) throw Error(data.error || tr("项目操作未完成"));
+      const item = (data.projects || []).find((project: {key: string}) => project.key === key) as
+        {tasks?: number; native_sessions?: number} | undefined;
+      if (projectDialogTarget) projectDialogTarget.revision = String(data.revision || '');
+      const tasks = Number(item?.tasks || 0);
+      const native = Number(item?.native_sessions || 0);
+      detail.textContent = tr("Monitor 任务 {0} 个，原生会话 {1} 个。", tasks, native) + ' ' +
+        tr("删除后这些任务记录与会话会从列表中消失，且无法恢复；项目文件夹本身不会被删除。");
+      confirm.disabled = !Number(data.count || 0);
+      if (!Number(data.count || 0)) detail.textContent += ' ' + tr("该项目没有可删除的内容。");
+    } catch (e) {
+      if (!dialog.open || projectDialogTarget?.key !== key) return;
+      detail.textContent = '';
+      error.textContent = e instanceof Error ? e.message : String(e);
+      error.hidden = false;
+      confirm.disabled = true;
+    }
+    return;
+  }
+  try {
+    const response = await fetch('/api/projects', {cache: 'no-store'});
+    const data = await response.json();
+    if (!dialog.open || projectDialogTarget?.key !== key) return;
+    if (data.error) throw Error(data.error);
+    const item = (data.projects || []).find((project: {key: string}) => project.key === key) as
+      {tasks?: number; native_sessions?: number} | undefined;
+    const tasks = Number(item?.tasks || 0);
+    const native = Number(item?.native_sessions || 0);
+    detail.textContent = tr("Monitor 任务 {0} 个，原生会话 {1} 个。", tasks, native);
+    detail.textContent += ' ' + tr("隐藏后这些任务与原生会话会从列表中移除，可随时用「显示已隐藏项目」恢复；该项目有新任务时会自动重新显示。");
+    confirm.disabled = false;
+  } catch (e) {
+    if (!dialog.open || projectDialogTarget?.key !== key) return;
+    // The count is only informational: hiding is always allowed, so a failed
+    // lookup must not strand the user with a disabled button.
+    detail.textContent = tr("隐藏后该项目会从列表中移除，可随时用「显示已隐藏项目」恢复。");
+    error.textContent = e instanceof Error ? e.message : String(e);
+    error.hidden = false;
+    confirm.disabled = false;
+  }
+}
+
+function wireProjectGovernance(): void {
+  const dialog = document.getElementById('project-dialog') as HTMLDialogElement | null;
+  if (!dialog) return;
+  const cancel = dialog.querySelector<HTMLButtonElement>('[data-project-cancel]')!;
+  const confirm = dialog.querySelector<HTMLButtonElement>('[data-project-confirm]')!;
+  const error = dialog.querySelector<HTMLElement>('[data-project-error]')!;
+  cancel.onclick = () => dialog.close();
+  dialog.addEventListener('cancel', event => { if (projectDialogBusy) event.preventDefault(); });
+  dialog.addEventListener('close', () => {
+    const opener = projectDialogTarget?.opener;
+    projectDialogTarget = null;
+    if (opener?.isConnected && opener.getClientRects().length) opener.focus({preventScroll:true});
+    else document.getElementById(matchMedia('(max-width:780px)').matches ? 'task-trigger' : 'side-search')
+      ?.focus({preventScroll:true});
+  });
+  confirm.onclick = async () => {
+    const target = projectDialogTarget;
+    if (!target || projectDialogBusy) return;
+    projectDialogBusy = true;
+    confirm.disabled = cancel.disabled = true;
+    error.hidden = true;
+    confirm.textContent = tr("正在处理…");
+    try {
+      const body: Record<string, unknown> = {action: target.mode, key: target.key,
+        name: target.name, root: target.root};
+      if (target.mode === 'delete' && target.revision) body.revision = target.revision;
+      const response = await fetch('/api/projects', {method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'projects'},
+        body:JSON.stringify(body)});
+      const data = await response.json();
+      if (!response.ok || data.error) throw Error(data.error || tr("项目操作未完成"));
+      state.hidden_projects = data.hidden || [];
+      stateEpoch++;
+      lastFingerprint = '';
+      dialog.close();
+      render();
+      void pollNow();
+    } catch (e) {
+      error.textContent = e instanceof Error ? e.message : String(e);
+      error.hidden = false;
+    } finally {
+      projectDialogBusy = false;
+      cancel.disabled = false;
+      confirm.textContent = target.mode === 'restore' ? tr("恢复项目")
+        : target.mode === 'delete' ? tr("删除项目") : tr("隐藏项目");
+      if (dialog.open) confirm.disabled = false;
+    }
+  };
+}
+
 function turnModel(turn?: Turn): string {
   if (!turn) return '';
   const actual = turn.model_display || turn.model;
-  const requested = turn.launch_codex_model;
-  if (actual && requested && actual !== requested) return tr("请求 ") + requested + tr(" / 运行记录 ") + actual;
-  return actual || (requested ? tr("请求 ") + requested : '');
+  const requested = turn.launch_agy_model || turn.launch_codex_model;
+  const prefix = turn.launch_agy_model ? tr("指定模型 ") : tr("请求 ");
+  if (actual && requested && actual !== requested) return prefix + requested + tr(" / 运行记录 ") + actual;
+  return actual || (requested ? prefix + requested : '');
 }
 
 function sessionMeta(session: Session): string {
@@ -463,8 +810,9 @@ function speedHint(speed: CodexSpeed, enabled: boolean): string {
 }
 
 function choiceFastEnabled(pending: NonNullable<DashboardState['pending_choice']>): boolean {
+  const speed = pending.codex_speed ?? state.next_codex_speed ?? 'inherit';
   return choiceSpeedDraft?.dispatchId === pending.dispatch_id
-    ? choiceSpeedDraft.fast : (pending.codex_speed ?? state.next_codex_speed) === 'fast';
+    ? choiceSpeedDraft.fast : speed === 'fast' || (isDshPanel && speed === 'inherit' && state.configured_fast === true);
 }
 
 let lastConfirmedAt = Date.now();
@@ -473,7 +821,8 @@ let paintQuota: ReturnType<typeof wireQuota>;
 let quotaClockOffset: number | undefined;
 
 function updateQuota() {
-  paintQuota?.(state.codex_quota, quotaClockOffset == null ? Date.now() : quotaClockOffset + performance.now());
+  const agy = Object.hasOwn(state, 'agy_quota') ? (state.agy_quota ?? null) : undefined;
+  paintQuota?.(state.codex_quota, agy, quotaClockOffset == null ? Date.now() : quotaClockOffset + performance.now());
 }
 
 function displayTime(): number {
@@ -953,7 +1302,7 @@ let confirmCompact = '';
 let compactError = '';
 
 async function requestCompact(turn: Turn, operation: CompactOperation, key: string): Promise<void> {
-  if (!turn.compact_action || compactPending.has(key)) return;
+  if (readOnly || !turn.compact_action || compactPending.has(key)) return;
   compactPending.add(key);
   confirmCompact = compactError = '';
   const args = {dispatch_id:turn.dispatch_id, conversation_id:turn.conversation_id,
@@ -993,7 +1342,7 @@ function renderContext(turn?: Turn, executor?: Executor): void {
   const context = executor === 'codex' ? turn?.codex_context : undefined;
   const {used, window: limit, updated_ms, compactions = 0} = context || {};
   const action = executor === 'codex' && turn?.dispatch_id && turn.native_session_id && turn.conversation_id
-    && (!hostConversation || turn.conversation_id === hostConversation) && !demoMode ? turn.compact_action : undefined;
+    && (!hostConversation || turn.conversation_id === hostConversation) && !demoMode && !readOnly ? turn.compact_action : undefined;
   const running = turn?.status === 'running' || !!turn?.worker_running;
   const compacting = action?.state === 'running' || (context?.compacting && running);
   const queued = action?.state === 'queued';
@@ -1049,7 +1398,7 @@ function renderContext(turn?: Turn, executor?: Executor): void {
     error || (compacting ? tr("Codex 正在整理对话，完成后将更新用量。") :
     queued ? tr("本轮结束后压缩，不打断当前任务。") :
     !measured ? (compactions ? tr("等待 Codex 上报压缩后的用量。") : tr("等待 Codex 上报上下文用量。")) :
-    !action && !turn.dispatch_id && !demoMode ? tr("独立会话请在原 Codex 客户端压缩。") :
+    !action && !turn.dispatch_id && !demoMode ? tr("独立 Codex 会话无法在这里压缩；上下文接近上限时建议新开任务。") :
     high ? tr("继续同一任务时可以压缩上下文，切换任务时建议新建会话。") : '');
   const btn = bar.querySelector<HTMLButtonElement>('#ctx-compact')!;
   const dismiss = bar.querySelector<HTMLButtonElement>('#ctx-dismiss')!;
@@ -1176,6 +1525,7 @@ function selectSession(sessionId: string | null): void {
     choiceError = '';
     refresh = true;
   }
+  if (isDshPanel) syncHistoryScopeControls();
   if (refresh) {
     stateEpoch++;
     lastFingerprint = '';
@@ -1193,10 +1543,25 @@ function selectSession(sessionId: string | null): void {
 function syncRouteUi(executor?: Executor, status?: string, multitask = false): void {
   const control = document.getElementById('route-control');
   if (!control) return;
+  if (isDshPanel) document.getElementById('readonly-badge')!.hidden = dispatchEnabled();
+  if (!dispatchEnabled()) {
+    for (const id of ['route-control', 'empty-model-actions', 'reopen-choice', 'route-notice', 'mixed-route']) {
+      const node = document.getElementById(id);
+      if (node) node.hidden = true;
+    }
+    for (const id of ['model-settings', 'first-choice']) {
+      (document.getElementById(id) as HTMLDialogElement | null)?.close();
+    }
+    const fast = document.getElementById('route-fast');
+    if (fast) fast.hidden = true;
+    syncModelSettings(false);
+    return;
+  }
   const pending = state.pending_choice;
-  const bound = demoMode || (!!app && !!state.conversation_id && (!hostConversation && viewedConversation === null
-    || state.conversation_id === (hostConversation || viewedConversation) || !!pending && !hostConversation));
-  const available = (['codex', 'dsh'] as const).filter(key => state.executors?.[key].available);
+  const bound = demoMode || (isDshPanel ? dshConversationBound()
+    : !!app && !!state.conversation_id && (!hostConversation && viewedConversation === null
+      || state.conversation_id === (hostConversation || viewedConversation) || !!pending && !hostConversation));
+  const available = executors.filter(key => state.executors?.[key]?.available);
   const saved = state.route_executor;
   const effective = saved && (!state.executors || available.includes(saved)) ? saved
     : available.length === 1 ? available[0] : null;
@@ -1215,10 +1580,11 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const medal = document.getElementById('brand-medal');
   if (brand && medal && brand.textContent !== executorLabel(route || undefined)) {
     brand.textContent = executorLabel(route || undefined);
-    medal.innerHTML = route === 'dsh' ? DSH_SVG : OPENAI_SVG;
+    medal.innerHTML = executorIcon(route || undefined);
   }
-  const showRoute = bound && !!route && !pending;
-  toolbarModelExecutor = route || 'codex';
+  const showRoute = bound && !pending && (!!route || available.length > 0);
+  toolbarModelExecutor = route === 'dsh' ? 'dsh' : route === 'claude' ? 'claude'
+    : route === 'agy' ? 'agy' : 'codex';
   const modelActions = document.getElementById('empty-model-actions');
   const emptyExecutors = emptyModelExecutors();
   if (modelActions) {
@@ -1228,24 +1594,41 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
       button.hidden = !emptyExecutors.includes(button.dataset.emptyModel as Executor);
     }
   }
-  const showModels = bound && (!modelActions || modelActions.hidden)
-    && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
-  control.hidden = !showRoute && !showModels;
+  const agyModels = route !== 'agy' || state.capabilities?.agy_models === true;
+  const showModels = modelSettingsEnabled() && bound && !pending && (!modelActions || modelActions.hidden)
+    && agyModels && available.includes(toolbarModelExecutor) && !!settingsFor(toolbarModelExecutor).policy;
+  // The model pill now lives outside the route block, so the route control
+  // only needs to hide itself when there is no executor row to show.
+  control.hidden = !showRoute;
   control.classList.toggle('model-only', !showRoute && showModels);
   const showCodexSpeed = showRoute && route === 'codex';
   document.getElementById('route-fast')!.hidden = !showCodexSpeed;
   const effortButton = document.getElementById('choice-effort') as HTMLButtonElement | null;
   if (effortButton) {
-    effortButton.hidden = !bound || !available.includes('codex') || !state.codex_model_policy;
+    effortButton.hidden = !modelSettingsEnabled() || !bound || !available.includes('codex') || !state.codex_model_policy;
     effortButton.disabled = choiceBusy;
-    const level = requested ? pending?.effort : state.next_codex_effort;
-    document.getElementById('choice-effort-label')!.textContent = level
-      ? tr("Codex 思考强度 ") + level : tr("设置 Codex 思考强度");
+    const level = (pending && pendingEdits(pending.dispatch_id, 'codex')?.effort)
+      ?? (requested ? pending?.effort : state.next_codex_effort);
+    document.getElementById('choice-effort-label')!.textContent = isDshPanel && !requested
+      ? tr("{0} 模型与思考强度", 'Codex') : level ? tr("Codex 思考强度 ") + level : tr("设置 Codex 思考强度");
   }
   const dshChoice = document.getElementById('choice-dsh-settings') as HTMLButtonElement | null;
   if (dshChoice) {
-    dshChoice.hidden = !bound || !available.includes('dsh') || !state.dsh_model_policy || !!requested;
+    dshChoice.hidden = !modelSettingsEnabled() || !bound || !available.includes('dsh') || !state.dsh_model_policy || !!requested;
     dshChoice.disabled = choiceBusy;
+    if (isDshPanel) document.getElementById('choice-dsh-settings-label')!.textContent = tr("{0} 模型与思考强度", 'DSH');
+  }
+  const claudeChoice = document.getElementById('choice-claude-settings') as HTMLButtonElement | null;
+  if (claudeChoice) {
+    claudeChoice.hidden = !modelSettingsEnabled() || !bound || !available.includes('claude');
+    claudeChoice.disabled = choiceBusy;
+    if (isDshPanel) document.getElementById('choice-claude-settings-label')!.textContent = tr("{0} 模型与思考强度", 'Claude Code');
+  }
+  const agyChoice = document.getElementById('choice-agy-settings') as HTMLButtonElement | null;
+  if (agyChoice) {
+    agyChoice.hidden = !modelSettingsEnabled() || !bound || !available.includes('agy')
+      || state.capabilities?.agy_models !== true;
+    agyChoice.disabled = choiceBusy;
   }
   if (document.getElementById('model-settings-btn')) {
     syncModelSettings(showModels);
@@ -1260,7 +1643,8 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     const toggle = document.getElementById('choice-fast') as HTMLButtonElement;
     toggle.disabled = !bound || choiceBusy || speedGroup.hidden;
     toggle.setAttribute('aria-checked', String(value));
-    toggle.title = value ? tr("本单使用 Fast。切换为标准速度后，当前对话会记住选择。") : tr("本单使用标准速度。开启 Fast 后，当前对话会记住选择。");
+    toggle.title = isDshPanel ? (value ? tr("本单使用 Fast。点击切换为标准速度。") : tr("本单使用标准速度。点击开启 Fast。"))
+      : value ? tr("本单使用 Fast。切换为标准速度后，当前对话会记住选择。") : tr("本单使用标准速度。开启 Fast 后，当前对话会记住选择。");
     toggle.setAttribute('aria-description', toggle.title);
   }
   const unknown = fast === 'inherit' && state.configured_fast == null;
@@ -1276,7 +1660,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     btn.hidden = fast === 'inherit';
     btn.disabled = choiceBusy;
   });
-  const toolbarFast = control.querySelector?.<HTMLButtonElement>('#route-fast [data-fast]');
+  const toolbarFast = document.querySelector<HTMLButtonElement>('#route-fast [data-fast]');
   if (toolbarFast) {
     toolbarFast.dataset.source = fast;
     toolbarFast.title = unknown ? tr("跟随项目配置，当前速度待确认。点击开启 Fast。") : speedHint(fast, enabled);
@@ -1297,8 +1681,15 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   const waiting = !!pending && bound;
   const sendingTo = pending && confirmingDispatches.get(pending.dispatch_id);
   const verifying = !!pending && choiceChecks.has(pending.dispatch_id);
-  (document.getElementById('cancel-pending') as HTMLButtonElement).disabled = !waiting || choiceBusy || !!sendingTo || verifying;
-  if (!pending) deferredDispatch = '';
+  const cancelPending = document.getElementById('cancel-pending') as HTMLButtonElement;
+  cancelPending.hidden = isDshPanel;
+  cancelPending.disabled = !waiting || choiceBusy || !!sendingTo || verifying;
+  const deferButton = document.getElementById('defer-dsh-choice');
+  if (deferButton) deferButton.hidden = !isDshPanel;
+  if (!pending) {
+    deferredDispatch = '';
+    pendingModelDraft = undefined;
+  }
   const show = waiting && !sendingTo && !verifying && deferredDispatch !== pending!.dispatch_id;
   reopen.hidden = !waiting || show || !!sendingTo || verifying;
   document.getElementById('choice-summary')!.textContent = pending?.prompt || '';
@@ -1310,7 +1701,7 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     const key = (btn.dataset.pick || btn.dataset.routePick) as Executor;
     const info = state.executors?.[key];
     btn.disabled = !bound || choiceBusy || !!(btn.dataset.pick && (sendingTo || verifying))
-      || info?.available === false || !!(btn.dataset.pick === 'dsh' && requested);
+      || ((key === 'claude' || key === 'agy') && !info?.available) || info?.available === false || !!(btn.dataset.pick && ((key !== 'codex' && requested) || (key !== 'dsh' && pending?.requested_dsh_model)));
     if (btn.dataset.routePick) {
       btn.setAttribute('aria-pressed', String(route === key));
       btn.dataset.unavailable = String(info?.available === false);
@@ -1320,9 +1711,9 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
     if (btn.dataset.routePick) btn.setAttribute('aria-label', destination);
   });
   const missing = bound && state.executors ? Object.values(state.executors).filter(e => !e.available) : [];
-  const reason = missing.length === 2 ? missing.map(e => e.reason).filter(Boolean).join(' · ') : '';
+  const reason = !available.length ? missing.map(e => e.reason).filter(Boolean).join(' · ') : '';
   const detect = document.getElementById('menu-detect');
-  if (detect) detect.hidden = !bound || demoMode;
+  if (detect) detect.hidden = !bound || demoMode || isDshPanel;
   const progress = sendingTo ? tr("正在派给 {0}…", executorLabel(sendingTo)) : verifying ? tr("正在确认待派任务…") : choiceBusy ? tr("正在保存…") : choiceError;
   const message = [progress, reason].filter(Boolean).join(' · ');
   document.getElementById('choice-notice')!.textContent = message;
@@ -1345,9 +1736,10 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
 }
 
 async function confirmDispatch(executor: Executor): Promise<void> {
+  if (!dispatchEnabled()) return;
   const pending = state.pending_choice;
   const conversation = state.conversation_id;
-  if (!app || choiceBusy || !pending || !conversation) return;
+  if (!(isDshPanel ? dshConversationBound() : app) || choiceBusy || !pending || !conversation) return;
   const id = pending.dispatch_id;
   if (confirmingDispatches.has(id) || dispatchedChoices.has(id) || choiceChecks.has(id)) return;
   const speed = executor === 'codex' ? {codex_speed: choiceFastEnabled(pending) ? 'fast' : 'standard'} : {};
@@ -1360,7 +1752,29 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   choiceError = '';
   render();
   try {
-    const response = await app.callServerTool({name:'confirm_monitor_dispatch', arguments:{
+    if (isDshPanel) {
+      const edits = executor === 'claude' || executor === 'agy' ? undefined : pendingEdits(id, executor);
+      const codexModel = edits?.model ?? pending.requested_codex_model;
+      const dshModel = edits?.model ?? pending.requested_dsh_model;
+      const dshSubagents = state.dsh_allow_subagents === false ? false
+        : edits?.allow_subagents ?? pending.requested_dsh_allow_subagents ?? state.dsh_allow_subagents;
+      const codexSpeed = choiceSpeedDraft?.dispatchId === id ? speed.codex_speed : pending.codex_speed;
+      const fallback = tr("未收到派单回执，请重试");
+      const {receipt} = await dispatchApi<{receipt?: {dispatch_id?: string}}>('/api/dispatch/confirm', fallback, {
+        conversation_id: conversation, dispatch_id: id, prompt: pending.prompt,
+        cwd: pending.cwd ?? state.catalog_cwd ?? '', mode: pending.mode ?? 'write',
+        effort: edits?.effort ?? pending.effort ?? 'medium', executor,
+        ...(executor === 'codex' && codexSpeed && {codex_speed: codexSpeed}),
+        ...(executor === 'codex' && codexModel && {model: codexModel}),
+        ...(executor === 'dsh' && dshModel && {dsh_model: dshModel}),
+        ...(executor === 'dsh' && dshSubagents !== undefined && {dsh_allow_subagents: dshSubagents}),
+      });
+      if (!receipt || typeof receipt !== 'object' || (receipt.dispatch_id && receipt.dispatch_id !== id)) throw Error(fallback);
+      dispatchedChoices.add(id);
+      if (state.conversation_id === conversation && state.pending_choice?.dispatch_id === id) state.pending_choice = null;
+      return;
+    }
+    const response = await app!.callServerTool({name:'confirm_monitor_dispatch', arguments:{
       dispatch_id:id, executor, conversation_id:conversation, ...speed, ...preference,
       ...(conversation === hostConversation && hostCatalogCwd ? {cwd:hostCatalogCwd} : {}),
     }});
@@ -1378,6 +1792,11 @@ async function confirmDispatch(executor: Executor): Promise<void> {
     applyIncoming(pinnedTarget?.dispatchId === id ? data : {...data, focus_dispatch_id:undefined, focus_session_id:undefined});
   } catch (error) {
     if (dispatchedChoices.has(id)) return;
+    if (isDshPanel) {
+      if (state.conversation_id === conversation) choiceError = error instanceof Error ? error.message : tr("未收到派单回执，请重试");
+      if (pinnedTarget?.dispatchId === id) pinnedTarget = null;
+      return;
+    }
     // Keep the choice locked across reconnects until a fresh ledger snapshot arrives.
     choiceChecks.set(id, {conversation, focusOnStart:false, error:error instanceof Error ? error.message : String(error)});
     if (state.conversation_id !== conversation) return;
@@ -1386,10 +1805,16 @@ async function confirmDispatch(executor: Executor): Promise<void> {
   } finally {
     confirmingDispatches.delete(id);
     if (state.conversation_id === conversation) render();
+    if (isDshPanel) {
+      stateEpoch++;
+      lastFingerprint = '';
+      void pollNow();
+    }
   }
 }
 
 async function submitSetting(name: string, args: Record<string, unknown>): Promise<boolean> {
+  if (!dispatchEnabled()) return false;
   if (demoMode) {
     switch (name) {
       case 'set_monitor_executor':
@@ -1405,18 +1830,42 @@ async function submitSetting(name: string, args: Record<string, unknown>): Promi
     return true;
   }
   const defaults = name === 'save_new_chat_models';
-  if (!app || choiceBusy || (defaults ? !state.new_chat_defaults : !state.conversation_id)) return false;
+  if (choiceBusy || (isDshPanel ? !(defaults ? dshModelDefaultsBound() : dshConversationBound())
+    : !app || (defaults ? !state.new_chat_defaults : !state.conversation_id))) return false;
   const conversation = state.conversation_id;
   const epoch = ++stateEpoch;
   const request = ++settingRequest;
-  const modelSetting = defaults || name === 'save_codex_model_settings' || name === 'save_dsh_model_settings';
+  const modelSetting = defaults || name === 'save_codex_model_settings' || name === 'save_dsh_model_settings'
+    || name === 'save_agy_model_settings';
   if (name === 'set_monitor_executor') switchingRoute = {conversation, executor: args.executor as Executor};
   if (modelSetting) modelError = '';
   choiceBusy = true;
   choiceError = '';
   render();
   try {
-    const res = await app.callServerTool({
+    if (isDshPanel) {
+      const actions: Record<string, string> = {
+        set_monitor_executor: 'executor', set_codex_dispatch_speed: 'codex_speed',
+        save_codex_model_settings: 'codex_model', save_dsh_model_settings: 'dsh_model',
+        save_agy_model_settings: 'agy_model',
+      };
+      const action = defaults ? (args.executor === 'dsh' ? 'dsh_model' : 'codex_model') : actions[name];
+      const fallback = tr("保存失败，请重试");
+      if (!action) throw Error(fallback);
+      const {allow_subagents, ...setting} = args;
+      if (defaults) delete setting.executor;
+      if (Object.keys(setting).length) {
+        await dispatchApi('/api/dispatch/settings', fallback, {...setting, conversation_id: conversation || '', action});
+      }
+      if (action === 'dsh_model' && allow_subagents !== undefined) {
+        if (!dispatchEnabled() || request !== settingRequest || conversation !== state.conversation_id) return false;
+        await dispatchApi('/api/dispatch/settings', fallback, {
+          conversation_id: conversation || '', action: 'dsh_allow_subagents', allow_subagents,
+        });
+      }
+      return request === settingRequest && conversation === state.conversation_id;
+    }
+    const res = await app!.callServerTool({
       name, arguments: defaults ? args : { ...args, conversation_id: conversation, ...(conversation === hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}) },
     });
     if (request !== settingRequest || conversation !== state.conversation_id) return false;
@@ -1438,8 +1887,9 @@ async function submitSetting(name: string, args: Record<string, unknown>): Promi
     if (request === settingRequest) {
       switchingRoute = undefined;
       choiceBusy = false;
-      if (epoch !== stateEpoch) lastFingerprint = '';
+      if (epoch !== stateEpoch || isDshPanel) lastFingerprint = '';
       render();
+      if (isDshPanel) void pollNow();
     }
   }
 }
@@ -1471,6 +1921,7 @@ function waitingBadge(session: Session): string {
 }
 
 function renderQuestionNotices(): void {
+  if (readOnly) return;
   const bar = document.getElementById('question-notices');
   if (!bar) return;
   const notices = state.pending_questions || [];
@@ -1596,6 +2047,7 @@ function questionCards(turn: Turn, owned: boolean): string {
       cards.push(submittedQuestionCard(draft.receipt));
       continue;
     }
+    if (readOnly) continue;
     const questions = (q?.questions || []).map((item, i) => {
       const approval = q?.source === 'codex_approval';
       const title = approval ? approvalQuestion(questionTitle(item), item.approval_label_lines) : questionTitle(item);
@@ -1696,7 +2148,7 @@ function renderMultiTaskDeck(cohort: Session[], retainedMeters: Set<string>, now
     else if (s.status === 'failed') status = tr("✕ 执行失败");
     else if (s.status === 'aborted') status = tr("■ 已中止");
     const title = esc(taskTitle(s));
-    const html = `<span class="mt-card-top"><span class="mt-exec">${executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${executorLabel(executor)}</span>${chip}<span class="mt-title" title="${title}">${title}</span>${waitingBadge(s) || `<span class="mt-status ${statusClass}">${status}</span>`}</span>
+    const html = `<span class="mt-card-top"><span class="mt-exec">${executorIcon(executor, true)}${executorLabel(executor)}</span>${chip}<span class="mt-title" title="${title}">${title}</span>${waitingBadge(s) || `<span class="mt-status ${statusClass}">${status}</span>`}</span>
       <span class="mt-card-bottom"><span class="mt-activity${activity.waiting ? ' is-waiting' : ''}" title="${esc(activity.text)}">${esc(activity.text)}</span><span class="mt-view-tag">${selected ? tr("正在查看") : tr("查看日志")}</span></span>${progress}`;
     const previousKey = existing.has(s.session_id) ? s.session_id : s.dispatch_ids?.find(id => existing.has(id));
     const card = existing.get(previousKey) || document.createElement('button');
@@ -1809,7 +2261,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   }
 
   // Group sessions by project directory (most recently active project first)
-  type ProjectGroup = { key: string; name: string; root: string; hasRunning: boolean; sessions: Session[] };
+  type ProjectGroup = { key: string; name: string; root: string; hasRunning: boolean; sessions: Session[]; hidden?: boolean };
   const groups: ProjectGroup[] = [];
   const groupMap = new Map<string, ProjectGroup>();
   const historyIds = state.history_session_ids ? new Set(state.history_session_ids) : null;
@@ -1825,33 +2277,47 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     if (s.status === 'running') g.hasRunning = true;
     g.sessions.push(s);
   }
+  const hiddenProjects = typeof isWebMode !== 'undefined' && isWebMode ? (state.hidden_projects || []) : [];
+  const hiddenGroups: ProjectGroup[] = showHiddenProjects
+    ? hiddenProjects.filter(h => !groupMap.has(h.key)).map(h => ({
+        key: h.key, name: h.name || tr("未命名项目"), root: h.root || '', hasRunning: false, sessions: [], hidden: true,
+      }))
+    : [];
+  const displayGroups = [...groups, ...hiddenGroups];
+  const projectActionButton = (g: ProjectGroup) => typeof isWebMode === 'undefined' || !isWebMode ? '' : g.hidden
+    ? `<button type="button" class="proj-action" data-project-restore="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("恢复项目")}" title="${tr("恢复项目")}">${tr("恢复")}</button><button type="button" class="proj-action" data-project-delete="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("删除项目")}" title="${tr("删除项目")}">${projectTrashIcon}</button>`
+    : `<button type="button" class="proj-action" data-project-hide="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("隐藏项目")}" title="${tr("隐藏项目")}">${projectHideIcon}</button><button type="button" class="proj-action" data-project-delete="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("删除项目")}" title="${tr("删除项目")}">${projectTrashIcon}</button>`;
+  const governanceRow = hiddenProjects.length || showHiddenProjects
+    ? `<div class="project-governance"><button type="button" data-show-hidden aria-pressed="${showHiddenProjects}">${showHiddenProjects ? tr("隐藏已隐藏项目") : tr("显示已隐藏项目")}${hiddenProjects.length ? tr("（{0}）", hiddenProjects.length) : ''}</button></div>`
+    : '';
 
   // Sidebar rows depend on task metadata. A new log event alone does not
   // invalidate either layout or the duplicate-title/time disambiguation.
   const picker = document.getElementById('task-picker') as HTMLDetailsElement | null;
   const sideEl = document.getElementById('side-list');
   const menusKey = (picker || sideEl) && JSON.stringify([language, new Date().toDateString(), selectedSid, state.history_session_ids,
-    [...userToggledGroups], list.map(s => [s.session_id, s.project_key, s.project, s.project_root, s.cwd,
+    conversationGovernanceEnabled(), showHiddenProjects, hiddenProjects.map(h => [h.key, h.name, h.root]), [...userToggledGroups],
+    list.map(s => [s.session_id, s.project_key, s.project, s.project_root, s.cwd,
       s.executor, s.direction, s.status, taskTitle(s), s.turns.length, s.turns[0]?.started_ms,
       s.turns.length ? turnModel(s.turns[s.turns.length - 1]) : s.model, !!s.dispatch_ids?.length, waitingBadge(s)]),
     list.length === sessions.length ? [] : sessions.map(s => [s.session_id, s.project_key || s.cwd || s.project, taskTitle(s), s.turns[0]?.started_ms])]);
   const menusChanged = !!menusKey && menusKey !== previousMenusKey;
   if (menusKey) previousMenusKey = menusKey;
-  const groupOpen = (g: ProjectGroup, index: number) => userToggledGroups.get('proj:' + g.key)
-    ?? (g.hasRunning || index === 0 || g.sessions.some(s => s.session_id === selectedSid));
+  const groupOpen = (g: ProjectGroup, index: number) => g.hidden || (userToggledGroups.get('proj:' + g.key)
+    ?? (g.hasRunning || index === 0 || g.sessions.some(s => s.session_id === selectedSid)));
   if (menusChanged && picker) {
     const active = list.find(s => s.session_id === selectedSid);
-    const avatar = (s: Session) => s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG;
+    const avatar = (s: Session) => executorIcon(s.executor, true);
     const trigger = document.getElementById('task-trigger')!;
     trigger.innerHTML = active ? `${avatar(active)}<span class="task-trigger-title">${esc(taskTitle(active))}</span>${waitingBadge(active) || `<span class="task-count">${tr("{0}轮", active.turns.length)}</span>`}`
       : `<span class="task-trigger-title">${tr("暂无历史任务")}</span>`;
     const menu = document.getElementById('task-options')!;
-    const html = groups.map((g, i) => `<details class="task-section" data-key="proj:${esc(g.key)}" ${groupOpen(g, i) ? 'open' : ''}>
-      <summary class="task-group" aria-label="${esc(g.name)}" title="${esc(g.root)}">${PROJECT_ICONS}<span class="proj-name">${esc(g.name)}</span><span class="proj-count">${g.sessions.length}</span></summary>
+    const html = displayGroups.map((g, i) => `<details class="task-section${g.hidden ? ' is-hidden-project' : ''}" data-key="proj:${esc(g.key)}" ${groupOpen(g, i) ? 'open' : ''}>
+      <summary class="task-group" aria-label="${esc(g.name)}" title="${esc(g.root)}">${PROJECT_ICONS}<span class="proj-name">${esc(g.name)}</span><span class="proj-count">${g.sessions.length}</span>${projectActionButton(g)}</summary>
       ${g.sessions.map(s => conversationRow(s, 'task-options', `<button type="button" class="task-option" data-sid="${esc(s.session_id)}" aria-current="${s.session_id === selectedSid}" title="${esc(taskTitle(s))}">
         <span class="task-avatar">${avatar(s)}</span><span class="task-copy"><span class="task-title">${esc(taskTitle(s))}</span>
         <small>${waitingBadge(s) || sessionMeta(s)}</small></span>
-        <span class="task-tick" aria-hidden="true">${s.session_id === selectedSid ? '✓' : ''}</span></button>`)).join('')}</details>`).join('');
+        <span class="task-tick" aria-hidden="true">${s.session_id === selectedSid ? '✓' : ''}</span></button>`)).join('')}</details>`).join('') + governanceRow;
     if (html !== compactListHtml) {
       const previous = document.activeElement as HTMLElement | null;
       const focused = previous?.closest<HTMLButtonElement>('.task-option')?.dataset.sid;
@@ -1868,15 +2334,15 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
   // Wide sidebar: collapsible project groups
   if (menusChanged && sideEl) {
-    const sideHtml = groups.length
-      ? groups
+    const sideHtml = displayGroups.length
+      ? displayGroups
           .map((g, gi) => {
             const dKey = `proj:${g.key}`;
             const isOpen = groupOpen(g, gi);
             const itemsHtml = g.sessions
               .map((s) => {
                 const firstPrompt = taskTitle(s);
-                const dirIcons = s.direction === 'local_codex' ? `<span class="dir-icons" title="${tr("独立 Codex")}">` + MINI_OPENAI_SVG + '</span>' : `<span class="dir-icons" title="Antigravity → ${executorLabel(s.executor)}">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${s.executor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}</span>`;
+                const dirIcons = s.direction === 'local_codex' ? `<span class="dir-icons" title="${tr("独立 Codex")}">` + MINI_OPENAI_SVG + '</span>' : `<span class="dir-icons" title="Antigravity → ${executorLabel(s.executor)}">${MINI_GEMINI_SVG}${MINI_ARROW_SVG}${executorIcon(s.executor, true)}</span>`;
                 return conversationRow(s, 'side-list', `
                   <button class="side-item ${s.session_id === selectedSid ? 'active' : ''}" data-executor="${s.executor || 'codex'}" data-sid="${esc(s.session_id)}">
                     <div class="side-item-head">
@@ -1889,18 +2355,19 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               .join('');
 
             return `
-              <details class="proj-group" data-key="${esc(dKey)}" ${isOpen ? 'open' : ''}>
+              <details class="proj-group${g.hidden ? ' is-hidden-project' : ''}" data-key="${esc(dKey)}" ${isOpen ? 'open' : ''}>
                 <summary class="proj-head" title="${esc(g.root)}">
                   ${PROJECT_ICONS}
                   <span class="proj-name">${esc(g.name)}</span>
                   ${g.hasRunning ? '<span class="status-dot running"></span>' : ''}
                   <span class="proj-count">${g.sessions.length}</span>
+                  ${projectActionButton(g)}
                 </summary>
                 <div class="proj-items">${itemsHtml}</div>
               </details>`;
           })
-          .join('')
-      : `<div class="empty-side">${tr("暂无历史派单")}</div>`;
+          .join('') + governanceRow
+      : governanceRow || `<div class="empty-side">${tr(readOnly ? "暂无本机会话" : "暂无历史派单")}</div>`;
 
     if (sideHtml !== wideListHtml) {
       const previous = document.activeElement as HTMLElement | null;
@@ -1941,7 +2408,15 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
       lastRoundMarkup = [];
       lastRenderedSid = null;
       feedEl.textContent = tr("正在加载执行记录…");
-      if (metaEl) metaEl.textContent = taskTitle(sess);
+      if (metaEl) {
+        metaEl.setAttribute('aria-busy', 'true');
+        metaEl.innerHTML = `
+          <div class="thread-title-group" title="${esc(sess.cwd)}">
+            <div class="thread-title-row"><span class="thread-name">${esc(sess.project)}</span></div>
+            <div class="thread-sub" role="status"><span class="who">${executorIcon(sess.executor, true)}${esc(executorLabel(sess.executor))}</span>
+              <span class="info"><span>${tr("正在加载执行记录…")}</span></span></div>
+          </div>`;
+      }
     }
     return;
   }
@@ -1961,7 +2436,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const now = displayTime();
   renderMultiTaskDeck(cohort, retainedMeters, now);
 
-  const currentFollowup = document.getElementById('followup-current');
+  const currentFollowup = readOnly ? null : document.getElementById('followup-current');
   if (!sess) {
     renderContext();
     if (currentFollowup) currentFollowup.textContent = followupLabel(state.pending_choice?.followup_mode ?? (demoMode ? state.followup_mode : undefined));
@@ -1977,8 +2452,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     feedEl.innerHTML = `
       <div class="empty-chat">
         <div class="empty-emblem">✦</div>
-        <div class="empty-title">${tr("暂无执行记录")}</div>
-        <div class="empty-sub">${tr("任务启动后，这里会显示执行过程和回复。")}</div>
+        <div class="empty-title">${tr(readOnly ? "暂无本机会话" : "暂无执行记录")}</div>
+        <div class="empty-sub">${tr(readOnly ? "本机 Codex 保存会话后，会显示在这里。" : "任务启动后，这里会显示执行过程和回复。")}</div>
       </div>`;
     return;
   }
@@ -1993,6 +2468,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const tok = activeTurn?.tokens;
 
   if (metaEl) {
+    metaEl.removeAttribute('aria-busy');
     metaEl.setAttribute?.('data-executor', activeExecutor);
     const dirLabel = sess.direction === 'local_codex' ? tr("独立 Codex") : executorLabel(activeExecutor);
     const subBits = [
@@ -2008,7 +2484,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           <span class="thread-name">${esc(sess.project)}</span>
           ${waitingBadge(sess) || (sess.status === 'running' ? `<span class="header-run-dot" title="${tr("执行中")}"></span>` : '')}
         </div>
-        <div class="thread-sub"><span class="who">${activeExecutor === 'dsh' ? MINI_DSH_SVG : MINI_OPENAI_SVG}${esc(dirLabel)}</span><span class="info">${subBits.filter(Boolean).map(bit => `<span>${esc(bit!)}</span>`).join('')}</span></div>
+        <div class="thread-sub"><span class="who">${executorIcon(activeExecutor, true)}${esc(dirLabel)}</span><span class="info">${subBits.filter(Boolean).map(bit => `<span>${esc(bit!)}</span>`).join('')}</span></div>
       </div>`;
   }
 
@@ -2070,7 +2546,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
           ? (inheritedModel || inheritedEffort ? runLabel(inheritedModel, inheritedEffort, t.status) : '')
           : runLabel(t.dispatcher_model, t.dispatcher_effort, t.status);
       const execLabel = runLabel(turnModel(t), t.effort, t.status, executor === 'codex' && ['priority', 'fast'].includes(t.service_tier || ''));
-      const executorAvatar = executor === 'dsh' ? DSH_SVG : OPENAI_SVG;
+      const executorAvatar = executorIcon(executor);
       const executorAvatarCls = 'avatar-cx';
       const executorOnRight = false;
 
@@ -2281,7 +2757,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
             ${execSpeaker}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
-              ${(received.status === 'running' || received.worker_running) && received.cancel_token && received.dispatch_id ? `<details class="workspace-path" data-key="${esc(cancelKey)}" ${expandedKeys.has(cancelKey) ? 'open' : ''}>
+              ${!readOnly && (received.status === 'running' || received.worker_running) && received.cancel_token && received.dispatch_id ? `<details class="workspace-path" data-key="${esc(cancelKey)}" ${expandedKeys.has(cancelKey) ? 'open' : ''}>
                 <summary>${tr("中止本单")}</summary><button type="button" class="older-events" data-stop-job="${esc(received.dispatch_id)}" data-run="${esc(received.cancel_token)}"${stopState?.pending ? ' disabled' : ''}>${esc(stopState?.message || tr("确认中止这笔 {0} 任务", executorName))}</button></details>` : ''}
               ${t.workspace_kind === 'worktree' ? `<details class="workspace-path" data-key="${esc(tKey)}:worktree" ${expandedKeys.has(tKey + ':worktree') ? 'open' : ''}><summary>${tr("本对话的 Git 工作副本")}</summary><code>${esc(t.cwd)}</code></details>` : ''}
               ${usageDetails(t.tokens, t === latest ? sess.tokens_used : undefined, tKey + ':usage')}
@@ -2311,7 +2787,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
                       ${fileChipsHtml}
                     </div>`
                   : isRun && (executor !== 'dsh' || (!waitingCall && t.events.length > 0))
-                    ? `<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>${executor === 'dsh' ? tr("等待 DSH 下一步") : tr("Codex 正在整理执行结果...")}</span></div>`
+                    ? `<div class="thinking-line"><span class="typing-dots"><span></span><span></span><span></span></span><span>${executor === 'dsh' ? tr("等待 DSH 下一步") : executor === 'claude' ? tr("Claude Code 正在整理执行结果…") : executor === 'agy' ? tr("Antigravity 正在整理执行结果…") : tr("Codex 正在整理执行结果...")}</span></div>`
                     : fileChipsHtml
               }
             </div>
@@ -2320,12 +2796,12 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
       const parent = received.dispatch_id;
       const owned = received.conversation_id && (!hostConversation || received.conversation_id === hostConversation);
-      const composing = parent && owned && !received.pending_questions?.length && (canContinue(received) ||
+      const composing = !readOnly && parent && owned && !received.pending_questions?.length && (canContinue(received) ||
         (received === latest && (received.worker_running || received.status === 'running')) || replyDrafts.has(parent));
       return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}"${received.origin ? ` data-origin="${esc(received.origin)}"` : ''}>${agBubble}${codexBubble}
         ${parent && received.conversation_id ? questionCards(received, !!owned) : ''}
         ${composing ? `<details class="reply-drawer" data-key="${esc(tKey)}:reply" ${expandedKeys.has(tKey + ':reply') ? 'open' : ''}>
-          <summary><span>${canSteer(received) ? tr("插队补充") : tr("回复并继续")}</span><small></small></summary>
+          <summary><span>${canSteer(received) ? (executor === "claude" || executor === "agy" ? tr("安排下一轮") : tr("插队补充")) : tr("回复并继续")}</span><small></small></summary>
           <form class="reply-compose" data-parent="${esc(parent)}">
           <textarea rows="2" required data-editor="reply:${esc(parent)}" maxlength="1000000" aria-label="${tr("回复本轮")}" placeholder="${tr("写下给执行器的回复…")}"></textarea>
           <div class="reply-actions"><small></small><button type="submit">${tr("回复并继续")}</button></div>
@@ -2395,13 +2871,16 @@ function isDashboardState(value: unknown): value is DashboardState {
   const data = value as DashboardState;
   if (data.changed === false) return typeof data.fingerprint === 'string' && !!data.fingerprint;
   if ([data.fingerprint, data.focus_session_id, data.focus_dispatch_id, data.catalog_cwd].some((value) => value !== undefined && typeof value !== 'string')) return false;
-  const validExecutor = (value: unknown) => value === 'codex' || value === 'dsh';
+  const validExecutor = (value: unknown) => executors.some(executor => executor === value);
   if (data.conversation_id !== undefined && typeof data.conversation_id !== 'string') return false;
   if (data.history_session_ids !== undefined && (!Array.isArray(data.history_session_ids)
       || !data.history_session_ids.every(id => typeof id === 'string'))) return false;
   if (data.route_executor != null && !validExecutor(data.route_executor)) return false;
+  if (data.history_scope !== undefined && data.history_scope !== 'all' && data.history_scope !== 'current') return false;
+  if (data.supports_history_scope !== undefined && typeof data.supports_history_scope !== 'boolean') return false;
   if (data.pending_choice != null && (typeof data.pending_choice.dispatch_id !== 'string' || typeof data.pending_choice.prompt !== 'string')) return false;
-  if (data.executors && [data.executors.codex, data.executors.dsh].some((e) => typeof e?.available !== 'boolean')) return false;
+  if (data.executors && executors.some(key => (key !== 'claude' && key !== 'agy' || data.executors?.[key])
+      && typeof data.executors?.[key]?.available !== 'boolean')) return false;
   return Array.isArray(data.sessions) && data.sessions.every((session) =>
     session && (session.executor === undefined || validExecutor(session.executor)) && typeof session.session_id === 'string' && Array.isArray(session.turns)
     && (session.dispatch_ids === undefined || (Array.isArray(session.dispatch_ids) && session.dispatch_ids.every((id) => typeof id === 'string')))
@@ -2448,11 +2927,13 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
   if (resumeClock) scheduleClock();
   if (next.fingerprint) lastFingerprint = next.fingerprint;
   if (next.changed === false) {
+    settleHistoryScope(next);
+    historyScopeBaselineReset = false;
     updateQuota();
     return;
   }
   const updateNotice = document.getElementById('service-update');
-  if (updateNotice) updateNotice.hidden = (next.history_version || 0) >= 3 || !next.sessions?.length;
+  if (updateNotice) updateNotice.hidden = isDshPanel || (next.history_version || 0) >= 3 || !next.sessions?.length;
   if (state.conversation_id !== next.conversation_id) choiceError = '';
   if (next.conversation_id && next.conversation_id !== state.conversation_id) {
     try { autoFollow = localStorage.getItem('ag_monitor_follow:' + next.conversation_id) !== 'off'; } catch { /* embedded storage may be disabled */ }
@@ -2517,10 +2998,13 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
     const currentSelected = scoped.find(s => s.session_id === selectedSid);
     const keepSelection = !reset && currentSelected &&
       (currentSelected.status === 'running' || currentSelected.session_id === inspectedSession);
-    if (!preserveSelection && !keepSelection && autoFollow && newest && !pinnedTarget && !document.activeElement?.closest('.reply-compose, .question-card')
+    const baselineOnly = historyScopeBaselineReset;
+    if (!preserveSelection && !baselineOnly && !keepSelection && autoFollow && newest && !pinnedTarget
+        && !document.activeElement?.closest('.reply-compose, .question-card')
         && (!reset || newest.s.status === 'running' && !viewedConversation)) selectedSid = newest.s.session_id;
     if (ordered.length) followedStart = Math.max(followedStart, ordered[0].started);
     observedRounds = new Set(ordered.map((r) => r.key));
+    historyScopeBaselineReset = false;
   }
   const cliVersion = next.executors?.codex.version;
   if (cliVersion !== state.executors?.codex.version && dialogModelExecutor === 'codex') {
@@ -2531,6 +3015,8 @@ function applyIncoming(next: DashboardState, preserveSelection = false): void {
     }
   }
   state = next;
+  historyScopeBaselineReset = false;
+  settleHistoryScope(next);
   releasePanel?.localVersion(cliVersion);
   const explicitFocus = !!(next.focus_session_id || next.focus_dispatch_id);
   if (explicitFocus) {
@@ -2576,7 +3062,11 @@ async function loadEarlier(button: HTMLButtonElement): Promise<void> {
     const params = {session_id: session.session_id, turn_id: turn.turn_id, dispatch_id: turn.dispatch_id || ''};
     let page: EventPage | undefined;
     if (isWebMode) {
-      const response = await fetch('/api/history?' + new URLSearchParams({...params, before:String(before)}));
+      const scope = isDshPanel ? {
+        history_scope: allHistory ? 'all' : 'current',
+        conversation_id: viewedConversation || state.conversation_id || '',
+      } : {};
+      const response = await fetch('/api/history?' + new URLSearchParams({...params, before:String(before), ...scope}));
       if (response.ok) page = await response.json();
     } else if (app) {
       const response = await app.callServerTool({name: 'get_monitor_events', arguments: {
@@ -2616,7 +3106,11 @@ async function loadTurnText(button: HTMLButtonElement): Promise<void> {
     while (true) {
       let page: {text?: unknown; next?: unknown} | undefined;
       if (isWebMode) {
-        const response = await fetch('/api/text?' + new URLSearchParams({...params, start:String(start)}));
+        const scope = isDshPanel ? {
+          history_scope: allHistory ? 'all' : 'current',
+          conversation_id: viewedConversation || state.conversation_id || '',
+        } : {};
+        const response = await fetch('/api/text?' + new URLSearchParams({...params, start:String(start), ...scope}));
         if (response.ok) page = await response.json();
       } else if (app) {
         const response = await app.callServerTool({name:'get_monitor_text', arguments:{...params, ...scope, start}});
@@ -2731,7 +3225,11 @@ function startPanelTimers() {
   document.addEventListener?.('visibilitychange', syncPanelVisibility);
   window.addEventListener('pagehide', () => { paneUnloaded = true; syncPanelVisibility(); });
   window.addEventListener('pageshow', () => { paneUnloaded = false; syncPanelVisibility(); });
-  document.getElementById('codex-quota-card')?.addEventListener?.('toggle', scheduleClock);
+  document.getElementById('codex-quota-card')?.addEventListener?.('toggle', () => {
+    quotaCardOpen = !!document.getElementById('codex-quota-card')?.matches?.(':popover-open');
+    if (quotaCardOpen) void pollNow();
+    scheduleClock();
+  });
   if (typeof IntersectionObserver !== 'undefined') {
     if (!isWebMode) {
       paneObserver = new IntersectionObserver(entries => {
@@ -2768,14 +3266,28 @@ async function pollNow(): Promise<void> {
   const check = pendingCheck?.conversation === conversation ? pendingCheck : undefined;
   const requestedSession = pinnedTarget?.sessionId || selectedSid || '';
   let sentRefresh = false;
+  let sentForce = false;
+  let sentAgyForce = false;
+  let retryForce = false;
+  const wantAgy = quotaCardOpen || state.route_executor === 'agy';
+  sentAgyForce = forceAgyQuotaPending;
+  forceAgyQuotaPending = false;
   try {
     let data: unknown;
     if (isWebMode) {
       const params = new URLSearchParams({last_fingerprint: lastFingerprint, query: searchQuery,
         session_id: requestedSession, dispatch_id: pinnedTarget?.dispatchId || ''});
       if (selectedSid) params.set('preview', '1');
-      const deckConversation = viewedConversation ?? (searchQuery ? state.conversation_id : undefined);
+      const boundConversation = viewedConversation || state.conversation_id || '';
+      const deckConversation = viewedConversation
+        ?? ((searchQuery || (isDshPanel && !allHistory)) ? boundConversation || undefined : undefined);
       if (deckConversation != null) params.set('conversation_id', deckConversation);
+      if (isDshPanel) params.set('history_scope', allHistory ? 'all' : 'current');
+      sentForce = forceQuotaPending;
+      forceQuotaPending = false;
+      if (sentForce) params.set('quota', 'force');
+      if (sentAgyForce) params.set('agy_quota', 'force');
+      else if (wantAgy) params.set('agy_quota', 'want');
       const resp = await fetch('/api/state?' + params, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       data = await resp.json();
@@ -2784,12 +3296,16 @@ async function pollNow(): Promise<void> {
       if (!connected || epoch !== stateEpoch) return;
       sentRefresh = refreshExecutors;
       refreshExecutors = false;
+      sentForce = forceQuotaPending;
+      forceQuotaPending = false;
       const res = await app.callServerTool({
         name: 'get_codex_state',
         arguments: {
           ...(conversation ? { conversation_id: conversation } : {}),
           ...(hostConversation && hostCatalogCwd ? {cwd: hostCatalogCwd} : {}),
           ...(state.supports_history_previews && selectedSid ? {preview_history:true} : {}),
+          ...(sentForce ? {quota: 'force'} : {}),
+          ...(sentAgyForce ? {agy_quota: 'force'} : wantAgy ? {agy_quota: 'want'} : {}),
           last_fingerprint: check ? '' : lastFingerprint, all_history: allHistory, query: searchQuery, refresh_executors: sentRefresh,
           limit: allHistory ? 15 : 50, include_conversation_tasks: true,
           session_id: requestedSession,
@@ -2801,7 +3317,21 @@ async function pollNow(): Promise<void> {
     }
     if (epoch !== stateEpoch) return;
     if (!isDashboardState(data)) throw new Error('Invalid dashboard state');
-    if (!savingLanguage && localeAtRequest === languageRevision && (data.language === 'en' || data.language === 'zh-CN')) {
+    if (isDshPanel) {
+      const supported = Object.hasOwn(data as object, 'history_scope');
+      (data as DashboardState).supports_history_scope = supported;
+      if (!supported) (data as DashboardState).history_scope = 'all';
+      state.supports_history_scope = supported;
+    }
+    let redrawCapability = false;
+    if (isDshPanel && (data.changed !== false || Object.hasOwn(data, 'capabilities'))) {
+      const before = state.capabilities;
+      state.capabilities = data.capabilities;
+      redrawCapability = before?.dispatch !== data.capabilities?.dispatch || before?.models !== data.capabilities?.models
+        || before?.delete !== data.capabilities?.delete;
+    }
+    if (!panelLanguage && !savingLanguage && localeAtRequest === languageRevision &&
+        (data.language === 'en' || data.language === 'zh-CN')) {
       displayLanguage(data.language);
     }
     let next = data;
@@ -2819,16 +3349,42 @@ async function pollNow(): Promise<void> {
       }
     }
     quietPolls = data.changed === false ? Math.min(6, quietPolls + 1) : 0;
+    if (readOnly) {
+      lastReadOnlySync = Date.now();
+      if (readOnlySyncFailed) {
+        showReadOnlySyncError(false);
+        redrawCapability ||= isDshPanel;
+      }
+    }
     applyIncoming(next, check?.focusOnStart === false);
+    if (redrawCapability) render();
     if (selectedSid !== requestedSession && state.sessions?.some(s => s.session_id === selectedSid && s.history_preview)) {
       window.setTimeout(() => { if (epoch === stateEpoch) void pollNow(); }, 0);
     }
     setLiveBadge(true, "实时同步");
   } catch {
     if (sentRefresh) refreshExecutors = true;
-    if (epoch === stateEpoch) setLiveBadge(false, "重连中");
+    if (sentForce) { forceQuotaPending = true; retryForce = true; }
+    if (sentAgyForce) { forceAgyQuotaPending = true; retryForce = true; }
+    if (epoch === stateEpoch) {
+      setLiveBadge(false, "重连中");
+      if (isDshPanel && historyScopePending) {
+        allHistory = lastGoodHistoryScope;
+        historyScopePending = false;
+        historyScopeFailed = tr("切换历史范围失败，请重试");
+        syncHistoryScopeControls();
+      }
+      if (readOnly && !readOnlySyncFailed) {
+        showReadOnlySyncError(true);
+        if (isDshPanel) render();
+      }
+    }
   } finally {
-    if (pollInFlight === epoch) { pollInFlight = null; schedulePoll(); }
+    if (pollInFlight === epoch) {
+      pollInFlight = null;
+      schedulePoll();
+      if ((forceQuotaPending || forceAgyQuotaPending) && !retryForce) window.setTimeout(() => { void pollNow(); }, 0);
+    }
   }
 }
 
@@ -2842,6 +3398,14 @@ let languageRevision = 0;
 let savingLanguage = false;
 let translateShell: ReturnType<typeof bindShell>;
 
+function showReadOnlySyncError(failed: boolean): void {
+  readOnlySyncFailed = failed;
+  const banner = document.getElementById('readonly-sync')!;
+  banner.hidden = !failed;
+  const detail = lastReadOnlySync ? tr("上次刷新于 {0}。", new Date(lastReadOnlySync).toLocaleTimeString(language)) : '';
+  banner.querySelector('[role="status"]')!.textContent = failed ? [tr("无法读取本机会话。"), detail].filter(Boolean).join(' ') : '';
+}
+
 function displayLanguage(next: Language): void {
   if (next === language) return;
   translateShell(next);
@@ -2851,6 +3415,7 @@ function displayLanguage(next: Language): void {
   if (labelKey) document.documentElement.dataset.syncLabel = tr(labelKey);
   const badge = document.getElementById('live-text');
   if (badge?.dataset.label) badge.textContent = tr(badge.dataset.label);
+  if (readOnlySyncFailed) showReadOnlySyncError(true);
   releasePanel?.redraw();
 }
 
@@ -2858,7 +3423,8 @@ async function chooseLanguage(next: Language): Promise<void> {
   const dialog = document.getElementById('language-dialog') as HTMLDialogElement;
   if (savingLanguage) return;
   if (next === language) { dialog.close(); return; }
-  if (demoMode) {
+  if (demoMode || readOnly) {
+    if (readOnly) panelLanguage = next;
     state.language = next;
     displayLanguage(next);
     dialog.close();
@@ -2958,6 +3524,10 @@ function wireOverflowMenu(): void {
   matchMedia('(max-width: 780px)').addEventListener('change', () => close());
 }
 
+// DSH keeps the route control in the header at every width. The former
+// breakpoint move into a duplicate dialog split the same state across two
+// entry points and is intentionally gone.
+
 
 function modelOptions(): HTMLButtonElement[] {
   return Array.from(document.getElementById('model-options')!.querySelectorAll<HTMLButtonElement>('[role="option"]'));
@@ -2995,59 +3565,117 @@ function setModelListOpen(open: boolean, focusIndex?: number): void {
   if (focusIndex !== undefined) modelOptions().at(focusIndex)?.focus();
 }
 
-function syncModelSelection(saved: string): void {
+function syncModelSelection(saved: string, inherit?: boolean): void {
   for (const option of modelOptions()) {
-    option.setAttribute('aria-selected', String(option.dataset.model === saved));
+    const selected = inherit !== undefined
+      ? (inherit ? option.dataset.inherit === '1' : option.dataset.inherit !== '1' && option.dataset.model === saved)
+      : option.dataset.model === saved;
+    option.setAttribute('aria-selected', String(selected));
   }
 }
 
-type ModelEdits = {policy?: NonNullable<DashboardState['codex_model_policy']>; model?: string; effort?: string; allow_subagents?: boolean};
+type ModelEdits = {policy?: NonNullable<DashboardState['codex_model_policy']>; model?: string; effort?: string; fallback?: string; allow_subagents?: boolean; inherit?: boolean};
 let modelDraft: ModelEdits = {};
-let toolbarModelExecutor: Executor = 'codex';
-let dialogModelExecutor: Executor = 'codex';
+let pendingModelDraft: {dispatchId: string; values: Partial<Record<ModelExecutor, ModelEdits>>} | undefined;
+function pendingEdits(dispatchId: string, executor: ModelExecutor): ModelEdits | undefined {
+  return pendingModelDraft?.dispatchId === dispatchId ? pendingModelDraft.values[executor] : undefined;
+}
+
+let toolbarModelExecutor: ModelExecutor = 'codex';
+let dialogModelExecutor: ModelExecutor = 'codex';
 
 function emptyModelExecutors(): Executor[] {
-  if (!app || state.pending_choice) return [];
+  if (!modelSettingsEnabled() || !(isDshPanel ? dshConversationBound() || dshModelDefaultsBound() : app) || state.pending_choice) return [];
   if (!state.new_chat_defaults && (!state.conversation_id || state.sessions?.length || state.route_executor
       || state.conversation_id !== (hostConversation || viewedConversation || state.conversation_id))) return [];
   return (['codex', 'dsh'] as const).filter(key => state.executors?.[key].available && settingsFor(key).policy);
 }
 
-function settingsFor(executor: Executor) {
-  if (executor === 'dsh') return {policy: state.dsh_model_policy, model: state.default_dsh_model,
-    effort: state.next_dsh_effort, allow_subagents: state.dsh_allow_subagents ?? true, managed: false, requested: null};
+function settingsFor(executor: ModelExecutor) {
+  if (executor === 'agy') {
+    const pending = state.pending_choice;
+    const requested = pending?.requested_agy_model;
+    return {policy: 'allow_override' as const,
+      model: requested != null ? requested : (state.default_agy_model || ''),
+      defaultModel: state.default_agy_model || '',
+      effort: '', fallback: '', allow_subagents: true, managed: false, requested,
+      inherit: !!pending && requested == null};
+  }
+  if (executor === 'claude') {
+    const pending = state.pending_choice;
+    const requested = pending?.requested_claude_model;
+    return {policy: 'allow_override' as const,
+      model: requested || state.default_claude_model,
+      effort: requested != null ? pending?.requested_claude_effort : state.next_claude_effort,
+      fallback: pending?.requested_claude_fallback ?? state.claude_fallback,
+      allow_subagents: true, managed: false, requested};
+  }
+  if (executor === 'dsh') {
+    const pending = isDshPanel ? state.pending_choice : undefined;
+    const requested = pending?.requested_dsh_model;
+    return {policy: state.dsh_model_policy, model: requested || state.default_dsh_model,
+      effort: requested ? pending?.effort : state.next_dsh_effort,
+      fallback: '',
+      allow_subagents: state.dsh_allow_subagents === false ? false : pending?.requested_dsh_allow_subagents ?? true,
+      managed: false, requested};
+  }
   const requested = state.pending_choice?.requested_codex_model;
   return {policy: state.codex_model_policy, model: requested || state.default_codex_model,
     effort: requested ? state.pending_choice?.effort : state.next_codex_effort,
+    fallback: '',
     allow_subagents: true, managed: !!state.model_policy_managed, requested};
 }
 
 function editedModelSettings() {
   const saved = settingsFor(dialogModelExecutor);
+  if (dialogModelExecutor === 'agy') {
+    const input = document.getElementById('model-id') as HTMLInputElement;
+    const typing = !document.getElementById('model-manual')!.hidden && input.value !== input.defaultValue;
+    const inherit = !typing && (modelDraft.inherit !== undefined ? !!modelDraft.inherit
+      : modelDraft.model === undefined ? !!saved.inherit : false);
+    const model = typing ? input.value.trim() : inherit ? saved.defaultModel || ''
+      : modelDraft.model ?? saved.model ?? '';
+    const configured = catalogModels.find(item => item.configured);
+    const row = model ? catalogModels.find(item => item.model === model) : configured;
+    return {policy: 'allow_override' as const, model, effort: '', fallback: '',
+      allow_subagents: true, row, configured, inherit};
+  }
   const policy = saved.managed ? saved.policy : modelDraft.policy ?? saved.policy;
   const input = document.getElementById('model-id') as HTMLInputElement;
-  const typing = policy === 'allow_override' && !document.getElementById('model-manual')!.hidden
-    && input.value !== input.defaultValue;
+  const typing = !document.getElementById('model-manual')!.hidden && input.value !== input.defaultValue;
   const model = typing ? input.value.trim() : modelDraft.model ?? saved.model ?? '';
   const configured = catalogModels.find(item => item.configured);
   const requested = saved.requested;
+  const fallback = dialogModelExecutor === 'claude'
+    ? modelDraft.fallback ?? saved.fallback ?? '' : '';
+  if (dialogModelExecutor === 'claude') {
+    const effective = requested || model;
+    const claudeRow = effective ? catalogModels.find(item => item.model === effective) : configured;
+    let effort = modelDraft.effort ?? saved.effort ?? '';
+    if (claudeRow?.efforts?.length && effort && !claudeRow.efforts.includes(effort)) effort = '';
+    return {policy: 'allow_override' as const, model, effort, fallback, allow_subagents: true,
+      row: claudeRow, configured};
+  }
   const effective = requested || (policy === 'allow_override' && model);
   const row = effective ? catalogModels.find(item => item.model === effective) : configured;
   let effort = modelDraft.effort ?? saved.effort ?? '';
   const changed = policy !== saved.policy || policy === 'allow_override' && model !== (saved.model || '');
   const advanced = dialogModelExecutor === 'codex' && ['max', 'ultra', 'persistent'].includes(effort);
-  if ((changed || requested || advanced) && row?.efforts?.length && !row.efforts.includes(effort)) effort = '';
+  if ((changed || requested || advanced) && row && (isDshPanel || row.efforts?.length) && !row.efforts?.includes(effort)) effort = '';
   if (changed && !row && advanced) effort = '';
   const allow_subagents = dialogModelExecutor === 'dsh' ? (modelDraft.allow_subagents ?? saved.allow_subagents) : true;
-  return {policy, model, effort, allow_subagents, row, configured};
+  return {policy, model, effort, fallback, allow_subagents, row, configured};
 }
 
 function editModelSettings(changes: ModelEdits): void {
   const saved = settingsFor(dialogModelExecutor);
+  if (Object.hasOwn(changes, 'model')) delete modelDraft.inherit;
+  if (changes.inherit) delete modelDraft.model;
   Object.assign(modelDraft, changes);
   if (modelDraft.policy === saved.policy) delete modelDraft.policy;
-  if (modelDraft.model === (saved.model || '')) delete modelDraft.model;
+  if (dialogModelExecutor !== 'agy' && modelDraft.model === (saved.model || '')) delete modelDraft.model;
   if (modelDraft.effort === (saved.effort || '')) delete modelDraft.effort;
+  if (modelDraft.fallback === (saved.fallback || '')) delete modelDraft.fallback;
   if (modelDraft.allow_subagents === saved.allow_subagents) delete modelDraft.allow_subagents;
   modelError = '';
   syncModelSettings(true);
@@ -3057,60 +3685,86 @@ function syncModelSettings(available: boolean): void {
   const trigger = document.getElementById('model-settings-btn') as HTMLButtonElement;
   const dialog = document.getElementById('model-settings') as HTMLDialogElement;
   const toolbar = settingsFor(toolbarModelExecutor);
-  const enabled = toolbar.policy === 'allow_override';
+  const claude = toolbarModelExecutor === 'claude';
+  const agy = toolbarModelExecutor === 'agy';
+  const enabled = claude || agy || toolbar.policy === 'allow_override';
   const preset = enabled ? toolbar.model || '' : '';
-  const label = preset || (enabled ? tr("自定义") : tr("跟随配置"));
+  const label = agy ? (toolbar.inherit ? tr("沿用对话模型") : preset || tr("使用 CLI 默认模型"))
+    : preset || (claude ? tr("跟随配置") : enabled ? tr("自定义") : tr("跟随配置"));
   const effortLabel = toolbar.effort || tr("智能分档");
   trigger.hidden = !available;
   trigger.classList.toggle('has-preset', !!preset);
-  trigger.classList.toggle('follows-config', toolbar.policy === 'inherit_only');
+  trigger.classList.toggle('follows-config', claude ? !preset : agy ? !preset && !toolbar.inherit : toolbar.policy === 'inherit_only');
   trigger.classList.toggle('has-effort', !!toolbar.effort);
-  trigger.title = tr("当前对话的 {0} 模型：{1}，思考强度：{2}", executorLabel(toolbarModelExecutor), label, effortLabel);
+  trigger.title = agy ? tr("当前对话的 {0} 模型：{1}", executorLabel(toolbarModelExecutor), label)
+    : tr("当前对话的 {0} 模型：{1}，思考强度：{2}", executorLabel(toolbarModelExecutor), label, effortLabel);
   trigger.setAttribute('aria-label', trigger.title);
   document.getElementById('model-entry-brand')!.textContent = executorLabel(toolbarModelExecutor) + ' ';
   document.getElementById('model-entry-value')!.textContent = label;
-  document.getElementById('model-entry-effort')!.textContent = effortLabel;
+  const toolbarEffort = document.getElementById('model-entry-effort')!;
+  toolbarEffort.textContent = effortLabel;
+  toolbarEffort.hidden = agy;
   if (!dialog.open) return;
   const fromChoice = dialog.dataset.pending;
-  const valid = fromChoice ? fromChoice === state.pending_choice?.dispatch_id && state.executors?.[dialogModelExecutor].available
+  const agyAllowed = dialogModelExecutor !== 'agy' || state.capabilities?.agy_models === true;
+  const valid = modelSettingsEnabled() && agyAllowed && (fromChoice ? fromChoice === state.pending_choice?.dispatch_id && state.executors?.[dialogModelExecutor].available
     : dialog.dataset.empty === 'true' ? emptyModelExecutors().includes(dialogModelExecutor)
-    : available && dialogModelExecutor === toolbarModelExecutor;
+    : available && dialogModelExecutor === toolbarModelExecutor);
   if (!valid || dialog.dataset.conversation !== (state.conversation_id || '')) { dialog.close(); return; }
   const saved = settingsFor(dialogModelExecutor);
   const edit = editedModelSettings();
-  document.getElementById('model-title')!.textContent = state.new_chat_defaults
+  const singleDispatch = isDshPanel && !!fromChoice;
+  const claudeDialog = dialogModelExecutor === 'claude';
+  const agyDialog = dialogModelExecutor === 'agy';
+  document.getElementById('model-title')!.textContent = agyDialog ? tr("Antigravity 模型") : state.new_chat_defaults
     ? tr("新对话的 {0} 默认模型", executorLabel(dialogModelExecutor)) : tr("{0} 模型", executorLabel(dialogModelExecutor));
-  document.getElementById('model-preset-label')!.textContent = saved.requested ? tr("本单指定模型") : tr("默认模型");
+  const requested = saved.requested;
+  document.getElementById('model-preset-label')!.textContent = (agyDialog ? requested != null : !!requested)
+    ? tr("本单指定模型") : tr("默认模型");
   for (const id of ['model-preset-label', 'effort-title', 'next-effort', 'dsh-subagent-title']) {
     const field = document.getElementById(id);
-    if (field) field.title = saved.requested ? tr("仅本单生效")
+    if (field) field.title = saved.requested || singleDispatch ? tr("仅本单生效")
       : state.new_chat_defaults ? tr("新对话的默认模型") : tr("仅当前对话生效");
   }
   const subSection = document.getElementById('dsh-subagent-section');
   const subToggle = document.getElementById('dsh-allow-subagents') as HTMLButtonElement | null;
   if (subSection && subToggle) {
     subSection.hidden = dialogModelExecutor !== 'dsh';
-    subToggle.disabled = choiceBusy;
+    subToggle.disabled = choiceBusy || (singleDispatch && state.dsh_allow_subagents === false);
     subToggle.setAttribute('aria-checked', String(edit.allow_subagents));
     const subState = document.getElementById('dsh-subagent-state');
     if (subState) subState.textContent = edit.allow_subagents ? tr("开") : tr("关");
   }
-  const custom = edit.policy === 'allow_override';
+  const custom = agyDialog || claudeDialog || edit.policy === 'allow_override';
+  const policyGroup = document.getElementById('model-policy');
+  if (policyGroup) policyGroup.hidden = claudeDialog || agyDialog;
   for (const button of dialog.querySelectorAll<HTMLButtonElement>('[data-model-policy]')) {
     button.setAttribute('aria-pressed', String(button.dataset.modelPolicy === edit.policy));
-    button.disabled = !!saved.managed || !!saved.requested || choiceBusy;
+    button.disabled = !!saved.managed || !!saved.requested || singleDispatch || choiceBusy;
     button.setAttribute('aria-disabled', String(button.disabled || choiceBusy));
   }
   document.getElementById('model-managed')!.hidden = !saved.managed;
   const manualToggle = document.getElementById('model-manual-toggle') as HTMLButtonElement;
-  manualToggle.hidden = !custom || !!saved.requested;
+  manualToggle.hidden = agyDialog ? false : !custom || (!!saved.requested && !claudeDialog);
   manualToggle.disabled = choiceBusy;
   (document.getElementById('model-id') as HTMLInputElement).disabled = choiceBusy;
+  const effortSection = document.getElementById('effort-picker');
+  if (effortSection) effortSection.hidden = agyDialog;
+  const fallbackSection = document.getElementById('claude-fallback-section');
+  if (fallbackSection) fallbackSection.hidden = !claudeDialog;
+  const fallbackInput = document.getElementById('claude-fallback') as HTMLInputElement | null;
+  if (fallbackInput) {
+    fallbackInput.disabled = choiceBusy;
+    if (document.activeElement !== fallbackInput) {
+      fallbackInput.value = edit.fallback || '';
+    }
+    fallbackInput.defaultValue = edit.fallback || '';
+  }
   if (!custom) {
     setModelListOpen(false);
     toggleManualModel(false);
   }
-  syncModelSelection(edit.model);
+  syncModelSelection(edit.model, agyDialog ? edit.inherit : undefined);
   const status = document.getElementById('model-status')!;
   (document.getElementById('model-confirm') as HTMLButtonElement).disabled = choiceBusy;
   status.textContent = choiceBusy ? tr("正在保存…") : modelError;
@@ -3122,33 +3776,61 @@ function syncModelSettings(available: boolean): void {
   }
 }
 
-type CatalogModel = {model: string; efforts?: string[]; configured?: boolean};
-const demoCatalog: Record<Executor, CatalogModel[]> = {
+type CatalogModel = {id?: string; model: string; label?: string; efforts?: string[]; configured?: boolean;
+  family?: string; familyLabel?: string; variant?: string | null; inherit?: boolean};
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const demoCatalog: Record<ModelExecutor, CatalogModel[]> = {
   codex: [{model: 'gpt-6.2-astra', efforts: ['low', 'medium', 'high', 'xhigh'], configured: true}],
   dsh: [
     {model: 'deepseek/deepseek-chat', efforts: ['medium', 'high'], configured: true},
     {model: 'deepseek/deepseek-reasoner', efforts: ['medium', 'high']},
   ],
+  claude: [{model: 'deepseek-flash[1m]', efforts: CLAUDE_EFFORTS, configured: true}],
+  agy: [
+    {id: 'gemini-4-neon-high', model: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)',
+     family: 'gemini-4-neon', familyLabel: 'Gemini 4 Neon', variant: 'high', efforts: [], configured: true},
+    {id: 'gemini-4-neon-xhigh', model: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)',
+     family: 'gemini-4-neon', familyLabel: 'Gemini 4 Neon', variant: 'xhigh', efforts: []},
+    {id: 'claude-opus-5-5-low', model: 'claude-opus-5-5-low', label: 'Claude Opus 5.5 (Low)',
+     family: 'claude-opus-5-5', familyLabel: 'Claude Opus 5.5', variant: 'low', efforts: []},
+  ],
+};
+const AGY_VARIANT_LABELS: Record<string, string> = {
+  none: "None（无）", low: "Low（低）", medium: "Medium（中）", high: "High（高）",
+  xhigh: "XHigh（极高）", max: "Max（最高）",
 };
 let catalogModels: CatalogModel[] = [];
 let unlistedConfiguredModel = '';
 function syncEffortOptions(): void {
-  const {policy, model, effort, row, configured} = editedModelSettings();
+  const {policy, model, effort, row, configured, inherit} = editedModelSettings();
+  const picker = document.getElementById('model-picker-btn') as HTMLButtonElement;
+  if (dialogModelExecutor === 'agy') {
+    picker.disabled = choiceBusy;
+    picker.setAttribute('aria-disabled', String(picker.disabled));
+    document.getElementById('model-picker-value')!.textContent = inherit ? tr("沿用对话模型")
+      : model ? (catalogModels.find(item => item.model === model)?.label || model) : tr("使用 CLI 默认模型");
+    const effortTrigger = document.getElementById('next-effort') as HTMLButtonElement | null;
+    if (effortTrigger) effortTrigger.disabled = true;
+    document.getElementById('effort-value')!.textContent = tr("智能分档");
+    document.getElementById('effort-model')!.textContent = '';
+    return;
+  }
   const enabled = policy === 'allow_override';
   const preset = enabled && model;
-  const picker = document.getElementById('model-picker-btn') as HTMLButtonElement;
   const requested = settingsFor(dialogModelExecutor).requested;
   picker.disabled = !!requested || !enabled || choiceBusy || !catalogModels.length;
   picker.setAttribute('aria-disabled', String(picker.disabled));
   document.getElementById('model-picker-value')!.textContent = preset
-    || (enabled ? tr("选择模型") : configured?.model || unlistedConfiguredModel || tr("{0} 默认模型", executorLabel(dialogModelExecutor)));
+    || (dialogModelExecutor === 'claude' ? configured?.model || tr("选择模型")
+      : enabled ? tr("选择模型") : configured?.model || unlistedConfiguredModel || tr("{0} 默认模型", executorLabel(dialogModelExecutor)));
   const trigger = document.getElementById('next-effort') as HTMLButtonElement | null;
   if (!trigger) return;
   const options = document.getElementById('effort-options')!;
+  const levels = dialogModelExecutor === 'claude' ? (row?.efforts?.length ? row.efforts : CLAUDE_EFFORTS) : row?.efforts;
   let hasLevels = false;
   for (const button of options.querySelectorAll<HTMLButtonElement>('[data-effort]')) {
     const level = button.dataset.effort!;
-    button.hidden = !!level && !row?.efforts?.includes(level);
+    button.hidden = !!level && !levels?.includes(level);
     hasLevels ||= !!level && !button.hidden;
     button.setAttribute('aria-pressed', String(level === effort));
     button.disabled = choiceBusy;
@@ -3158,6 +3840,7 @@ function syncEffortOptions(): void {
   document.getElementById('effort-value')!.textContent = effort || tr("智能分档");
   const hint = document.getElementById('effort-model')!;
   if (hasLevels) hint.textContent = requested ? tr("仅本单生效") : '';
+  else if (dialogModelExecutor === 'claude') hint.textContent = '';
   else if (unlistedConfiguredModel && (requested || preset || unlistedConfiguredModel) === unlistedConfiguredModel)
     hint.textContent = tr("当前 Codex CLI 未列出此模型，请检查 CLI 版本和路径。");
   else hint.textContent = tr("当前模型的可选档位暂不可用");
@@ -3165,25 +3848,81 @@ function syncEffortOptions(): void {
 
 function appendModelOptions(models: CatalogModel[]): void {
   const options = document.getElementById('model-options')!;
-  for (const row of models) {
+  const synthetic = (label: string, inherit: boolean) => {
     const option = document.createElement('button');
     option.type = 'button';
     option.tabIndex = -1;
     option.setAttribute('role', 'option');
-    option.dataset.model = row.model;
-    option.textContent = row.model;
-    option.title = row.model;
+    option.dataset.model = '';
+    if (inherit) option.dataset.inherit = '1';
+    option.textContent = label;
+    option.title = label;
     options.append(option);
+  };
+  if (dialogModelExecutor === 'agy') {
+    const settingsDialog = document.getElementById('model-settings') as HTMLDialogElement | null;
+    if (settingsDialog?.dataset.pending) synthetic(tr("沿用对话模型"), true);
+    synthetic(tr("使用 CLI 默认模型"), false);
+    const families: string[] = [];
+    const grouped = new Map<string, CatalogModel[]>();
+    for (const row of models) {
+      const family = row.family || row.model;
+      if (!grouped.has(family)) {
+        grouped.set(family, []);
+        families.push(family);
+      }
+      grouped.get(family)!.push(row);
+    }
+    for (const family of families) {
+      const rows = grouped.get(family)!;
+      const label = rows[0].familyLabel || family;
+      const group = document.createElement('div');
+      group.setAttribute('role', 'group');
+      group.setAttribute('aria-label', label);
+      group.className = 'model-option-group';
+      const heading = document.createElement('span');
+      heading.className = 'model-group-label';
+      heading.setAttribute('aria-hidden', 'true');
+      heading.textContent = label;
+      group.append(heading);
+      for (const row of rows) {
+        const option = document.createElement('button');
+        option.type = 'button';
+        option.tabIndex = -1;
+        option.setAttribute('role', 'option');
+        option.dataset.model = row.model;
+        const variant = row.variant ? tr(AGY_VARIANT_LABELS[row.variant] || row.variant) : '';
+        option.textContent = variant || row.label || row.model;
+        option.title = row.model;
+        option.setAttribute('aria-label', variant ? `${label} ${variant}` : (row.label || row.model));
+        group.append(option);
+      }
+      options.append(group);
+    }
+  } else {
+    for (const row of models) {
+      const option = document.createElement('button');
+      option.type = 'button';
+      option.tabIndex = -1;
+      option.setAttribute('role', 'option');
+      option.dataset.model = row.model;
+      option.textContent = row.label || row.model;
+      option.title = row.model;
+      options.append(option);
+    }
   }
-  syncModelSelection(editedModelSettings().model);
+  const edit = editedModelSettings();
+  syncModelSelection(edit.model, dialogModelExecutor === 'agy' ? edit.inherit : undefined);
 }
 
 function toggleManualModel(open: boolean): void {
   const form = document.getElementById('model-manual')!;
   if (open && form.hidden) {
     const input = document.getElementById('model-id') as HTMLInputElement;
-    input.defaultValue = input.value = editedModelSettings().model;
-    input.placeholder = input.value ? tr("留空可清除默认模型") : tr("输入模型 ID");
+    const current = editedModelSettings();
+    input.defaultValue = input.value = dialogModelExecutor === 'agy' && current.inherit ? '' : current.model;
+    input.placeholder = dialogModelExecutor === 'agy' ? tr("输入模型 ID")
+      : input.value ? tr("留空可清除默认模型") : tr("输入模型 ID");
     input.setAttribute('aria-invalid', 'false');
   }
   form.hidden = !open;
@@ -3194,7 +3933,7 @@ function toggleManualModel(open: boolean): void {
 
 let catalogRequest = 0;
 async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
-  if (!app && !demoMode) return;
+  if (!modelSettingsEnabled() || (!isDshPanel && !app && !demoMode)) return;
   const request = ++catalogRequest;
   const conversation = state.conversation_id;
   const status = document.getElementById('catalog-status')!;
@@ -3206,19 +3945,66 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
   status.textContent = tr("正在加载模型…");
   const current = () => dialog.open && request === catalogRequest && state.conversation_id === conversation;
   try {
-    const cwd = state.pending_choice?.cwd || (conversation === hostConversation ? hostCatalogCwd : '');
-    const reply = !demoMode && app ? await app.callServerTool({name: dialogModelExecutor === 'dsh' ? 'list_dsh_models' : 'list_codex_models',
+    const cwd = state.pending_choice?.cwd || (isDshPanel ? state.catalog_cwd : conversation === hostConversation ? hostCatalogCwd : '');
+    const apiCatalog = dialogModelExecutor === 'claude' || (isDshPanel && !demoMode);
+    const toolName = dialogModelExecutor === 'dsh' ? 'list_dsh_models'
+      : dialogModelExecutor === 'agy' ? 'list_agy_models' : 'list_codex_models';
+    const reply = !demoMode && app && !apiCatalog ? await app.callServerTool({name: toolName,
       arguments: {conversation_id: conversation || '', ...(cwd ? {cwd} : {})}}) : undefined;
     if (!current()) return;
-    const catalog = reply?.structuredContent as {models?: unknown; unlistedConfiguredModel?: unknown} | undefined;
+    type ModelCatalog = {models?: unknown; configured?: string | {model?: string | null; requested_model?: string | null; unlistedConfiguredModel?: string};
+      unlistedConfiguredModel?: string; fallback?: string | null; reason?: string;
+      catalog_status?: string; reason_code?: string | null};
+    const params = new URLSearchParams({executor: dialogModelExecutor});
+    if (conversation) params.set('conversation_id', conversation);
+    if (cwd) params.set('cwd', cwd);
+    const catalog = apiCatalog && !demoMode
+      ? await dispatchApi<ModelCatalog>('/api/models?' + params, tr("模型目录暂不可用"))
+      : reply?.structuredContent as ModelCatalog | undefined;
+    if (!current()) return;
     const models = demoMode ? demoCatalog[dialogModelExecutor] : catalog?.models;
-    const rows = Array.isArray(models) ? models.filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
-    if (!reply?.isError && dialogModelExecutor === 'codex' && typeof catalog?.unlistedConfiguredModel === 'string') {
-      unlistedConfiguredModel = catalog.unlistedConfiguredModel;
+    const rows = Array.isArray(models) ? models.map(row => row && typeof row.id === 'string' && !row.model
+      ? {...row, model: row.id} : row).filter((row): row is CatalogModel => typeof row?.model === 'string' && !!row.model) : [];
+    const configuredModel = typeof catalog?.configured === 'string' ? catalog.configured
+      : catalog?.configured && typeof catalog.configured === 'object' ? catalog.configured.model : undefined;
+    if (typeof configuredModel === 'string') {
+      const configured = rows.find(row => row.model === configuredModel);
+      if (configured) configured.configured = true;
+      else if (dialogModelExecutor === 'codex') unlistedConfiguredModel = configuredModel;
+    }
+    if (dialogModelExecutor === 'claude' && typeof catalog?.fallback === 'string' && !state.claude_fallback) {
+      state.claude_fallback = catalog.fallback;
+      const fallbackInput = document.getElementById('claude-fallback') as HTMLInputElement | null;
+      if (fallbackInput && document.activeElement !== fallbackInput) {
+        fallbackInput.value = catalog.fallback;
+        fallbackInput.defaultValue = catalog.fallback;
+      }
+    }
+    const unlisted = catalog?.unlistedConfiguredModel
+      ?? (typeof catalog?.configured === 'object' ? catalog.configured?.unlistedConfiguredModel : undefined);
+    if (!reply?.isError && dialogModelExecutor === 'codex' && typeof unlisted === 'string') {
+      unlistedConfiguredModel = unlisted;
       syncEffortOptions();
     }
-    if (reply?.isError || !rows.length) throw new Error();
-    if (dialogModelExecutor === 'dsh') {
+    if (reply?.isError && dialogModelExecutor !== 'agy') throw new Error(tr("模型目录暂不可用"));
+    if (!rows.length && dialogModelExecutor === 'claude') {
+      status.textContent = typeof catalog?.reason === 'string' && catalog.reason ? catalog.reason : tr("模型目录暂不可用");
+      catalogModels = [];
+      syncEffortOptions();
+      toggleManualModel(true);
+      return;
+    }
+    if (!rows.length && dialogModelExecutor === 'agy') {
+      catalogModels = [];
+      status.textContent = catalog?.catalog_status === 'unavailable'
+        ? tr("目录暂不可用，可手动输入模型 ID") : tr("模型目录不完整");
+      syncEffortOptions();
+      appendModelOptions([]);
+      toggleManualModel(true);
+      return;
+    }
+    if (!rows.length) throw new Error(tr("模型目录暂不可用"));
+    if (dialogModelExecutor === 'dsh' || dialogModelExecutor === 'claude') {
       const levels = document.getElementById('effort-options')!;
       for (const level of new Set(rows.flatMap(row => row.efforts || []))) {
         if (Array.from(levels.querySelectorAll<HTMLElement>('[data-effort]')).some(b => b.dataset.effort === level)) continue;
@@ -3234,10 +4020,27 @@ async function loadModelOptions(dialog: HTMLDialogElement): Promise<void> {
     catalogModels = rows;
     syncEffortOptions();
     appendModelOptions(rows);
-    status.textContent = '';
-  } catch {
+    if (dialogModelExecutor === 'agy') {
+      const selected = editedModelSettings();
+      const missing = !selected.inherit && !!selected.model && !rows.some(row => row.model === selected.model);
+      status.textContent = catalog?.catalog_status === 'partial' ? tr("模型目录不完整")
+        : catalog?.catalog_status === 'stale' || catalog?.catalog_status === 'unavailable'
+          ? tr("目录暂不可用，可手动输入模型 ID")
+          : missing ? tr("当前目录未列出此模型") : '';
+    } else {
+      status.textContent = '';
+    }
+  } catch (error) {
     if (!current()) return;
-    status.textContent = tr("模型目录暂不可用");
+    if (dialogModelExecutor === 'agy') {
+      catalogModels = [];
+      status.textContent = tr("目录暂不可用，可手动输入模型 ID");
+      syncEffortOptions();
+      appendModelOptions([]);
+      toggleManualModel(true);
+      return;
+    }
+    status.textContent = isDshPanel && error instanceof Error ? error.message : tr("模型目录暂不可用");
     if (!settingsFor(dialogModelExecutor).requested && editedModelSettings().policy === 'allow_override') toggleManualModel(true);
   }
 }
@@ -3301,8 +4104,10 @@ function wireModelSettings(): void {
   };
   window.addEventListener('resize', alignMenus);
   settingsBody.addEventListener('scroll', alignMenus);
-  const openSettings = (executor: Executor, pending = '', empty = false) => {
-    if (choiceBusy || (empty ? !emptyModelExecutors().includes(executor) : !state.conversation_id)) return;
+  const openSettings = (executor: ModelExecutor, pending = '', empty = false) => {
+    if (!modelSettingsEnabled() || choiceBusy
+        || (executor === 'agy' && state.capabilities?.agy_models !== true)
+        || (empty ? !emptyModelExecutors().includes(executor) : !state.conversation_id)) return;
     dialog.dataset.empty = String(empty);
     dialogModelExecutor = executor;
     dialog.dataset.executor = executor;
@@ -3312,7 +4117,7 @@ function wireModelSettings(): void {
     unlistedConfiguredModel = '';
     const levels = document.getElementById('effort-options');
     levels?.querySelectorAll('[data-native-effort]').forEach(button => button.remove());
-    modelDraft = {};
+    modelDraft = isDshPanel && (executor === 'dsh' || executor === 'claude') ? {...pendingEdits(pending, executor)} : {};
     delete dialog.dataset.queried;
     dialog.dataset.conversation = state.conversation_id || '';
     setEffortOpen(false);
@@ -3330,6 +4135,10 @@ function wireModelSettings(): void {
   if (effortButton) effortButton.onclick = () => openSettings('codex', state.pending_choice?.dispatch_id);
   const dshChoice = document.getElementById('choice-dsh-settings');
   if (dshChoice) dshChoice.onclick = () => openSettings('dsh', state.pending_choice?.dispatch_id);
+  const claudeChoice = document.getElementById('choice-claude-settings');
+  if (claudeChoice) claudeChoice.onclick = () => openSettings('claude', state.pending_choice?.dispatch_id);
+  const agyChoice = document.getElementById('choice-agy-settings');
+  if (agyChoice) agyChoice.onclick = () => openSettings('agy', state.pending_choice?.dispatch_id);
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
     catalogRequest++;
@@ -3345,7 +4154,9 @@ function wireModelSettings(): void {
   });
   const openList = (fromEnd = false) => {
     if (choiceBusy) return;
-    const selected = modelOptions().findIndex(option => option.dataset.model === editedModelSettings().model);
+    const edit = editedModelSettings();
+    const selected = modelOptions().findIndex(option => dialogModelExecutor === 'agy' && edit.inherit
+      ? option.dataset.inherit === '1' : option.dataset.model === edit.model);
     setModelListOpen(true, selected >= 0 ? selected : fromEnd ? -1 : 0);
   };
   pickerButton.onclick = () => { if (list.hidden) openList(); else setModelListOpen(false); };
@@ -3378,7 +4189,15 @@ function wireModelSettings(): void {
   };
   list.addEventListener('click', event => {
     const option = (event.target as Element).closest<HTMLButtonElement>('[role="option"]');
-    if (option?.dataset.model !== undefined) selectModel(option.dataset.model);
+    if (!option) return;
+    if (option.dataset.inherit === '1') {
+      if (choiceBusy) return;
+      setModelListOpen(false);
+      pickerButton.focus();
+      editModelSettings({inherit: true});
+      return;
+    }
+    if (option.dataset.model !== undefined) selectModel(option.dataset.model);
   });
   const closeListOutside = (event: Event) => {
     if (!list.hidden && !picker.contains(event.target as Node)) setModelListOpen(false);
@@ -3398,6 +4217,15 @@ function wireModelSettings(): void {
     modelError = '';
     syncModelSettings(true);
   };
+  const fallbackInput = document.getElementById('claude-fallback') as HTMLInputElement | null;
+  if (fallbackInput) {
+    fallbackInput.oninput = () => {
+      fallbackInput.setAttribute('aria-invalid', 'false');
+      modelError = '';
+      modelDraft.fallback = fallbackInput.value.trim();
+      syncModelSettings(true);
+    };
+  }
   const manualForm = document.getElementById('model-manual') as HTMLFormElement;
   const confirm = document.getElementById('model-confirm') as HTMLButtonElement;
   manualForm.onsubmit = event => {
@@ -3412,11 +4240,16 @@ function wireModelSettings(): void {
     };
   }
   confirm.onclick = async () => {
-    if (choiceBusy) return;
+    if (!modelSettingsEnabled() || choiceBusy) return;
     if (!manualForm.hidden && input.value !== input.defaultValue) {
       const model = input.value.replace(/^ +| +$/g, '');
-      if (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) {
-        modelError = tr("模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-");
+      const valid = dialogModelExecutor === 'claude'
+        ? /^[A-Za-z0-9][A-Za-z0-9._:/\[\]+-]{0,127}$/.test(model)
+        : /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model);
+      if (model && !valid) {
+        modelError = dialogModelExecutor === 'claude'
+          ? tr("Claude 模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-[]+")
+          : tr("模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-");
         input.setAttribute('aria-invalid', 'true');
         input.focus();
         syncModelSettings(true);
@@ -3425,13 +4258,104 @@ function wireModelSettings(): void {
       modelDraft.model = model;
     }
     input.setAttribute('aria-invalid', 'false');
-    const {policy, model, effort, allow_subagents} = editedModelSettings();
+    const {policy, model, effort, fallback, allow_subagents} = editedModelSettings();
+    if (dialogModelExecutor === 'agy' && !demoMode) {
+      const saved = settingsFor('agy');
+      const edit = editedModelSettings();
+      const dispatchId = dialog.dataset.pending || '';
+      const value = edit.inherit ? null : edit.model;
+      const changed = dispatchId ? value !== (saved.requested ?? null)
+        : (value || '') !== (saved.defaultModel || '');
+      if (changed) {
+        const args: Record<string, unknown> = {model: value};
+        if (dispatchId) args.dispatch_id = dispatchId;
+        const ok = await submitSetting('save_agy_model_settings', args);
+        if (!ok) return;
+      }
+      if (dispatchId && state.pending_choice?.dispatch_id === dispatchId) {
+        state.pending_choice.requested_agy_model = value;
+      } else if (!dispatchId) {
+        state.default_agy_model = (value as string) || null;
+      }
+      if (dialog.open) dialog.close();
+      lastFingerprint = '';
+      render();
+      if (isDshPanel) void pollNow();
+      return;
+    }
+    if (dialogModelExecutor === 'claude' && !demoMode) {
+      const saved = settingsFor('claude');
+      const draft = modelDraft;
+      const dispatchId = dialog.dataset.pending || '';
+      const calls: Array<[string, Record<string, unknown>]> = [];
+      if (model !== (saved.model || '')) calls.push(['claude_model', {model}]);
+      if (effort !== (saved.effort || '')) calls.push(['claude_effort', {effort}]);
+      if (fallback !== (saved.fallback || '')) calls.push(['claude_fallback', {fallback}]);
+      if (calls.length) {
+        choiceBusy = true;
+        modelError = '';
+        syncModelSettings(true);
+        try {
+          for (const [action, body] of calls) {
+            await dispatchApi('/api/dispatch/settings', tr("保存失败，请重试"), {
+              conversation_id: state.conversation_id || '', action, ...body,
+              ...(dispatchId ? {dispatch_id: dispatchId} : {}),
+            });
+          }
+          state.default_claude_model = model || null;
+          state.next_claude_effort = effort || null;
+          state.claude_fallback = fallback || null;
+          if (dispatchId && state.pending_choice?.dispatch_id === dispatchId) {
+            state.pending_choice.requested_claude_model = model || null;
+            state.pending_choice.requested_claude_effort = effort || null;
+            state.pending_choice.requested_claude_fallback = fallback || null;
+          }
+        } catch (error) {
+          modelError = error instanceof Error ? error.message : tr("保存失败，请重试");
+          choiceBusy = false;
+          syncModelSettings(true);
+          return;
+        }
+        choiceBusy = false;
+      }
+      if (dialog.open && draft === modelDraft) dialog.close();
+      lastFingerprint = '';
+      render();
+      if (isDshPanel) void pollNow();
+      return;
+    }
+    if (isDshPanel && dialog.dataset.pending) {
+      const dispatchId = dialog.dataset.pending;
+      if (state.pending_choice?.dispatch_id !== dispatchId || !dshConversationBound()) return;
+      const values = pendingModelDraft?.dispatchId === dispatchId ? pendingModelDraft.values : {};
+      values[dialogModelExecutor] = {
+        ...(policy === 'allow_override' && !settingsFor(dialogModelExecutor).requested && {model}),
+        effort,
+        ...(dialogModelExecutor === 'dsh' && {allow_subagents}),
+      };
+      pendingModelDraft = {dispatchId, values};
+      dialog.close();
+      render();
+      return;
+    }
     if (demoMode) {
-      if (dialogModelExecutor === 'dsh') {
+      if (dialogModelExecutor === 'claude') {
+        state.default_claude_model = model || null;
+        state.next_claude_effort = effort || null;
+        state.claude_fallback = fallback || null;
+      } else if (dialogModelExecutor === 'dsh') {
         state.dsh_model_policy = policy;
         if (policy === 'allow_override') state.default_dsh_model = model;
         state.next_dsh_effort = effort;
         state.dsh_allow_subagents = allow_subagents;
+      } else if (dialogModelExecutor === 'agy') {
+        const edit = editedModelSettings();
+        const dispatchId = dialog.dataset.pending || '';
+        if (dispatchId && state.pending_choice?.dispatch_id === dispatchId) {
+          state.pending_choice.requested_agy_model = edit.inherit ? null : edit.model;
+        } else {
+          state.default_agy_model = edit.model || null;
+        }
       } else {
         state.codex_model_policy = policy;
         if (policy === 'allow_override') state.default_codex_model = model;
@@ -3569,17 +4493,18 @@ function syncReply(form: HTMLFormElement): void {
   input.readOnly = !!draft?.sending;
   input.setCustomValidity(text.trim() ? '' : tr("请先填写回复。"));
   const steering = !canContinue(turn) && canSteer(turn);
+  const queued = steering && (turn?.executor === "claude" || turn?.executor === "agy");
   const sentSteer = steering && steerNotices.has(parent);
   form.dataset.mode = steering ? 'steer' : canContinue(turn) ? 'continue' : 'idle';
   form.dataset.steerSent = sentSteer ? '1' : '0';
-  input.placeholder = steering ? tr("输入插队补充指令，将在下一步介入…") : tr("写下给执行器的回复…");
+  input.placeholder = queued ? tr("写下下一轮的指令…") : steering ? tr("输入插队补充指令，将在下一步介入…") : tr("写下给执行器的回复…");
   const button = form.querySelector('button')!;
   button.disabled = (!canContinue(turn) && !steering) || input.readOnly;
-  button.textContent = input.readOnly ? tr("发送中…") : steering ? tr("插队发送") : tr("回复并继续");
+  button.textContent = input.readOnly ? tr("发送中…") : queued ? tr("安排下一轮") : steering ? tr("插队发送") : tr("回复并继续");
   form.querySelector('small')!.textContent = canContinue(turn)
     ? tr("发送后，将在原会话开始下一轮。")
     : steering
-      ? (steerNotices.get(parent) || tr("本轮正在执行，发送后将在下一步插队介入。"))
+      ? (steerNotices.get(parent) || (queued ? tr("本轮结束后，将在原会话开始下一轮。") : tr("本轮正在执行，发送后将在下一步插队介入。")))
       : turn?.worker_running || turn?.status === 'running'
         ? tr("本轮正在执行，可先写草稿。需要你确认时会提醒你，本轮结束后也可以继续。")
         : tr("请从最新可续跑轮次发送");
@@ -3604,7 +4529,7 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
     if (steering) {
       const steerArgs = {
         dispatch_id: parent, steer_id: draft.dispatchId, conversation_id: turn.conversation_id,
-        message: draft.text, delivery_mode: 'steer', fallback: 'continue', origin: 'panel',
+        message: draft.text, delivery_mode: turn.executor === 'claude' || turn.executor === 'agy' ? 'followup' : 'steer', fallback: 'continue', origin: 'panel',
       };
       type SteerResult = { steer_receipt?: { steer_id: string; delivery_state?: string; child_dispatch_id?: string }; error?: string };
       let result: SteerResult | undefined;
@@ -3627,7 +4552,7 @@ async function sendReply(form: HTMLFormElement): Promise<void> {
         pinResolved = false;
         runningAtPinRelease = null;
       } else {
-        steerNotices.set(parent, tr("插队指令已提交，将在下一步介入。"));
+        steerNotices.set(parent, turn.executor === "claude" || turn.executor === "agy" ? tr("已安排下一轮。") : tr("插队指令已提交，将在下一步介入。"));
       }
       stateEpoch++;
       lastFingerprint = '';
@@ -3710,6 +4635,84 @@ function wireFollowupHint(): void {
   });
   document.addEventListener('pointerdown', event => { if (!tip.hidden && !bar.contains(event.target as Node)) show(false); });
   document.addEventListener('keydown', event => { if (event.key === 'Escape' && !tip.hidden) show(false); });
+}
+
+function resolveConversationTarget(sid: string): Target | undefined {
+  if (!conversationGovernanceEnabled()) return;
+  const session = state.sessions?.find(s => s.session_id === sid);
+  if (!session || !session.dispatch_ids?.length) return;
+  const turns = session.turns || [];
+  const last = turns.at(-1);
+  // The latest displayed turn decides whether the row is unambiguous. A row
+  // whose last dispatch lost its owner is never repaired from the current page.
+  if (last?.dispatch_id && !turnOwner(session, last)) return;
+  const turn = [...turns].reverse().find(t => !!t.dispatch_id && !!turnOwner(session, t));
+  if (!turn?.dispatch_id) return;
+  const owner = turnOwner(session, turn);
+  if (!owner) return;
+  const running = turn.status === 'running' || turn.worker_running;
+  const stop = !readOnly && running && !!turn.cancel_token
+    ? {dispatch_id: turn.dispatch_id, run_token: turn.cancel_token, conversation_id: owner, all_history: allHistory}
+    : undefined;
+  return {
+    title: taskTitle(session), session_id: sid, dispatch_id: turn.dispatch_id,
+    conversation_id: owner, all_history: allHistory, stop,
+    mode: isWebMode ? 'monitor_only' : undefined,
+    // DSH does not offer a stop action here, so explain why deleting is unavailable.
+    blockedReason: isDshPanel && running ? tr("任务运行中，结束后可删除") : undefined,
+  };
+}
+
+async function requestConversationDeletion(target: Target, confirmation: string): Promise<DeleteReply> {
+  if (!conversationGovernanceEnabled()) throw Error(tr("当前面板不允许删除任务记录"));
+  const body = {
+    conversation_id: target.conversation_id, dispatch_id: target.dispatch_id,
+    session_id: target.session_id, mode: target.mode, all_history: target.all_history,
+    confirmation,
+  };
+  let result: DeleteReply | null | undefined;
+  let status = 0;
+  if (isWebMode) {
+    const response = await fetch('/api/conversation/delete', {
+      method: 'POST', headers: {'Content-Type': 'application/json', 'X-Monitor-Action': 'delete'},
+      body: JSON.stringify(body),
+    }).catch(() => { throw Error(tr("删除服务暂时不可用，请稍后重试")); });
+    status = response.status;
+    result = await response.json().catch(() => null);
+  } else if (app && connected) {
+    const reply = await app.callServerTool({name: 'delete_monitor_chat', arguments: body});
+    result = reply.structuredContent as DeleteReply | undefined;
+  } else {
+    throw Error(tr("面板尚未连接，请稍后重试"));
+  }
+  if (!result || typeof result !== 'object' || Array.isArray(result)) {
+    const failure = Error(status === 403 ? tr("请求来源无效，请刷新面板后重试") : tr("删除服务返回了无效响应")) as
+      Error & {code?: string; reason?: string};
+    failure.code = status === 403 ? 'forbidden' : 'invalid_response';
+    throw failure;
+  }
+  if (result.error || (!isWebMode && !app) || (isWebMode && status >= 400)) {
+    const failure = Error(result.error || `${tr("删除未完成")} (HTTP ${status || 0})`) as
+      Error & {code?: string; reason?: string};
+    failure.code = result.code;
+    failure.reason = result.reason;
+    throw failure;
+  }
+  return result;
+}
+
+function applyConversationDeletion(target: Target, ids: string[]): void {
+  stateEpoch++;
+  state.sessions = state.sessions?.filter(s => {
+    if (!ids.some(id => matchesDispatch(s, id))) return true;
+    // A native row can keep turns from another owner or residual records.
+    // Only drop it locally when every dispatch it represents was confirmed.
+    return (s.dispatch_ids || []).some(id => !ids.includes(id));
+  });
+  if (pinnedTarget?.sessionId === target.session_id || ids.includes(pinnedTarget?.dispatchId || '')) pinnedTarget = null;
+  lastFingerprint = '';
+  render();
+  void pollNow();
 }
 
 function wireControls(): void {
@@ -3798,6 +4801,7 @@ function wireControls(): void {
   });
   feed?.addEventListener('submit', event => {
     event.preventDefault();
+    if (readOnly) return;
     const form = event.target as HTMLFormElement;
     if (form.dataset.question) void sendQuestion(form);
     else void sendReply(form);
@@ -3815,44 +4819,33 @@ function wireControls(): void {
     const card = (event.target as Element).closest<HTMLButtonElement>('.mt-card');
     if (card?.dataset.sid) selectSession(card.dataset.sid);
   };
-  wireModelSettings();
+  if (!forceReadOnly) wireModelSettings();
   wireOverflowMenu();
-  refreshConversationMenu = wireConversationMenu(sid => {
-    if (demoMode) return;
-    const session = state.sessions?.find(s => s.session_id === sid);
-    const did = session?.dispatch_ids?.[0];
-    if (!session || !did) return;
-    const scope = {conversation_id:hostConversation || viewedConversation || state.conversation_id || '', all_history:isWebMode || allHistory};
-    const turn = session.turns.at(-1);
-    const stop = turn && (turn.status === 'running' || turn.worker_running) && turn.dispatch_id && turn.cancel_token
-      ? {...scope, dispatch_id:turn.dispatch_id, run_token:turn.cancel_token} : undefined;
-    return {...scope, session_id:sid, dispatch_id:did, title:taskTitle(session), stop};
-  }, async ({session_id, dispatch_id, conversation_id, all_history}, confirmation) => {
-    const args = {session_id, dispatch_id, conversation_id, all_history, confirmation};
-    let result: DeleteReply | undefined;
-    if (isWebMode) {
-      const response = await fetch('/api/conversation/delete', {method:'POST',
-        headers:{'Content-Type':'application/json', 'X-Monitor-Action':'delete'}, body:JSON.stringify(args)});
-      result = await response.json();
-    } else if (app && connected) {
-      const reply = await app.callServerTool({name:'delete_monitor_chat', arguments:args});
-      result = reply.structuredContent as DeleteReply | undefined;
-    }
-    if (!result || result.error) throw Error(result?.error || tr("请重新加载 Monitor MCP 后重试"));
-    return result;
-  }, (target, ids) => {
-    stateEpoch++;
-    state.sessions = state.sessions?.filter(s => s.session_id !== target.session_id && !ids.some(id => matchesDispatch(s, id)));
-    if (pinnedTarget?.sessionId === target.session_id || ids.includes(pinnedTarget?.dispatchId || '')) pinnedTarget = null;
-    lastFingerprint = '';
-    render();
-    void pollNow();
-  }, requestStop);
+  if (isWebMode) wireProjectGovernance();
+  // Wire once at boot. Governance capability can arrive later through polling,
+  // so it must not decide whether the document-level delegate exists.
+  refreshConversationMenu = wireConversationMenu(
+    sid => demoMode ? undefined : resolveConversationTarget(sid),
+    requestConversationDeletion, applyConversationDeletion, requestStop, !readOnly,
+    () => { lastFingerprint = ''; void pollNow(); });
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
+  const agyRouteIcon = document.getElementById('route-agy-icon');
+  if (agyRouteIcon) agyRouteIcon.innerHTML = MINI_GEMINI_SVG;
+  const claudeIcon = document.getElementById("choice-claude");
+  if (claudeIcon) claudeIcon.innerHTML = executorIcon("claude");
+  const agyIcon = document.getElementById("choice-agy");
+  if (agyIcon) agyIcon.innerHTML = executorIcon("agy");
   document.addEventListener?.('click', event => {
+    const projectButton = (event.target as Element).closest<HTMLButtonElement>('[data-project-hide],[data-project-delete],[data-project-restore],[data-show-hidden]');
+    if (projectButton) {
+      event.preventDefault();
+      event.stopPropagation();
+      void handleProjectAction(projectButton);
+      return;
+    }
     const stop = (event.target as Element).closest<HTMLButtonElement>('[data-stop-job]');
-    if (stop) {
+    if (stop && !readOnly) {
       const token = stop.dataset.run!;
       if (stopFeedback.get(token)?.pending) return;
       stopFeedback.set(token, {pending:true, message:tr("正在中止…")});
@@ -3920,12 +4913,14 @@ function wireControls(): void {
       render();
     };
     dialog.oncancel = (event) => { event.preventDefault(); later(); };
+    const defer = document.getElementById('defer-dsh-choice');
+    if (defer) defer.onclick = later;
     document.getElementById('cancel-pending')!.onclick = () => {
       if (state.pending_choice) void submitSetting('cancel_pending_dispatch', {dispatch_id: state.pending_choice.dispatch_id});
     };
     document.getElementById('reopen-choice')!.onclick = () => { deferredDispatch = ''; render(); };
   }
-  for (const [id, icon] of [['choice-source', GEMINI_SVG], ['choice-codex', OPENAI_SVG], ['choice-dsh', DSH_SVG]]) {
+  for (const [id, icon] of [['choice-source', GEMINI_SVG], ['choice-codex', OPENAI_SVG], ['choice-dsh', DSH_SVG], ['choice-agy', GEMINI_SVG]]) {
     const node = document.getElementById(id);
     if (node) node.innerHTML = icon;
   }
@@ -4003,17 +4998,9 @@ function wireControls(): void {
   }
   const scopes = [...document.querySelectorAll<HTMLSelectElement>('[data-history-scope]')];
   for (const scope of scopes) {
-    scope.value = allHistory ? 'all' : 'current';
-    scope.disabled = isWebMode;
-    scope.onchange = () => {
-      if (choiceBusy) { scope.value = allHistory ? 'all' : 'current'; return; }
-      allHistory = scope.value === 'all';
-      for (const other of scopes) other.value = scope.value;
-      stateEpoch++; lastFingerprint = ''; pinnedTarget = null;
-      choiceBusy = false;
-      void pollNow();
-    };
+    scope.onchange = () => changeHistoryScope(scope);
   }
+  syncHistoryScopeControls();
   const refreshBtn = document.getElementById('refresh-btn');
   if (refreshBtn) {
     refreshBtn.onclick = () => {
@@ -4022,7 +5009,10 @@ function wireControls(): void {
       setTimeout(() => refreshBtn.classList.remove('spinning'), 520);
       lastFingerprint = '';
       if (demoMode) render();
-      else void pollNow();
+      else {
+        forceQuotaPending = true;
+        void pollNow();
+      }
     };
   }
   const themeBtn = document.getElementById('theme-btn');
@@ -4101,7 +5091,8 @@ function bindHost(host: App): void {
     }
     if (hostConversation !== state.conversation_id) earlierEvents.clear();
     allHistory = !hostConversation;
-    document.querySelectorAll<HTMLSelectElement>('[data-history-scope]').forEach(el => { el.value = allHistory ? 'all' : 'current'; });
+    lastGoodHistoryScope = allHistory;
+    syncHistoryScopeControls();
     viewedConversation = null;
     if (!hostConversation) {
       const {sessions, focus_session_id, focus_dispatch_id} = result.structuredContent;
@@ -4130,11 +5121,31 @@ function bindHost(host: App): void {
 }
 
 async function boot(): Promise<void> {
-  const params = new URLSearchParams(location.search);
+  const params = pageParams;
   demoMode = params.get('demo') === '1';
   wireLanguage();
-  paintQuota = wireQuota();
+  paintQuota = wireQuota(() => {
+    forceAgyQuotaPending = true;
+    if (demoMode) render(); else void pollNow();
+  });
   wireControls();
+  if (isDshPanel) {
+    document.documentElement.dataset.dshPanel = 'true';
+    document.querySelector('[data-route-pick="claude"]')!.textContent = 'Claude Code';
+    document.getElementById('choice-host')!.textContent = 'DSH';
+    document.getElementById('choice-source')!.innerHTML = DSH_SVG;
+  }
+  if (readOnly) {
+    document.documentElement.dataset.readonly = 'true';
+    document.getElementById('readonly-badge')!.hidden = false;
+    document.getElementById('readonly-retry')!.onclick = () => { void pollNow(); };
+    if (panelLanguage === 'en' || panelLanguage === 'zh-CN') translateShell(panelLanguage);
+    else panelLanguage = null;
+    if (window.parent !== window) {
+      window.parent.postMessage('codex-monitor/ready', '*');
+      if (forceReadOnly) window.parent.postMessage('codex-monitor/readonly-ready', '*');
+    }
+  }
   if (demoMode) {
     const now = Date.now();
     const context = {
@@ -4245,7 +5256,7 @@ async function boot(): Promise<void> {
       conversation_id: context.conversation_id,
       followup_mode: context.followup_mode,
       route_executor: 'codex',
-      executors: { codex: { available: true, label: 'Codex' }, dsh: { available: true, label: 'DSH' } },
+      executors: { codex: { available: true, label: 'Codex' }, dsh: { available: true, label: 'DSH' }, claude: { available: true, label: 'Claude Code' }, agy: { available: true, label: 'Antigravity' } },
       configured_fast: false,
       next_codex_speed: 'fast',
       codex_model_policy: 'allow_override',
@@ -4270,7 +5281,7 @@ async function boot(): Promise<void> {
     return;
   }
   render();
-  releasePanel = wireUpdates(updateRequest);
+  if (!readOnly) releasePanel = wireUpdates(updateRequest);
   const releaseDialog = document.getElementById('release-dialog')!;
   releaseDialog.onclose = () => { if (state.pending_choice) render(); };
   const releaseLink = document.getElementById('release-link') as HTMLAnchorElement;
@@ -4288,7 +5299,7 @@ async function boot(): Promise<void> {
   } catch { /* The host may disable embedded storage. */ }
   if (userPinnedTheme) applyTheme(userPinnedTheme);
   if (isWebMode) {
-    releasePanel.opened();
+    releasePanel?.opened();
     if (!userPinnedTheme) applyTheme('light');
     if (!state.sessions || !state.sessions.length) {
       await pollNow();

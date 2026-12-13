@@ -744,7 +744,7 @@ class DispatchTests(unittest.TestCase):
 
     def test_no_executor_reports_installation_and_allows_retry(self):
         with patch.object(routing, "executable", return_value=None):
-            with self.assertRaisesRegex(ValueError, "未检测到 Codex 或 DSH"):
+            with self.assertRaisesRegex(ValueError, "未检测到 Codex、DSH、Claude Code 或 Antigravity"):
                 self.prepare("A", "first")
             self.assertIsNone(routing.context_state("A")["pending_choice"])
             self.spawn.assert_not_called()

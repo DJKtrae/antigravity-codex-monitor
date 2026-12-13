@@ -59,13 +59,14 @@ def request_title(workspace_id, previous, title):
 
 GROUP_START = "# BEGIN antigravity-codex-monitor workspace groups"
 GROUP_END = "# END antigravity-codex-monitor workspace groups"
+WORKSPACE_PLUGIN = "./monitor/scripts/dsh-workspaces.mjs"
 
 
-def insert_desktop_group(text, plugin, newline):
+def insert_desktop_group(text, newline):
     # Locate only the root collection. Keep the user's YAML entries, comments,
     # quoting and encoding intact, even when upgrading an older installation
     # whose Python environment has no YAML parser.
-    path = (plugin / "scripts/dsh-workspaces.mjs").resolve().as_posix()
+    path = WORKSPACE_PLUGIN
     offset = 0
     for line in text.splitlines(keepends=True):
         content = line.lstrip(" \t")
@@ -80,8 +81,7 @@ def insert_desktop_group(text, plugin, newline):
         if value.startswith("["):
             # A trailing comma is valid even when the original flow list is empty.
             pos = offset + len(line) - len(content) + 1
-            entry = {"insert": [{"id": "antigravity-monitor-workspaces", "name": path,
-                                 "inject": ["workspaceRegistry", "sessionController"]}]}
+            entry = {"id": "codex-monitor", "config": {"workspaceModule": path}}
             addition = newline.join((" " + GROUP_START + " (flow)", json.dumps(entry, ensure_ascii=False) + ",",
                                      GROUP_END + " (flow)", ""))
             return text[:pos] + addition + text[pos:]
@@ -94,9 +94,8 @@ def insert_desktop_group(text, plugin, newline):
             # value of a trailing YAML block scalar. Insert before the list.
             if not end and not text.endswith("\n"):
                 pos = offset
-            item = (GROUP_START, indent + "- insert:", indent + "    - id: antigravity-monitor-workspaces",
-                    indent + "      name: " + json.dumps(path, ensure_ascii=False),
-                    indent + "      inject: [workspaceRegistry, sessionController]", GROUP_END, "")
+            item = (GROUP_START, indent + "- id: codex-monitor", indent + "  config:",
+                    indent + "    workspaceModule: " + json.dumps(path), GROUP_END, "")
             return text[:pos] + newline.join(item) + text[pos:]
         if re.match(r"\.\.\.(?:\s|$)", value):
             break
@@ -106,10 +105,10 @@ def insert_desktop_group(text, plugin, newline):
     prefix = text[:offset]
     if prefix and not prefix.endswith("\n"):
         prefix += newline
-    return insert_desktop_group(prefix + "[]" + newline + text[offset:], plugin, newline)
+    return insert_desktop_group(prefix + "[]" + newline + text[offset:], newline)
 
 
-def desktop_change(plugin, enable=True, *, data_home=None):
+def desktop_change(enable=True, *, data_home=None):
     profile = (data_home if data_home is not None else home()) / "profiles" / "desktop"
     if not profile.is_dir():
         return False
@@ -129,7 +128,7 @@ def desktop_change(plugin, enable=True, *, data_home=None):
     clean = re.sub(r"(?m)^" + start + r"\r?\n[\s\S]*?^" + end + r"(?:\r?\n|$)", "", clean)
     if not enable and clean == text:
         return patch, original, raw
-    result = insert_desktop_group(clean, plugin, newline) if enable else clean
+    result = insert_desktop_group(clean, newline) if enable else clean
     if not enable and not any(s.strip() and not s.lstrip().startswith("#") for s in result.splitlines()):
         result = result.rstrip() + newline + "[]" + newline
     return patch, original, bom + result.encode(encoding)
@@ -146,5 +145,13 @@ def publish_desktop(change):
     return True
 
 
-def configure_desktop(plugin, enable=True, *, data_home=None):
-    return publish_desktop(desktop_change(plugin, enable, data_home=data_home))
+def configure_desktop(_legacy_plugin=None, enable=True, *, data_home=None):
+    return publish_desktop(desktop_change(enable, data_home=data_home))
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Manage the legacy Monitor workspace section in a DSH desktop profile.")
+    parser.add_argument("--remove-legacy", action="store_true", required=True)
+    configure_desktop(enable=False)

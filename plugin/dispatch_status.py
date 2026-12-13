@@ -112,7 +112,7 @@ def summary(conversation, dispatch_id, *, db=None, reconcile=True, final_message
         routing.reap_interrupted()
         job = _job(conversation, dispatch_id, page=page)
     terminal = job["status"] in ("completed", "aborted", "failed")
-    model = job["trace_model"] if job["executor"] == "dsh" else None
+    model = job["trace_model"] if job["executor"] in ("dsh", "claude") else None
     source = "recorded" if model else None
     reply = job["reply"] or ""
     if terminal and job["session_id"] and job["started"]:

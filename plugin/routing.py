@@ -11,27 +11,46 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from executables import cached_codex_version, executable as discover_executable, ready_executable as executable
+from executables import cached_codex_version, cached_version, executable as discover_executable, ready_executable as executable
 from codex_paths import codex_home, codex_environment
 from dispatch_log import lease_path, worker_alive
 from interaction_io import answer_items
 import codex_context
 import legacy_dispatch
+import monitor_context
 import run_models
 
 ROOT = pathlib.Path(__file__).resolve().parent
-EXECUTORS = ("codex", "dsh")
+EXECUTORS = ("codex", "dsh", "claude", "agy")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 20
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_UNSET = object()
 
 
 def now_ms():
     return time.time_ns() // 1_000_000
 
 
+_ledger_override = ContextVar("monitor_worker_ledger", default=None)
+
+
 def database():
-    return codex_home() / "antigravity-monitor.sqlite"
+    return _ledger_override.get() or monitor_context.ledger_path(monitor_context.resolve())
+
+
+def shared_database():
+    return codex_home() / monitor_context.LEDGER_NAME
+
+
+@contextmanager
+def use_ledger(path):
+    token = _ledger_override.set(pathlib.Path(path) if path else None)
+    try:
+        yield
+    finally:
+        _ledger_override.reset(token)
 
 
 def availability():
@@ -50,6 +69,9 @@ def _availability_with_cli():
             cli = path
             if version := cached_codex_version(path):
                 result[key]["version"] = version
+        elif key == "agy":
+            if (probe := cached_version("agy", path)) and probe.get("version"):
+                result[key]["version"] = probe["version"]
     return result, cli
 
 
@@ -290,7 +312,75 @@ def _ensure_schema(db):
         if "context_action" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
             db.execute("ALTER TABLE jobs ADD COLUMN context_action TEXT")
         db.execute("PRAGMA user_version=16")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 17:
+        db.execute("""CREATE TABLE IF NOT EXISTS codex_quota_snapshot (
+            id INTEGER PRIMARY KEY CHECK(id=1), quota TEXT NOT NULL,
+            source_path TEXT, source_signature TEXT, updated_ms INTEGER NOT NULL)""")
+        db.execute("PRAGMA user_version=17")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 18:
+        # Project visibility is Monitor-owned governance state. It survives rescans
+        # so an empty probe project stays hidden until the user restores it.
+        db.execute("""CREATE TABLE IF NOT EXISTS hidden_projects (
+            project_key TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', root TEXT NOT NULL DEFAULT '',
+            hidden_ms INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'user')""")
+        # A manual restore is an explicit override: probe cleanup must not hide it again.
+        db.execute("""CREATE TABLE IF NOT EXISTS restored_projects (
+            project_key TEXT PRIMARY KEY, restored_ms INTEGER NOT NULL)""")
+        # A monitor_only deletion removes the ledger rows but keeps the native
+        # session. The marker prevents a later rescan from rebuilding the link.
+        db.execute("""CREATE TABLE IF NOT EXISTS deleted_monitor_associations (
+            dispatch_id TEXT PRIMARY KEY, native TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '',
+            deleted_ms INTEGER NOT NULL)""")
+        # Short-lived, single-use confirmation tokens for monitor_only deletes.
+        db.execute("""CREATE TABLE IF NOT EXISTS deletion_tokens (
+            token TEXT PRIMARY KEY, scope TEXT NOT NULL, dispatch_id TEXT NOT NULL, session_id TEXT NOT NULL,
+            revision TEXT NOT NULL, issued_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL)""")
+        db.execute("CREATE INDEX IF NOT EXISTS deletion_token_expiry ON deletion_tokens(expires_ms)")
+        db.execute("PRAGMA user_version=18")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 19:
+        db.execute("""CREATE TABLE IF NOT EXISTS claude_settings (
+            conversation TEXT PRIMARY KEY, model TEXT, effort TEXT, fallback TEXT,
+            updated_ms INTEGER NOT NULL DEFAULT 0)""")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        for name in ("requested_claude_model", "requested_claude_effort", "requested_claude_fallback"):
+            if name not in columns:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {name} TEXT")
+        db.execute("PRAGMA user_version=19")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 20:
+        db.execute("""CREATE TABLE IF NOT EXISTS agy_settings (
+            conversation TEXT PRIMARY KEY, model TEXT, updated_ms INTEGER NOT NULL DEFAULT 0)""")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        for name in ("requested_agy_model", "launch_agy_model"):
+            if name not in columns:
+                db.execute(f"ALTER TABLE jobs ADD COLUMN {name} TEXT")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch_inputs'").fetchone() and \
+                "agy_model" not in {row["name"] for row in db.execute("PRAGMA table_info(dispatch_inputs)")}:
+            db.execute("ALTER TABLE dispatch_inputs ADD COLUMN agy_model TEXT")
+        db.execute("PRAGMA user_version=20")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
+
+
+def read_codex_quota_snapshot():
+    with connection() as db:
+        if db is not None and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='codex_quota_snapshot'").fetchone():
+            row = db.execute("SELECT quota, source_path, source_signature FROM codex_quota_snapshot WHERE id=1").fetchone()
+            if row:
+                return (json.loads(row["quota"]), pathlib.Path(row["source_path"]) if row["source_path"] else None,
+                        tuple(json.loads(row["source_signature"])) if row["source_signature"] else None)
+
+
+def save_codex_quota_snapshot(quota, path, signature):
+    with connection(True) as db:
+        db.execute("""INSERT INTO codex_quota_snapshot (id, quota, source_path, source_signature, updated_ms)
+            VALUES (1, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET quota=excluded.quota, source_path=excluded.source_path,
+                source_signature=excluded.source_signature, updated_ms=excluded.updated_ms
+            WHERE (json_extract(excluded.quota, '$.limit_id') IS 'codex', excluded.updated_ms)
+                >= (json_extract(codex_quota_snapshot.quota, '$.limit_id') IS 'codex', codex_quota_snapshot.updated_ms)""",
+            (json.dumps(quota), str(path) if path is not None else None,
+             json.dumps(signature) if signature is not None else None, quota["updated_ms"]))
+        return json.loads(db.execute("SELECT quota FROM codex_quota_snapshot WHERE id=1").fetchone()["quota"])
 
 
 def migrate_questions(db):
@@ -342,12 +432,88 @@ def identity(value):
     return value
 
 
+def hidden_projects():
+    """Monitor project keys the user (or the probe cleanup) has hidden."""
+    with connection() as db:
+        if db is None:
+            return []
+        try:
+            rows = db.execute("""SELECT project_key,name,root,hidden_ms,source FROM hidden_projects
+                                 ORDER BY hidden_ms, project_key""").fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [{"key": row["project_key"], "name": row["name"], "root": row["root"],
+                 "hidden_ms": row["hidden_ms"], "source": row["source"]} for row in rows]
+
+
+def hidden_project_keys():
+    return {row["key"] for row in hidden_projects()}
+
+
+def restored_project_keys():
+    with connection() as db:
+        if db is None:
+            return set()
+        try:
+            return {row[0] for row in db.execute("SELECT project_key FROM restored_projects")}
+        except sqlite3.OperationalError:
+            return set()
+
+
+def hide_project(key, name="", root="", *, source="user"):
+    if not isinstance(key, str) or not key.strip() or len(key) > 1024:
+        raise ValueError(localize("缺少有效的项目标识"))
+    if source not in ("user", "auto"):
+        raise ValueError(localize("无效的项目隐藏来源"))
+    with connection(True) as db:
+        if db is None:
+            raise ValueError(localize("无法读取 Monitor 任务记录"))
+        db.execute("""INSERT INTO hidden_projects(project_key,name,root,hidden_ms,source)
+                      VALUES(?,?,?,?,?) ON CONFLICT(project_key) DO UPDATE SET
+                      name=excluded.name, root=excluded.root, hidden_ms=excluded.hidden_ms,
+                      source=excluded.source""",
+                   (key.strip(), str(name or "")[:512], str(root or "")[:2048], now_ms(), source))
+        if source == "user":
+            # An explicit hide supersedes an earlier restore override.
+            db.execute("DELETE FROM restored_projects WHERE project_key=?", (key.strip(),))
+    return hidden_projects()
+
+
+def restore_project(key):
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError(localize("缺少有效的项目标识"))
+    with connection(True) as db:
+        if db is not None:
+            db.execute("DELETE FROM hidden_projects WHERE project_key=?", (key.strip(),))
+            db.execute("INSERT OR REPLACE INTO restored_projects(project_key,restored_ms) VALUES(?,?)",
+                       (key.strip(), now_ms()))
+    return hidden_projects()
+
+
+def deleted_monitor_dispatch_ids():
+    with connection() as db:
+        if db is None:
+            return set()
+        try:
+            return {row[0] for row in db.execute("SELECT dispatch_id FROM deleted_monitor_associations")}
+        except sqlite3.OperationalError:
+            return set()
+
+
+def mark_monitor_association_deleted(db, dispatch_ids, native="", scope=""):
+    stamp = now_ms()
+    db.executemany("""INSERT OR REPLACE INTO deleted_monitor_associations
+        (dispatch_id,native,scope,deleted_ms) VALUES(?,?,?,?)""",
+        [(dispatch_id, native, scope, stamp) for dispatch_id in dispatch_ids])
+
+
 def migrate_existing_database():
     """Apply pending migrations before the first panel read, leaving verification read-only."""
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         return
     with connection() as db:
-        needs_migration = db is not None and db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION
+        needs_migration = (monitor_context.resolve()["data_mode"] != "shared" if db is None
+                           else db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION)
     if needs_migration:
         with connection(write=True):
             pass
@@ -500,6 +666,17 @@ def normalize_model(value):
     return value
 
 
+def normalize_agy_model(value):
+    """agy uses an empty string for an explicit CLI-default override."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(localize("无效的 Antigravity 模型"))
+    if not value.strip(" "):
+        return ""
+    return normalize_model(value)
+
+
 def normalize_bool_flag(value):
     if value is None:
         return None
@@ -525,6 +702,19 @@ def dsh_conversation_settings(db, conversation):
     cols = "policy,model,effort,allow_subagents" if version >= 15 else "policy,model,effort,1"
     row = db.execute(f"SELECT {cols} FROM dsh_settings WHERE conversation=?", (conversation,)).fetchone()
     return tuple(row) if row else ("inherit_only", None, None, 1)
+
+
+def agy_conversation_model(db, conversation):
+    if db is None:
+        return None
+    try:
+        if db.execute("PRAGMA user_version").fetchone()[0] < 20 or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='agy_settings'").fetchone():
+            return None
+        row = db.execute("SELECT model FROM agy_settings WHERE conversation=?", (conversation,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row and row[0] else None
 
 
 def require_dsh_override(policy):
@@ -593,13 +783,33 @@ def check_resume(db, conversation, session, executor):
                          else localize("当前对话找不到该原生会话，请核对会话编号或新开任务"))
 
 
-def start_job(db, job_id, executor, *, retry=False, handing_off=""):
+def start_job(db, job_id, executor, *, retry=False, handing_off="", effort_override=None):
     import updates
     if updates.monitor.local_state()["reload_required"]:
         raise ValueError(localize("Monitor 已更新，请重新加载 Monitor MCP 后用原派单编号重试。"))
     job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if executor == "claude" and dispatch_sandbox(job["mode"]) == "workspace-write":
+        raise ValueError(localize("Claude Code 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
+    if executor == "agy" and dispatch_sandbox(job["mode"]) == "workspace-write":
+        raise ValueError(localize("Antigravity 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
     policy, panel_model, effort, speed = conversation_settings(db, job["conversation"])
     freeze_model(db, job, executor, retry, policy, panel_model)
+    requested_agy = job["requested_agy_model"] if "requested_agy_model" in job.keys() else None
+    if requested_agy is not None and executor != "agy":
+        raise ModelPolicyError("model_requires_agy",
+            localize("本单指定了 Antigravity 模型，请切换到 Antigravity 或移除模型参数。"))
+    if executor == "agy" and not retry:
+        if requested_agy:
+            if job["resume"]:
+                raise ValueError(localize("更换模型请新开任务"))
+            launch_agy = requested_agy
+        elif requested_agy == "":
+            launch_agy = None
+        else:
+            # A native continuation keeps the CLI session's model; the chat
+            # preset applies only to fresh tasks.
+            launch_agy = None if job["resume"] else agy_conversation_model(db, job["conversation"])
+        db.execute("UPDATE jobs SET launch_agy_model=? WHERE id=?", (launch_agy, job_id))
     requested_dsh = job["requested_dsh_model"] if "requested_dsh_model" in job.keys() else None
     dsh_policy, dsh_panel_model, dsh_panel_effort, dsh_panel_allow = dsh_conversation_settings(db, job["conversation"])
     if requested_dsh:
@@ -610,7 +820,7 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
         check_resume(db, job["conversation"], job["resume"], executor)
     if executor == "dsh" and not retry:
         launch_model = requested_dsh or (dsh_panel_model if dsh_policy == "allow_override" else None)
-        launch_effort = None if requested_dsh else dsh_panel_effort
+        launch_effort = effort_override or (None if requested_dsh else dsh_panel_effort)
         requested_allow = job["requested_dsh_allow_subagents"] if "requested_dsh_allow_subagents" in job.keys() else None
         launch_allow = dsh_panel_allow if requested_allow is None else requested_allow
         db.execute("""INSERT INTO dsh_launch_settings(id,model,effort,allow_subagents)
@@ -619,11 +829,13 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
         db.execute("UPDATE jobs SET codex_speed=? WHERE id=?", (job["requested_speed"] or speed, job_id))
         # A one-off model owns its submitted effort. Never apply the chat's
         # preset (e.g. persistent) to a different model or overwrite the preset.
-        if effort and not job["requested_codex_model"]:
+        launch_effort = effort_override or (effort if not job["requested_codex_model"] else None)
+        if launch_effort and launch_effort != job["effort"]:
             # Keep the submitted effort for idempotent retries. The worker and history use the actual choice.
             db.execute("""INSERT INTO dispatch_inputs(id,effort) VALUES (?,?)
-                          ON CONFLICT(id) DO UPDATE SET effort=excluded.effort""", (job_id, job["effort"]))
-            db.execute("UPDATE jobs SET effort=? WHERE id=?", (effort, job_id))
+                          ON CONFLICT(id) DO UPDATE SET effort=coalesce(dispatch_inputs.effort,excluded.effort)""",
+                       (job_id, job["effort"]))
+            db.execute("UPDATE jobs SET effort=? WHERE id=?", (launch_effort, job_id))
     if retry:
         if job["executor"] == "codex" and job["native_session_id"]:
             codex_context.require_idle(db, job["native_session_id"], now_ms())
@@ -640,8 +852,12 @@ def start_job(db, job_id, executor, *, retry=False, handing_off=""):
     plan = claim_job_resources(db, dict(job, executor=executor, attempt_id=attempt), previous_plan,
                                handing_off=handing_off, parallel_write=True)
     # The worker obtains its row after this write transaction commits.
-    worker = subprocess.Popen([sys.executable, str(ROOT / "dispatch_worker.py"), job_id, attempt],
-                     env=codex_environment(),
+    env = codex_environment()
+    tools = os.environ.get("ANTIGRAVITY_MONITOR_CLAUDE_ALLOWED_TOOLS")
+    if tools is not None and executor == "claude":
+        env["ANTIGRAVITY_MONITOR_CLAUDE_ALLOWED_TOOLS"] = tools
+    worker = subprocess.Popen([sys.executable, str(ROOT / "dispatch_worker.py"), job_id, attempt, str(database())],
+                     env=env,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=os.name != "nt",
                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -665,6 +881,12 @@ def _dispatch_receipt(db, conversation, job_id, *, replayed):
                      (conversation, job_id)).fetchone()
     native = row["native_session_id"]
     return {**dict(row), "resume_session_id": native, "can_resume": bool(native), "replayed": replayed}
+
+
+def _prepared_receipt(db, conversation, job_id, owner):
+    if owner != conversation:
+        raise ValueError(localize("找不到该对话的待派任务"))
+    return _dispatch_receipt(db, conversation, job_id, replayed=True)
 
 
 def native_session_head(db, executor, session):
@@ -717,18 +939,18 @@ class ParentRevisionError(ValueError):
 
 def continue_dispatch(conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                       origin="agent", effort=None, codex_speed=None, codex_model=None,
-                      dsh_model=None, dsh_allow_subagents=None):
+                      dsh_model=None, dsh_allow_subagents=None, agy_model=None):
     reap_interrupted()
     with connection(True) as db:
         return _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply,
             expected_parent_revision=expected_parent_revision, origin=origin, effort=effort,
             codex_speed=codex_speed, codex_model=codex_model,
-            dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents)
+            dsh_model=dsh_model, dsh_allow_subagents=dsh_allow_subagents, agy_model=agy_model)
 
 
 def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, reply, *, expected_parent_revision="",
                              origin="agent", effort=None, codex_speed=None, codex_model=None,
-                             dsh_model=None, dsh_allow_subagents=None, from_question=False):
+                             dsh_model=None, dsh_allow_subagents=None, agy_model=None, from_question=False):
     import dispatch_status
     identity(conversation)
     identity(parent_dispatch_id)
@@ -743,6 +965,8 @@ def _continue_dispatch_in_tx(db, conversation, parent_dispatch_id, dispatch_id, 
         raise ValueError(localize("无效的 Codex 速度"))
     codex_model = normalize_model(codex_model)
     dsh_model = normalize_model(dsh_model)
+    if agy_model is not None:
+        raise ValueError(localize("更换模型请新开任务"))
     dsh_allow_flag = normalize_bool_flag(dsh_allow_subagents)
     if codex_model and dsh_model:
         raise ValueError(localize("单次派单不能同时指定 Codex 和 DSH 模型"))
@@ -1267,6 +1491,10 @@ def submit_steer(conversation, dispatch_id, steer_id, message, *, delivery_mode=
             raise ValueError(localize("该派单尚未启动，无法插队"))
         stamp = now_ms()
         if job["status"] == "running":
+            if job["executor"] == "claude" and (delivery_mode != "followup" or fallback != "continue"):
+                raise ValueError(localize("Claude Code 本轮正在执行。请使用 followup 和 fallback=continue 安排下一轮。"))
+            if job["executor"] == "agy" and (delivery_mode != "followup" or fallback != "continue"):
+                raise ValueError(localize("Antigravity 本轮正在执行。请使用 followup 和 fallback=continue 安排下一轮。"))
             db.execute("""INSERT INTO dispatch_steers (steer_id,conversation_id,dispatch_id,attempt_id,
                 message,delivery_mode,fallback,origin,state,created_ms,updated_ms)
                 VALUES (?,?,?,?,?,?,?,?,'accepted',?,?)""",
@@ -1381,15 +1609,26 @@ def failed_before_launch(raw_trace):
     return message.startswith("Command '['git', '-C', ") and "'worktree', 'add', '--detach'" in message
 
 
-def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None):
+def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", resume="", codex_speed=None, codex_model=None, *, followup_mode="", dsh_model=None, dsh_allow_subagents=None, agy_model=_UNSET, defer_start=False):
     import event_followup
     identity(conversation)
     identity(job_id)
+    if defer_start:
+        # A panel can confirm an existing job using only the preview of its
+        # prompt. The ledger owns the full input and any edits to the pending job.
+        with connection() as db:
+            old = db.execute("SELECT conversation FROM jobs WHERE id=?", (job_id,)).fetchone() if db else None
+            if old:
+                return _prepared_receipt(db, conversation, job_id, old[0])
     codex_model = normalize_model(codex_model)
     dsh_model = normalize_model(dsh_model)
+    agy_supplied = agy_model is not _UNSET
+    agy_model = normalize_agy_model(agy_model) if agy_supplied else None
     dsh_allow_flag = normalize_bool_flag(dsh_allow_subagents)
     if codex_model and dsh_model:
         raise ValueError(localize("单次派单不能同时指定 Codex 和 DSH 模型"))
+    if agy_supplied and agy_model is not None and (codex_model or dsh_model):
+        raise ValueError(localize("单次派单不能同时指定多个执行器模型"))
     if codex_speed is not None and codex_speed not in CODEX_SPEEDS:
         raise ValueError(localize("无效的 Codex 速度"))
     if resume:
@@ -1404,10 +1643,11 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         raise ValueError(localize("无效的任务模式或推理档位"))
     cwd = str(pathlib.Path(cwd).resolve()) if cwd else ""
     # Version probes can start external programs. They must not hold the job ledger's write lock.
-    available = [key for key in EXECUTORS if executable(key)]
-    unhealthy = {key for key in EXECUTORS if key not in available and discover_executable(key)}
-    reap_interrupted()
-    event_followup.wait_for_start(conversation, job_id, followup_mode)
+    available = [] if defer_start else [key for key in EXECUTORS if executable(key)]
+    unhealthy = set() if defer_start else {key for key in EXECUTORS if key not in available and discover_executable(key)}
+    if not defer_start:
+        reap_interrupted()
+        event_followup.wait_for_start(conversation, job_id, followup_mode)
     with launch_transaction(job_id) as db:
         if event_followup.legacy_table(db):
             # The current server makes its own decision below, including explicit timers.
@@ -1417,10 +1657,14 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
                             resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,status,executor,trace,parent_dispatch_id,requested_speed FROM jobs WHERE id=?""",
                          (job_id,)).fetchone()
         if old:
-            input_speed = db.execute("SELECT speed FROM dispatch_inputs WHERE id=?", (job_id,)).fetchone()
+            if defer_start:
+                return _prepared_receipt(db, conversation, job_id, old["conversation"])
+            input_speed = db.execute("SELECT speed,agy_model FROM dispatch_inputs WHERE id=?", (job_id,)).fetchone()
             speed_changed = (input_speed[0] != codex_speed if input_speed is not None else
                              codex_speed is not None and old["requested_speed"] != codex_speed)
-            if old["parent_dispatch_id"] or tuple(old[:len(spec)]) != spec or speed_changed:
+            input_agy = input_speed["agy_model"] if input_speed is not None else None
+            agy_changed = input_agy != (agy_model if agy_supplied else None)
+            if old["parent_dispatch_id"] or tuple(old[:len(spec)]) != spec or speed_changed or agy_changed:
                 raise ValueError(localize("该派单 ID 已用于其他任务；提交新一轮时请生成新的 dispatch_id"))
             if old["status"] == "failed" and failed_before_launch(old["trace"]):
                 if old["executor"] not in available:
@@ -1432,16 +1676,20 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
         else:
             snapshot_model_settings(db, conversation)
             stamp = now_ms()
-            db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,status,created,updated,requested_speed)
-                          VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""", (job_id, *spec, stamp, stamp, codex_speed))
-            db.execute("INSERT INTO dispatch_inputs(id,speed) VALUES (?,?)", (job_id, codex_speed))
+            db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,requested_codex_model,requested_dsh_model,requested_dsh_allow_subagents,requested_agy_model,status,created,updated,requested_speed)
+                          VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)""",
+                       (job_id, *spec, agy_model if agy_supplied else None, stamp, stamp, codex_speed))
+            db.execute("INSERT INTO dispatch_inputs(id,speed,agy_model) VALUES (?,?,?)",
+                       (job_id, codex_speed, agy_model if agy_supplied else None))
             if event_followup.requested_mode(followup_mode) in ("auto", "event"):
                 event_followup.register_in_transaction(db, conversation, job_id)
+        if defer_start:
+            return _dispatch_receipt(db, conversation, job_id, replayed=False)
         route = saved_executor(db, conversation)
         if route in unhealthy:
             raise ValueError(localize("对话已选 {0}，该执行器暂时不可用，请重新检测或在面板切换执行器。", route))
         if not available:
-            raise ValueError(localize("未检测到 Codex 或 DSH，请安装并配置其中一个执行器后重试派单"))
+            raise ValueError(localize("未检测到 Codex、DSH、Claude Code 或 Antigravity，请安装并配置其中一个执行器后重试派单"))
         if old and len(available) > 1:
             if codex_model:
                 require_override(conversation_settings(db, conversation)[0])
@@ -1480,8 +1728,8 @@ def saved_executor(db, conversation):
     return "codex" if legacy_dispatch.conversation_launches(conversation) else None
 
 
-def start_selected(db, conversation, executor, job_id):
-    start_job(db, job_id, executor)
+def start_selected(db, conversation, executor, job_id, *, effort_override=None):
+    start_job(db, job_id, executor, effort_override=effort_override)
     db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
 
 
@@ -1509,10 +1757,11 @@ def cancel_pending(conversation, job_id, *, reason=""):
         return _dispatch_receipt(db, conversation, job_id, replayed=False)
 
 
-def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_speed=None):
+def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_speed=None, replay_existing=False,
+           effort=None, model=None, dsh_model=None, dsh_allow_subagents=None, agy_model=_UNSET):
     identity(conversation)
     if executor not in EXECUTORS:
-        raise ValueError(localize("请选择 Codex 或 DSH"))
+        raise ValueError(localize("请选择 Codex、DSH、Claude Code 或 Antigravity"))
     if codex_speed is not None and (not job_id or executor != "codex" or codex_speed not in CODEX_SPEEDS):
         raise ValueError(localize("请仅为这笔 Codex 派单选择随配置、标准或 Fast"))
     if conversation_speed is not None and (not job_id or conversation_speed not in CODEX_SPEEDS):
@@ -1521,12 +1770,14 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
     reap_interrupted()
     with launch_transaction(job_id) as db:
         if job_id:
-            job = db.execute("SELECT status,executor FROM jobs WHERE conversation=? AND id=?",
+            job = db.execute("SELECT status,executor,requested_agy_model FROM jobs WHERE conversation=? AND id=?",
                              (conversation, identity(job_id))).fetchone()
             if not job:
                 raise ValueError(localize("找不到该对话的待派任务"))
             if job["status"] != "pending":
-                if job["executor"] != executor:
+                if agy_model is not _UNSET and normalize_agy_model(agy_model) != job["requested_agy_model"]:
+                    raise ValueError(localize("该任务已经派出；重放时不能更换 Antigravity 模型，请使用新的 dispatch_id"))
+                if job["executor"] != executor and not replay_existing:
                     raise ValueError(localize("该任务已经派出"))
                 return _dispatch_receipt(db, conversation, job_id, replayed=True)
         elif db.execute("SELECT 1 FROM jobs WHERE conversation=? AND status='pending'", (conversation,)).fetchone():
@@ -1540,7 +1791,19 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
                 db.execute("UPDATE jobs SET requested_speed=? WHERE id=?", (codex_speed, job_id))
             if conversation_speed is not None:
                 _write_speed(db, conversation, conversation_speed)
-            start_selected(db, conversation, executor, job_id)
+            agy_supplied = agy_model is not _UNSET
+            agy_model = normalize_agy_model(agy_model) if agy_supplied else None
+            if agy_supplied and agy_model is not None and executor != "agy":
+                raise ModelPolicyError("model_requires_agy",
+                    localize("本单指定了 Antigravity 模型，请切换到 Antigravity 或移除模型参数。"))
+            if model is not None or dsh_model is not None or dsh_allow_subagents is not None:
+                db.execute("""UPDATE jobs SET requested_codex_model=coalesce(?,requested_codex_model),
+                    requested_dsh_model=coalesce(?,requested_dsh_model),
+                    requested_dsh_allow_subagents=coalesce(?,requested_dsh_allow_subagents) WHERE id=?""",
+                           (normalize_model(model), normalize_model(dsh_model), normalize_bool_flag(dsh_allow_subagents), job_id))
+            if agy_supplied:
+                db.execute("UPDATE jobs SET requested_agy_model=? WHERE id=?", (agy_model, job_id))
+            start_selected(db, conversation, executor, job_id, effort_override=effort)
             return _dispatch_receipt(db, conversation, job_id, replayed=False)
         db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
 
@@ -1591,8 +1854,115 @@ def save_dsh_model_settings(conversation, *, policy=None, model=None, effort=Non
     _save_model_settings("dsh", identity(conversation), policy, model, effort, allow_subagents=allow_subagents)
 
 
+def normalize_claude_model(value):
+    # Claude accepts bracketed variants such as deepseek-flash[1m], which the
+    # older Codex/DSH normalizer intentionally rejects.
+    if value is None or isinstance(value, str) and not value.strip():
+        return ""
+    if isinstance(value, str):
+        value = value.strip(" ")
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]+-]{0,127}", value):
+        raise ValueError(localize("Claude 模型 ID 须为 1–128 个字符，以英文字母或数字开头，仅支持字母、数字和 ._:/-[]+"))
+    return value
+
+
+def normalize_claude_effort(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(localize("无效的思考强度"))
+    value = value.strip(" ")
+    if not value:
+        return ""
+    if value not in CLAUDE_EFFORTS:
+        raise ValueError(localize("Claude 思考强度须为 {0} 之一", "、".join(CLAUDE_EFFORTS)))
+    return value
+
+
+def claude_conversation_settings(db, conversation):
+    if db is None:
+        return None, None, None
+    try:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 19 or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='claude_settings'").fetchone():
+            return None, None, None
+        row = db.execute("SELECT model,effort,fallback FROM claude_settings WHERE conversation=?",
+                         (conversation,)).fetchone()
+    except sqlite3.Error:
+        return None, None, None
+    return tuple(row) if row else (None, None, None)
+
+
+def save_claude_settings(conversation, *, model=None, effort=None, fallback=None, dispatch_id=""):
+    """Persist the conversation's Claude preset and optionally a pending dispatch override."""
+    identity(conversation)
+    model = normalize_claude_model(model) if model is not None else None
+    fallback = normalize_claude_model(fallback) if fallback is not None else None
+    effort = normalize_claude_effort(effort)
+    if model is None and effort is None and fallback is None:
+        return
+    if dispatch_id:
+        identity(dispatch_id)
+    with connection(True) as db:
+        db.execute("""INSERT OR IGNORE INTO claude_settings(conversation,model,effort,fallback,updated_ms)
+                      VALUES (?,NULL,NULL,NULL,?)""", (conversation, now_ms()))
+        if model is not None:
+            db.execute("UPDATE claude_settings SET model=?,updated_ms=? WHERE conversation=?",
+                       (model or None, now_ms(), conversation))
+        if effort is not None:
+            db.execute("UPDATE claude_settings SET effort=?,updated_ms=? WHERE conversation=?",
+                       (effort or None, now_ms(), conversation))
+        if fallback is not None:
+            db.execute("UPDATE claude_settings SET fallback=?,updated_ms=? WHERE conversation=?",
+                       (fallback or None, now_ms(), conversation))
+        if dispatch_id:
+            updates, values = [], []
+            for column, value in (("requested_claude_model", model),
+                                  ("requested_claude_effort", effort),
+                                  ("requested_claude_fallback", fallback)):
+                if value is not None:
+                    updates.append(f"{column}=?")
+                    values.append(value or None)
+            changed = db.execute(f"""UPDATE jobs SET {",".join(updates)}
+                WHERE id=? AND conversation=? AND status='pending'""",
+                (*values, dispatch_id, conversation))
+            if not changed.rowcount:
+                raise ValueError(localize("这笔任务已经派出或不属于当前对话"))
+
+
+def save_agy_model_settings(conversation, *, model=None, dispatch_id="", clear_override=False):
+    """Persist the conversation preset and optionally a pending dispatch override.
+
+    A conversation value of ``None`` or ``""`` means "use the CLI default".
+    For a pending dispatch, ``clear_override=True`` removes the one-off choice
+    (inherit the conversation model), while ``model=""`` keeps an explicit
+    CLI-default override for that task only.
+    """
+    identity(conversation)
+    if dispatch_id:
+        identity(dispatch_id)
+    if model is not None:
+        model = normalize_agy_model(model)
+    with connection(True) as db:
+        if dispatch_id:
+            if not clear_override and model is None:
+                raise ValueError(localize("请输入 Antigravity 模型 ID"))
+            changed = db.execute(
+                "UPDATE jobs SET requested_agy_model=? WHERE id=? AND conversation=? AND status='pending'",
+                (None if clear_override else model, dispatch_id, conversation))
+            if not changed.rowcount:
+                raise ValueError(localize("这笔任务已经派出或不属于当前对话"))
+            return
+        if model is None:
+            raise ValueError(localize("请输入 Antigravity 模型 ID"))
+        db.execute("""INSERT INTO agy_settings(conversation,model,updated_ms) VALUES (?,?,?)
+                      ON CONFLICT(conversation) DO UPDATE SET model=excluded.model,updated_ms=excluded.updated_ms""",
+                   (conversation, model or None, now_ms()))
+
+
 def save_new_chat_models(executor, *, policy=None, model=None, effort=None, allow_subagents=None):
-    if executor not in EXECUTORS:
+    if executor not in ("codex", "dsh"):
         raise ValueError(localize("请选择 Codex 或 DSH"))
     _save_model_settings(executor, None, policy, model, effort, allow_subagents=allow_subagents)
 
@@ -1659,6 +2029,9 @@ def context_with_cli(conversation):
         dsh = db.execute(f"SELECT {dsh_cols} FROM dsh_settings WHERE conversation=?",
                          (conversation,)).fetchone() if version >= 13 else None
         dsh_policy, dsh_model, dsh_effort, dsh_allow_subagents = dsh or ("inherit_only", None, None, 1)
+        claude_model, claude_effort, claude_fallback = claude_conversation_settings(
+            db if version >= 19 else None, conversation) if conversation else (None, None, None)
+        agy_model = agy_conversation_model(db if version >= 20 else None, conversation) if conversation else None
         if version >= 14:
             # No settings row yet: preview exactly what the first dispatch will snapshot.
             allow_col = ",allow_subagents" if version >= 15 else ",1"
@@ -1698,7 +2071,11 @@ def context_with_cli(conversation):
                             policy = previous[0]
             dsh_model_field = "requested_dsh_model" if version >= 15 else "NULL"
             dsh_sub_field = "requested_dsh_allow_subagents" if version >= 15 else "NULL"
-            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model, {dsh_sub_field} AS requested_dsh_allow_subagents, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
+            claude_model_field = "requested_claude_model" if version >= 19 else "NULL"
+            claude_effort_field = "requested_claude_effort" if version >= 19 else "NULL"
+            claude_fallback_field = "requested_claude_fallback" if version >= 19 else "NULL"
+            agy_model_field = "requested_agy_model" if version >= 20 else "NULL"
+            pending = db.execute(f"""SELECT {model_field} AS requested_codex_model, {dsh_model_field} AS requested_dsh_model, {dsh_sub_field} AS requested_dsh_allow_subagents, {agy_model_field} AS requested_agy_model, {claude_model_field} AS requested_claude_model, {claude_effort_field} AS requested_claude_effort, {claude_fallback_field} AS requested_claude_fallback, id AS dispatch_id, cwd, resume, substr(prompt,1,480) AS prompt, mode, effort, {speed_field} AS codex_speed, {followup_mode_column(db)} FROM jobs
                  WHERE conversation=? AND status='pending' ORDER BY created,rowid LIMIT 1""", (conversation,)).fetchone()
     executors, cli = _availability_with_cli()
     available = [key for key, info in executors.items() if info["available"]]
@@ -1706,6 +2083,8 @@ def context_with_cli(conversation):
     return {**scope, "next_codex_speed": next_speed, "next_codex_effort": next_effort,
             "dsh_model_policy": dsh_policy, "default_dsh_model": dsh_model, "next_dsh_effort": dsh_effort,
             "dsh_allow_subagents": bool(dsh_allow_subagents),
+            "default_claude_model": claude_model, "next_claude_effort": claude_effort,
+            "claude_fallback": claude_fallback, "default_agy_model": agy_model,
             "codex_model_policy": policy, "model_policy_managed": POLICY_ENV in os.environ,
             "default_codex_model": default_model, "route_executor": effective_executor(route, available),
             "pending_choice": dict(pending) if pending else None, "executors": executors}, cli
@@ -1833,9 +2212,14 @@ def turn_worker_fields(row, trace):
         run = trace.get("dsh_control") or {}
         if row["status"] == "running" and lease_path(database(), run):
             fields.setdefault("cancel_token", run["run_token"])
+    elif row["executor"] == "agy":
+        if "launch_agy_model" in row.keys() and row["launch_agy_model"]:
+            fields["launch_agy_model"] = row["launch_agy_model"]
+        if "requested_agy_model" in row.keys() and row["requested_agy_model"]:
+            fields["requested_agy_model"] = row["requested_agy_model"]
     elif "codex_model_source" in row.keys() and row["codex_model_source"]:
         fields.update({key: row[key] for key in ("requested_codex_model", "launch_codex_model", "codex_model_source") if row[key]})
-    elif trace.get("model"):
+    elif row["executor"] == "codex" and trace.get("model"):
         fields["launch_codex_model"] = trace["model"]
     return fields
 
@@ -1887,6 +2271,8 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
                 columns += ",native_session_id,native_turn_id"
             if version >= 16:
                 columns += ",context_action"
+            if version >= 20:
+                columns += ",requested_agy_model,launch_agy_model"
             columns += "," + lineage_columns(version)
         # Opening history is read-only. Before the first post-upgrade write,
         # registered turns are already actionable but have no compaction state.
@@ -1995,7 +2381,7 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
             s["conversation_id"] = s["turns"][-1]["conversation_id"]
             if "status" in s["turns"][-1]:
                 s["status"] = s["turns"][-1]["status"]
-    dsh_groups = {}
+    native_groups = {}
     for did, row in rows.items():
         if did in ids:
             continue
@@ -2019,15 +2405,15 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         turn.update(turn_worker_fields(row, trace))
         turn.update(continuation[did])
         turn.update(run_models.labels(row, trace))
-        dsh_sid = continuation[did]["native_session_id"] if row["executor"] == "dsh" else ""
-        if dsh_sid:
-            dsh_groups.setdefault((row["conversation"], dsh_sid), []).append((did, row, turn))
+        sid = continuation[did]["native_session_id"] if row["executor"] in ("dsh", "claude", "agy") else ""
+        if sid:
+            native_groups.setdefault((row["conversation"], row["executor"], sid), []).append((did, row, turn))
             continue
         sessions.append(dict(session_id=did, dispatch_ids=[did], direction="ag_to_" + row["executor"], conversation_id=row["conversation"], executor=row["executor"],
                              cwd=cwd, project=project, project_root=project_root, project_key=project_key,
                              model=turn["model"], effort=turn["effort"], updated_ms=started if status == "running" else updated,
                              updated_fmt=format_time(updated), status=status, turns=[turn], tokens_used=0))
-    for (_, sid), group in dsh_groups.items():
+    for (_, executor, sid), group in native_groups.items():
         group.sort(key=lambda item: (item[1]["started"] or 0, item[1]["created"] or 0, item[0]))
         last_did, last_row, last_turn = group[-1]
         status = "running" if any(turn["status"] == "running" for _, _, turn in group) else last_turn["status"]
@@ -2037,8 +2423,8 @@ def merge_sessions(sessions, limit, requested, repo_identity, format_time, conve
         project_key, project_root, project, _ = repo_identity(cwd)
         model = last_turn["model"] or next((turn["model"] for _, _, turn in reversed(group) if turn.get("model")), "")
         effort = last_turn["effort"] or next((turn["effort"] for _, _, turn in reversed(group) if turn.get("effort")), "")
-        sessions.append(dict(session_id=sid, dispatch_ids=[did for did, _, _ in group], direction="ag_to_dsh",
-                             conversation_id=last_row["conversation"], executor="dsh", cwd=cwd, project=project,
+        sessions.append(dict(session_id=sid, dispatch_ids=[did for did, _, _ in group], direction="ag_to_" + executor,
+                             conversation_id=last_row["conversation"], executor=executor, cwd=cwd, project=project,
                              project_root=project_root, project_key=project_key, model=model, effort=effort,
                              updated_ms=updated_ms, updated_fmt=format_time(max_updated), status=status,
                              turns=[turn for _, _, turn in group], tokens_used=0))

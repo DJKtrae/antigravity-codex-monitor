@@ -81,6 +81,7 @@ def history_previews(state, focus):
 
 def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
     if state.get("codex_quota") is None:
+        # Freshness metadata belongs to the quota object and is omitted with it.
         state.pop("codex_quota", None)
     try:
         size = _payload_size(state)
@@ -227,7 +228,9 @@ def _fit_state(state, max_bytes, session_id="", dispatch_id=""):
         if _payload_size(state) <= max_bytes:
             return state
     # At the smallest budgets preserve the focused turn, its action tokens and the poll fingerprint.
-    for key in ("supports_history_previews", "language", "opened_at_ms", "server_time_ms", "write_sandbox"):
+    # Optional metadata (agy quota, capability advertisement) yields first.
+    for key in ("agy_quota", "capabilities", "supports_history_previews", "language",
+                "opened_at_ms", "server_time_ms", "write_sandbox"):
         if key in state:
             state.pop(key)
             if _payload_size(state) <= max_bytes:

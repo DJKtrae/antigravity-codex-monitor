@@ -28,15 +28,155 @@ class ConversationDeletionTests(unittest.TestCase):
         history.start()
         self.addCleanup(history.stop)
 
-    def job(self, did, native, status="completed", *, executor="dsh", resume="", handoff=""):
+    def job(self, did, native, status="completed", *, executor="dsh", resume="", handoff="", cwd="", owner="owner"):
         with routing.connection(True) as db:
             db.execute("""INSERT INTO jobs(id,conversation,prompt,cwd,mode,effort,resume,executor,status,
-                          created,started,updated,trace) VALUES(?,'owner','same title','','read-only','low',?,?,?,
-                          1,1,1,?)""", (did, resume, executor, status, json.dumps({"session_id":native, "handoff_from":handoff})))
+                          created,started,updated,trace) VALUES(?,?,'same title',?,'read-only','low',?,?,?,
+                          1,1,1,?)""", (did, owner, cwd, resume, executor, status,
+                                         json.dumps({"session_id":native, "handoff_from":handoff})))
             db.execute("INSERT INTO job_events VALUES(?,1,'{}')", (did,))
 
     def call(self, did, token="", scope="owner"):
         return deletion.result(dispatch_id=did, session_id=did, conversation_id=scope, confirmation=token)
+
+    def monitor_call(self, did, sid, token="", scope="owner"):
+        return deletion.monitor_only_result(dispatch_id=did, session_id=sid, conversation_id=scope,
+                                            confirmation=token, mode="monitor_only")
+
+    def dsh_session(self, sid):
+        folder = self.root / "dsh/sessions/project" / sid
+        folder.mkdir(parents=True)
+        transcript = folder / "session.v4.jsonl.zstd"
+        transcript.write_bytes(b"native-session")
+        return folder, transcript
+
+    def test_monitor_only_deletes_records_and_keeps_native_session(self):
+        sid = "session-monitor-only"
+        self.job("monitor-only", sid)
+        folder, transcript = self.dsh_session(sid)
+        state_db = self.root / "codex/state_5.sqlite"
+        state_db.parent.mkdir(parents=True, exist_ok=True)
+        state_db.write_bytes(b"native-state")
+        plan = self.monitor_call("monitor-only", sid)
+        self.assertEqual(plan["mode"], "monitor_only")
+        self.assertEqual(plan["title"], "same title")
+        self.assertEqual(plan["scope"], "owner")
+        self.assertEqual(plan["count"], 1)
+        self.assertTrue(plan["confirmation"])
+        self.assertGreater(plan["expires_ms"], 0)
+        reply = self.monitor_call("monitor-only", sid, plan["confirmation"])
+        self.assertTrue(reply["deleted"])
+        self.assertEqual(reply["dispatch_ids"], ["monitor-only"])
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(transcript.read_bytes(), b"native-session")
+        self.assertEqual(state_db.read_bytes(), b"native-state")
+        with routing.connection() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM jobs WHERE id='monitor-only'").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM job_events WHERE job_id='monitor-only'").fetchone())
+            self.assertTrue(db.execute("SELECT 1 FROM deleted_monitor_associations WHERE dispatch_id='monitor-only'").fetchone())
+        # The ticket is single-use: a replay must reopen the dialog.
+        replayed = self.monitor_call("monitor-only", sid, plan["confirmation"])
+        self.assertEqual(replayed.get("code"), "reopen_required")
+
+    def test_monitor_only_rejects_expired_or_changed_token(self):
+        sid = "session-expiring"
+        self.job("expiring", sid)
+        folder, _ = self.dsh_session(sid)
+        plan = self.monitor_call("expiring", sid)
+        with routing.connection(True) as db:
+            db.execute("UPDATE deletion_tokens SET expires_ms=0 WHERE token=?", (plan["confirmation"],))
+        expired = self.monitor_call("expiring", sid, plan["confirmation"])
+        self.assertEqual(expired.get("code"), "reopen_required")
+        self.assertEqual(expired.get("reason"), "expired")
+        self.assertIn("过期", expired["error"])
+        with routing.connection() as db:
+            self.assertTrue(db.execute("SELECT 1 FROM jobs WHERE id='expiring'").fetchone())
+        self.assertTrue(folder.is_dir())
+        # A changed scope also invalidates the ticket before any ledger write.
+        fresh = self.monitor_call("expiring", sid)
+        mismatch = self.monitor_call("expiring", sid, fresh["confirmation"], scope="elsewhere")
+        self.assertIn("error", mismatch)
+        with routing.connection() as db:
+            self.assertTrue(db.execute("SELECT 1 FROM jobs WHERE id='expiring'").fetchone())
+
+    def test_monitor_only_rejects_activity_change_after_preview(self):
+        sid = "session-active"
+        self.job("activity", sid)
+        self.dsh_session(sid)
+        plan = self.monitor_call("activity", sid)
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET status='running' WHERE id='activity'")
+        changed = self.monitor_call("activity", sid, plan["confirmation"])
+        self.assertEqual(changed.get("code"), "reopen_required")
+        self.assertEqual(changed.get("reason"), "active")
+        with routing.connection() as db:
+            self.assertTrue(db.execute("SELECT 1 FROM jobs WHERE id='activity'").fetchone())
+            self.assertEqual(db.execute("SELECT count(*) FROM deletion_tokens").fetchone()[0], 0)
+
+    def test_monitor_only_rejects_a_family_with_another_owner(self):
+        sid = "session-shared-family"
+        self.job("mine", sid)
+        self.job("foreign", sid, owner="other")
+        plan = self.monitor_call("mine", sid)
+        self.assertIn("error", plan)
+        self.assertEqual(plan.get("reason"), "scope_mismatch")
+        with routing.connection() as db:
+            self.assertEqual({row[0] for row in db.execute("SELECT id FROM jobs")}, {"mine", "foreign"})
+            self.assertFalse(db.execute("SELECT 1 FROM deleted_monitor_associations").fetchone())
+            self.assertEqual(db.execute("SELECT count(*) FROM deletion_tokens").fetchone()[0], 0)
+
+    def test_auto_hide_empty_probe_from_workspace_registry(self):
+        import dashboard_server
+        codex_home = self.root / "codex"
+        workspace = self.root / "probe-workspace"
+        workspace.mkdir()
+        (workspace / ".git").mkdir()  # Keep the project key independent of any parent repo.
+        registry = self.root / "dsh/storages/workspace.json"
+        registry.parent.mkdir(parents=True)
+        registry.write_text(json.dumps({"tables": {"workspaces": {
+            "w1": {"path": str(workspace), "title": "codex-probe-registry"}}}}), encoding="utf-8")
+        (codex_home).mkdir(parents=True, exist_ok=True)
+        state_db = codex_home / "state.sqlite"
+        state_db.write_bytes(b"")
+        key = dashboard_server._resolve_repo_identity(str(workspace))[0]
+        with patch.multiple(dashboard_server, CODEX_HOME=codex_home, SESSIONS_DIR=codex_home / "sessions",
+                            STATE_DB=state_db, DISPATCH_LOG=codex_home / "codex-worker-dispatches.json"), \
+                patch.object(Path, "home", return_value=self.root):
+            self.assertTrue(dashboard_server.auto_hide_empty_probe_projects())
+            self.assertIn(key, routing.hidden_project_keys())
+            self.assertFalse(dashboard_server.auto_hide_empty_probe_projects())
+        self.assertIn(key, routing.hidden_project_keys())
+        routing.restore_project(key)
+
+    def test_hidden_probe_project_stays_hidden_after_rescan(self):
+        import dashboard_server
+        codex_home = self.root / "codex"
+        project = self.root / "codex-probe-1234"
+        project.mkdir()
+        key = dashboard_server._resolve_repo_identity(str(project))[0]
+        routing.hide_project(key, "codex-probe-1234", str(project), source="auto")
+        # A later scan discovers a session for the same key. It must stay hidden.
+        self.job("probe-job", "session-probe", cwd=str(project))
+        self.dsh_session("session-probe")
+        with patch.multiple(dashboard_server, CODEX_HOME=codex_home, SESSIONS_DIR=codex_home / "sessions",
+                            STATE_DB=codex_home / "state.sqlite",
+                            DISPATCH_LOG=codex_home / "codex-worker-dispatches.json"), \
+                patch.object(Path, "home", return_value=self.root):
+            first = dashboard_server.build_state(limit=50)
+            self.assertIn(key, {item["key"] for item in first["hidden_projects"]})
+            self.assertFalse(any(session.get("project_key") == key for session in first["sessions"]))
+            # Rescanning must not silently drop or duplicate the hidden marker.
+            second = dashboard_server.build_state(limit=50)
+            self.assertEqual([item["key"] for item in first["hidden_projects"]],
+                             [item["key"] for item in second["hidden_projects"]])
+            self.assertFalse(any(session.get("project_key") == key for session in second["sessions"]))
+        routing.restore_project(key)
+        self.assertNotIn(key, routing.hidden_project_keys())
+        # A manual restore is sticky: probe cleanup must not hide it again.
+        self.assertFalse(dashboard_server.auto_hide_empty_probe_projects(
+            index={key: {"key": key, "name": "codex-probe-1234", "root": str(project),
+                         "tasks": 0, "native_sessions": 0}}))
+        self.assertNotIn(key, routing.hidden_project_keys())
 
     def test_reopen_after_deleting_last_job_can_choose_new_chat_defaults(self):
         routing.save_new_chat_models("codex", policy="allow_override", model="local/before")
@@ -47,6 +187,93 @@ class ConversationDeletionTests(unittest.TestCase):
         self.assertEqual(routing.context_state("")["default_codex_model"], "local/before")
         routing.save_new_chat_models("codex", model="local/after")
         self.assertEqual(routing.context_state("next")["default_codex_model"], "local/after")
+
+    def test_hiding_a_project_with_tasks_is_allowed(self):
+        import dashboard_server
+        codex_home = self.root / "codex"
+        project = self.root / "codex-probe-5678"
+        project.mkdir()
+        key = dashboard_server._resolve_repo_identity(str(project))[0]
+        self.job("busy-job", "session-busy", cwd=str(project))
+        self.dsh_session("session-busy")
+        with patch.multiple(dashboard_server, CODEX_HOME=codex_home, SESSIONS_DIR=codex_home / "sessions",
+                            STATE_DB=codex_home / "state.sqlite",
+                            DISPATCH_LOG=codex_home / "codex-worker-dispatches.json"), \
+                patch.object(Path, "home", return_value=self.root):
+            reply = dashboard_server.project_action({"action": "hide", "key": key,
+                                                     "name": "codex-probe-5678", "root": str(project)})
+            self.assertNotIn("error", reply)
+            self.assertIn(key, {item["key"] for item in reply["hidden"]})
+        self.assertIn(key, routing.hidden_project_keys())
+        routing.restore_project(key)
+
+    def test_hiding_covers_only_work_that_existed_at_that_moment(self):
+        import dashboard_server
+        hidden_ms = {"d:/probe": 1_000}
+        old = {"session_id": "old", "project_key": "d:/probe", "status": "completed",
+               "updated_ms": 999, "turns": []}
+        self.assertFalse(dashboard_server._visible_under_hide(old, hidden_ms))
+        fresh = dict(old, session_id="fresh", updated_ms=1_001)
+        self.assertTrue(dashboard_server._visible_under_hide(fresh, hidden_ms))
+        running = dict(old, session_id="running", status="running", updated_ms=500)
+        self.assertTrue(dashboard_server._visible_under_hide(running, hidden_ms))
+        self.assertTrue(dashboard_server._visible_under_hide(dict(old, session_id="focus"), hidden_ms, "focus"))
+        self.assertTrue(dashboard_server._visible_under_hide({"project_key": "d:/other"}, hidden_ms))
+        # A turn recorded after the hide keeps the project visible as well.
+        self.assertTrue(dashboard_server._visible_under_hide(dict(old, turns=[{"started_ms": 2_000}]), hidden_ms))
+
+    def test_project_sessions_split_into_dispatch_and_native_units(self):
+        import dashboard_server
+        key = "c:/temp/codex-probe-test"
+        codex_sid = "01a1d8e7-af50-7f73-9814-5388f6a57a04"
+        sessions = [
+            {"session_id": "native-dispatched", "project_key": key, "status": "completed",
+             "turns": [{"dispatch_id": "job-1", "executor": "dsh", "status": "completed"}]},
+            {"session_id": codex_sid, "project_key": key, "status": "completed",
+             "turns": [{"status": "completed"}]},
+            {"session_id": "session-standalone", "project_key": key, "status": "completed", "turns": []},
+            {"session_id": "other-project", "project_key": "d:/elsewhere", "status": "completed", "turns": []},
+            {"session_id": "pending", "project_key": key, "status": "running", "turns": []},
+        ]
+        entries = {entry["session_id"]: entry for entry in dashboard_server._project_session_entries(sessions, key)}
+        self.assertEqual(set(entries), {"native-dispatched", codex_sid, "session-standalone"})
+        self.assertEqual(entries["native-dispatched"]["kind"], "dispatch")
+        self.assertEqual(entries["native-dispatched"]["dispatch_id"], "job-1")
+        self.assertEqual(entries[codex_sid]["kind"], "codex")
+        self.assertEqual(entries["session-standalone"]["kind"], "dsh")
+
+    def test_project_delete_needs_a_matching_revision_and_deletes_native_sessions(self):
+        import dashboard_server
+        key = "c:/temp/codex-probe-delete"
+        codex_sid = "01a1d8e7-af50-7f73-9814-5388f6a57a04"
+        sessions = [{"session_id": codex_sid, "project_key": key, "status": "completed",
+                     "turns": [{"status": "completed"}]}]
+        calls = []
+        with patch.object(dashboard_server, "build_state", return_value={"sessions": sessions}), \
+                patch.object(deletion, "delete_codex", side_effect=calls.append):
+            preview = dashboard_server.project_action({"action": "delete", "key": key, "name": "probe"})
+            self.assertEqual(preview["count"], 1)
+            self.assertEqual(calls, [])
+            stale = dashboard_server.project_action({"action": "delete", "key": key, "revision": "stale"})
+            self.assertEqual(stale.get("code"), "reopen_required")
+            self.assertEqual(calls, [])
+            done = dashboard_server.project_action({"action": "delete", "key": key,
+                                                    "revision": preview["revision"]})
+            self.assertEqual(done["deleted"], 1)
+            self.assertEqual(calls, [codex_sid])
+
+    def test_project_delete_refuses_while_work_is_running(self):
+        import dashboard_server
+        key = "c:/temp/codex-probe-busy"
+        sessions = [{"session_id": "session-busy", "project_key": key, "status": "running",
+                     "turns": [{"status": "running"}]}]
+        with patch.object(dashboard_server, "build_state", return_value={"sessions": sessions}), \
+                patch.object(deletion, "delete_dsh") as delete_dsh:
+            preview = dashboard_server.project_action({"action": "delete", "key": key})
+            blocked = dashboard_server.project_action({"action": "delete", "key": key,
+                                                       "revision": preview["revision"]})
+            self.assertEqual(blocked.get("code"), "project_active")
+            delete_dsh.assert_not_called()
 
     def test_codex_deletion_uses_expanded_profile(self):
         from io import StringIO

@@ -199,6 +199,381 @@ def publish_session(job, trace, session):
     trace["session_id"] = session
 
 
+def project_claude_event(trace, record, stamp):
+    kind = record.get("type")
+    if kind == "result":
+        if record.get("is_error") or record.get("subtype") != "success":
+            message = record.get("result") or "; ".join(map(str, record.get("errors") or []))
+            return project_event(trace, {"type": "error", "message": message or "Claude Code: " + str(record.get("subtype"))}, stamp)
+        usage = record.get("usage") or {}
+        cached = usage.get("cache_read_input_tokens") or 0
+        total_input = (usage.get("input_tokens") or 0) + cached + (usage.get("cache_creation_input_tokens") or 0)
+        output = usage.get("output_tokens") or 0
+        if usage:
+            trace["tokens"] = dict(input=total_input, output=output, cached=cached, total=total_input + output, scope="turn")
+        return project_event(trace, {"type": "final", "text": record.get("result"), "reason": {"kind": "completed"}}, stamp)
+    if kind not in ("assistant", "user") or record.get("isReplay"):
+        return False
+    message = record.get("message") or {}
+    subagent = bool(record.get("parent_tool_use_id"))
+    if kind == "assistant" and message.get("model") and not subagent and not record.get("error"):
+        trace["model"] = message["model"]
+    changed = False
+    for block in message.get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if kind == "assistant" and block_type == "tool_use":
+            event = {"type": "tool_call", "callId": block.get("id"),
+                     "tool": str(block.get("name", "tool")).lower(), "input": block.get("input")}
+        elif kind == "user" and block_type == "tool_result":
+            content = block.get("content")
+            if isinstance(content, list) and all(isinstance(item, dict) and item.get("type") == "text" for item in content):
+                content = "\n".join(item.get("text", "") for item in content)
+            event = {"type": "tool_result", "callId": block.get("tool_use_id"), "result": content,
+                     "status": "error" if block.get("is_error") else "success"}
+        elif kind == "assistant" and block_type == "text" and not subagent:
+            event = {"type": "text", "text": block.get("text")}
+        else:
+            continue
+        changed = project_event(trace, event, stamp) or changed
+    return changed
+
+
+AGY_TOOL_CALL_TYPES = ("tool_call", "tool_use", "function_call", "tool")
+AGY_TOOL_RESULT_TYPES = ("tool_result", "tool_response", "function_response", "tool_output")
+
+
+def _agy_usage(trace, usage):
+    if not isinstance(usage, dict):
+        return
+    def count(key):
+        value = usage.get(key)
+        return value if type(value) is int and value >= 0 else 0
+    input_tokens = count("input_tokens")
+    output_tokens = count("output_tokens")
+    thinking = count("thinking_tokens")
+    total = count("total_tokens") or input_tokens + output_tokens
+    if not any(key in usage for key in ("input_tokens", "output_tokens", "thinking_tokens", "total_tokens")):
+        return
+    tokens = dict(input=input_tokens, output=output_tokens, total=total, scope="turn")
+    if thinking:
+        tokens["reasoning"] = thinking
+    trace["tokens"] = tokens
+
+
+def _agy_call(step):
+    for key in ("tool_call", "tool_use", "function_call", "call"):
+        value = step.get(key)
+        if isinstance(value, dict):
+            return value
+    return step
+
+
+def _agy_call_id(step, call):
+    for source in (call, step):
+        for key in ("id", "call_id", "tool_call_id", "tool_use_id", "step_id"):
+            value = source.get(key)
+            if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value):
+                return str(value)
+    return ""
+
+
+def _agy_tool_name(step, call, step_type):
+    for source in (call, step):
+        for key in ("name", "tool", "tool_name", "function_name"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return step_type or "tool"
+
+
+def _agy_tool_result(step):
+    for key in ("tool_result", "tool_response", "function_response", "output", "result"):
+        if key not in step:
+            continue
+        value = step[key]
+        if isinstance(value, dict):
+            for inner in ("output", "result", "content", "text"):
+                if inner in value:
+                    value = value[inner]
+                    break
+        return value
+    return None
+
+
+def project_agy_step(trace, step, stamp):
+    step_type = str(step.get("step_type") or step.get("type") or "")
+    state = str(step.get("state") or "").upper()
+    _agy_usage(trace, step.get("usage"))
+    if step_type in ("agent_response", "assistant_response", "response"):
+        delta = step.get("text_delta")
+        if delta is None:
+            delta = step.get("text")
+        if isinstance(delta, str) and delta:
+            trace["final_message"] = trace.get("final_message", "") + delta
+            trace["last_event_ms"] = stamp
+            return True
+        return False
+    call = _agy_call(step)
+    result = _agy_tool_result(step)
+    # A single tool step may report ACTIVE first and DONE with its result later,
+    # so treat any result payload as the completion of the existing call.
+    result_like = (step_type in AGY_TOOL_RESULT_TYPES
+                   or any(key in step for key in ("tool_result", "tool_response", "function_response", "output"))
+                   or (step_type in AGY_TOOL_CALL_TYPES and result is not None))
+    if result_like:
+        call_id = _agy_call_id(step, call)
+        if not call_id and step.get("step_index") is not None:
+            call_id = f"agy-{step['step_index']}"
+        if not call_id:
+            return False
+        if isinstance(result, str):
+            output = result
+        elif result is None:
+            output = ""
+        else:
+            output = json.dumps(result, ensure_ascii=False)
+        failed = state in ("FAILED", "ERROR", "CANCELLED") or bool(step.get("is_error")) or step.get("status") == "error"
+        event = {"type": "tool_result", "callId": call_id, "result": output,
+                 "status": "error" if failed else "success"}
+        if type(step.get("exit_code")) is int:
+            event["exit_code"] = step["exit_code"]
+        return project_event(trace, event, stamp)
+    if step_type in AGY_TOOL_CALL_TYPES or any(isinstance(step.get(key), dict)
+                                               for key in ("tool_call", "tool_use", "function_call")):
+        call_id = _agy_call_id(step, call)
+        if not call_id and step.get("step_index") is not None:
+            call_id = f"agy-{step['step_index']}"
+        if not call_id:
+            return False
+        args = (call.get("args") or call.get("arguments") or call.get("input")
+                or call.get("parameters") or step.get("input") or step.get("arguments"))
+        if isinstance(args, str):
+            args = {"command": args}
+        elif not isinstance(args, dict):
+            args = {}
+        return project_event(trace, {"type": "tool_call", "callId": call_id,
+                                     "tool": _agy_tool_name(step, call, step_type), "input": args}, stamp)
+    for key in ("text_delta", "text", "message"):
+        value = step.get(key)
+        if isinstance(value, str) and value:
+            return project_event(trace, {"type": "text", "text": value}, stamp)
+    return False
+
+
+def project_agy_event(job, trace, record, stamp):
+    kind = record.get("event")
+    if kind == "init":
+        init = record.get("init") if isinstance(record.get("init"), dict) else {}
+        session = record.get("conversation_id") or init.get("conversation_id")
+        if not routing.is_identity(session) or (job["resume"] and session != job["resume"]):
+            raise ValueError(localize("Antigravity 返回的原生会话与派单不符"))
+        reported = init.get("model") or record.get("model")
+        if isinstance(reported, str) and reported:
+            trace["reported_model"] = reported
+            display = init.get("model_display") or init.get("modelDisplayName")
+            if isinstance(display, str) and display:
+                trace["reported_model_display"] = display
+        if trace.get("session_id") != session:
+            publish_session(job, trace, session)
+        return True
+    if kind == "step_update":
+        step = record.get("step_update")
+        return isinstance(step, dict) and project_agy_step(trace, step, stamp)
+    if kind == "result":
+        result = record.get("result")
+        if not isinstance(result, dict):
+            return False
+        _agy_usage(trace, result.get("usage"))
+        reported = result.get("model")
+        if isinstance(reported, str) and reported:
+            trace["reported_model"] = reported
+        status = str(result.get("status") or "").upper()
+        response = result.get("response")
+        response = response if isinstance(response, str) else None
+        if status != "SUCCESS":
+            trace["failure_status"] = status or "UNKNOWN"
+            message = response or str(result.get("error") or result.get("message") or "")
+            return project_event(trace, {"type": "error", "message": message or localize(
+                "Antigravity 执行失败：{0}", status or "UNKNOWN")}, stamp)
+        text = response if response else trace.get("final_message", "")
+        return project_event(trace, {"type": "final", "text": text,
+                                     "reason": {"kind": "completed"}}, stamp)
+    return False
+
+
+def run_agy(job, trace, diagnostics):
+    cli = routing.executable("agy")
+    if not cli:
+        raise ValueError(localize("未找到可用的 Antigravity CLI"))
+    sandbox = routing.dispatch_sandbox(job["mode"])
+    if sandbox == "read-only":
+        mode = "plan"
+    elif sandbox == "full-access":
+        mode = "accept-edits"
+    else:
+        raise ValueError(localize("Antigravity 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
+    if os.name == "nt" and len(job["prompt"]) > 30_000:
+        raise ValueError(localize(
+            "Antigravity 提示词需作为命令行参数传递，当前长度 {0} 字符，超过 Windows 约 32,000 字符的限制。请缩短提示词或改用其他执行器。",
+            len(job["prompt"])))
+    args = [cli, "--print", job["prompt"], "--output-format", "stream-json", "--mode", mode]
+    launch_model = job["launch_agy_model"] if "launch_agy_model" in job.keys() else None
+    if launch_model:
+        args += ["--model", launch_model]
+    if job["resume"]:
+        args += ["--conversation", job["resume"]]
+    env = routing.codex_environment()
+    trace.update(transport_kind="agy_stream_json", sending_prompt=True)
+    if launch_model:
+        trace.update(model=launch_model, model_source="specified")
+    save(job, trace)
+    with dsh_control.live_run() as (_, flag):
+        with subprocess.Popen(dsh_control.command(args, flag), cwd=job["cwd"], env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=diagnostics,
+                              encoding="utf-8", errors="replace", start_new_session=os.name != "nt",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child, \
+                dsh_control.watch(child, flag) as stopped:
+            lines = stdout_queue(child.stdout)
+            next_poll = 0
+            while True:
+                now = time.monotonic()
+                if now >= next_poll:
+                    next_poll = now + .25
+                    if routing.attempt_cancelled(job["id"], job["attempt_id"]):
+                        raise Cancelled()
+                try:
+                    line = lines.get(timeout=.25)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    break
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if project_agy_event(job, trace, record, routing.now_ms()):
+                    if (record.get("event") in ("step_update", "result")
+                            and not trace.get("failure_status") and not trace.get("prompt_received")):
+                        trace.update(prompt_received=True, _ack_forwarded=True)
+                    save(job, trace)
+            code = child.wait()
+    if stopped.is_set() or trace.get("reason") in ("aborted", "cancelled"):
+        return "aborted"
+    return "completed" if code == 0 and trace.get("reason") == "completed" else "failed"
+
+
+def _job_value(job, key):
+    try:
+        return job[key] if key in job.keys() else ""
+    except AttributeError:
+        return job.get(key) or ""
+
+
+def claude_requested(job):
+    return {"model": _job_value(job, "requested_claude_model"),
+            "effort": _job_value(job, "requested_claude_effort"),
+            "fallback": _job_value(job, "requested_claude_fallback")}
+
+
+def claude_launch_values(requested, saved=(None, None, None)):
+    """A one-off dispatch override wins over the conversation preset, then the CLI default."""
+    model, effort, fallback = saved if saved else (None, None, None)
+    return {"model": (requested.get("model") or "").strip() or model or "",
+            "effort": (requested.get("effort") or "").strip() or effort or "",
+            "fallback": (requested.get("fallback") or "").strip() or fallback or ""}
+
+
+def claude_args(cli, job, sandbox, launch):
+    args = [cli, "--print", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none"]
+    if sandbox == "read-only":
+        args += ["--safe-mode", "--permission-mode", "plan", "--tools", "Read,Glob,Grep",
+                 "--strict-mcp-config", "--disallowedTools", "mcp__*"]
+    elif sandbox == "full-access":
+        args += ["--permission-mode", "acceptEdits"]
+        allowed = [tool.strip() for tool in os.environ.get(
+            "ANTIGRAVITY_MONITOR_CLAUDE_ALLOWED_TOOLS", "Bash").split(",") if tool.strip()]
+        if allowed:
+            args += ["--allowedTools", ",".join(allowed)]
+    else:
+        raise ValueError(localize("Claude Code 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
+    for flag, key in (("--model", "model"), ("--effort", "effort"), ("--fallback-model", "fallback")):
+        value = (launch.get(key) or "").strip()
+        if value:
+            args += [flag, value]
+    if job["resume"]:
+        args += ["--resume", job["resume"]]
+    return args
+
+
+def claude_conversation_values(job):
+    try:
+        with routing.connection() as db:
+            return routing.claude_conversation_settings(db, _job_value(job, "conversation"))
+    except Exception:
+        # A read-only panel or an unmigrated ledger must not block the CLI default.
+        return None, None, None
+
+
+def run_claude(job, trace, diagnostics):
+    cli = routing.executable("claude")
+    if not cli:
+        raise ValueError(localize("未找到可用的 Claude Code CLI"))
+    sandbox = routing.dispatch_sandbox(job["mode"])
+    launch = claude_launch_values(claude_requested(job), claude_conversation_values(job))
+    args = claude_args(cli, job, sandbox, launch)
+    env = routing.codex_environment()
+    env.pop("CLAUDECODE", None)
+    trace.update(transport_kind="claude_stream_json", sending_prompt=True,
+                 claude_model=launch["model"], claude_effort=launch["effort"],
+                 claude_fallback=launch["fallback"])
+    save(job, trace)
+    with tempfile.TemporaryFile() as task, dsh_control.live_run() as (_, flag):
+        task.write(job["prompt"].encode("utf-8"))
+        task.seek(0)
+        with subprocess.Popen(dsh_control.command(args, flag), cwd=job["cwd"], env=env, stdin=task,
+                              stdout=subprocess.PIPE, stderr=diagnostics, encoding="utf-8", errors="replace",
+                              start_new_session=os.name != "nt",
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child, dsh_control.watch(child, flag):
+            lines = stdout_queue(child.stdout)
+            next_poll = 0
+            while True:
+                now = time.monotonic()
+                if now >= next_poll:
+                    next_poll = now + .25
+                    if routing.attempt_cancelled(job["id"], job["attempt_id"]):
+                        raise Cancelled()
+                try:
+                    line = lines.get(timeout=.25)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    break
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if record.get("type") == "system" and record.get("subtype") == "init":
+                    session = record.get("session_id")
+                    if not routing.is_identity(session) or (job["resume"] and session != job["resume"]):
+                        raise ValueError(localize("Claude Code 返回的原生会话与派单不符"))
+                    if trace.get("session_id") != session:
+                        publish_session(job, trace, session)
+                    trace["model"] = record.get("model") or ""
+                    save(job, trace)
+                elif project_claude_event(trace, record, routing.now_ms()):
+                    if record["type"] in ("assistant", "result") and not record.get("is_error") and not trace.get("prompt_received"):
+                        trace.update(prompt_received=True, _ack_forwarded=True)
+                    save(job, trace)
+            code = child.wait()
+    return "completed" if code == 0 and trace.get("reason") == "completed" else "failed"
+
+
 def dsh_command(cwd, env):
     cli = routing.executable("dsh")
     if not cli:
@@ -480,7 +855,12 @@ class Cancelled(Exception):
     pass
 
 
-def main(job_id, attempt=None):
+def main(job_id, attempt=None, ledger=None):
+    with routing.use_ledger(ledger):
+        return _run_job(job_id, attempt)
+
+
+def _run_job(job_id, attempt):
     with routing.connection(True) as db:
         version = db.execute("PRAGMA user_version").fetchone()[0]
         allow_col = "d.allow_subagents" if version >= 15 else "1"
@@ -544,6 +924,10 @@ def main(job_id, attempt=None):
             check_cancel()
             if job["executor"] == "dsh":
                 status = run_dsh(job, trace, diagnostics, control)
+            elif job["executor"] == "claude":
+                status = run_claude(job, trace, diagnostics)
+            elif job["executor"] == "agy":
+                status = run_agy(job, trace, diagnostics)
             else:
                 status = run_codex(job, trace, diagnostics)
             if status == "failed":

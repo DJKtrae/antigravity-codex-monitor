@@ -3,6 +3,7 @@ import threading
 import unittest
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
@@ -85,3 +86,55 @@ class PanelRegressions(unittest.TestCase):
             selected = get('state', query=second, conversation_id='old')
             self.assertEqual(selected['history_session_ids'], [second])
             self.assertEqual({s['session_id'] for s in selected['sessions'] if s['conversation_id'] == 'old'}, {'b1','b2'})
+
+    def test_web_history_scope_contract(self):
+        self.job('a1', 'current', 'shared keyword in current', 4)
+        self.job('b1', 'old', 'shared keyword in old', 2)
+        self.job('b2', 'old', 'unrelated old task', 1)
+        with self.web() as get:
+            default = get('state', conversation_id='current')
+            self.assertEqual(default['history_scope'], 'all')
+            everything = get('state', conversation_id='current', history_scope='all')
+            current = get('state', conversation_id='current', history_scope='current')
+            self.assertEqual(everything['history_scope'], 'all')
+            self.assertEqual(current['history_scope'], 'current')
+            self.assertNotEqual(everything['fingerprint'], current['fingerprint'])
+            self.assertEqual(current['history_session_ids'], ['a1'])
+            self.assertEqual({s['session_id'] for s in current['sessions'] if s['conversation_id'] == 'current'}, {'a1'})
+            # The same query hits both chats globally but only the current chat in scope.
+            global_hits = get('state', conversation_id='current', history_scope='all', query='shared keyword')
+            scoped_hits = get('state', conversation_id='current', history_scope='current', query='shared keyword')
+            self.assertEqual(set(global_hits['history_session_ids']), {'a1', 'b1'})
+            self.assertEqual(scoped_hits['history_session_ids'], ['a1'])
+            # An empty search keeps the current conversation cards available.
+            empty = get('state', conversation_id='current', history_scope='current', query='no matching task')
+            self.assertEqual(empty['history_session_ids'], [])
+            self.assertEqual({s['session_id'] for s in empty['sessions'] if s['conversation_id'] == 'current'}, {'a1'})
+            # Unchanged responses still echo the resolved scope. The first read
+            # may create the state database's WAL, so settle it once first.
+            stable = get('state', conversation_id='current', history_scope='current')
+            again = get('state', conversation_id='current', history_scope='current',
+                        last_fingerprint=stable['fingerprint'])
+            self.assertFalse(again['changed'])
+            self.assertEqual(again['history_scope'], 'current')
+            for params in ({'conversation_id': 'current', 'history_scope': 'wrong'},
+                           {'history_scope': 'current'},
+                           {'conversation_id': 'not a valid id', 'history_scope': 'current'}):
+                with self.assertRaises(HTTPError) as error:
+                    get('state', **params)
+                self.assertEqual(error.exception.code, 400)
+                self.assertIn('error', json.loads(error.exception.read()))
+            # Detail pages inherit the same scope and reject foreign turns.
+            for endpoint, params in (
+                    ('text', {'session_id': 'b1', 'turn_id': 'b1', 'field': 'prompt', 'revision': '', 'start': 0}),
+                    ('history', {'session_id': 'b1', 'turn_id': 'b1', 'before': 0})):
+                with self.assertRaises(HTTPError) as error:
+                    get(endpoint, history_scope='current', conversation_id='current', **params)
+                self.assertEqual(error.exception.code, 400)
+            # Larger than the result window stays inside the current chat.
+            for index in range(30):
+                self.job(f'more-{index}', 'current', f'task {index}', 10 + index)
+            page = get('state', conversation_id='current', history_scope='current')
+            self.assertEqual(len(page['history_session_ids']), 25)
+            self.assertTrue(all(s['conversation_id'] == 'current'
+                                for s in page['sessions'] if s['session_id'] in page['history_session_ids']))

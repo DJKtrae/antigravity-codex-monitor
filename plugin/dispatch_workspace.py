@@ -71,7 +71,7 @@ def load_codex_dispatches(path):
 
 def legacy_codex_directory(session, *, include_missing=False):
     if session:
-        states = routing.database().parent.glob("state_*.sqlite")
+        states = routing.codex_home().glob("state_*.sqlite")
         for state in sorted(states, key=lambda p: p.stat().st_mtime, reverse=True):
             try:
                 with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as db:
@@ -177,13 +177,34 @@ def existing_speed_directory(conversation, project, pending=None):
 
 def require_plain_workspace(cwd):
     """A failed Git probe must not turn a repository write into an in-place write."""
+    homes = {physical_path(Path.home())}
+    # Tests and launchers may redirect Path.home(); the user profile still marks the
+    # one folder that is allowed to carry an unrelated .git entry.
+    for key in ("USERPROFILE", "HOME"):
+        if value := os.environ.get(key):
+            try:
+                homes.add(physical_path(Path(value)))
+            except OSError:
+                continue
     for directory in (cwd, *cwd.parents):
+        marker = directory / ".git"
         try:
-            (directory / ".git").lstat()  # Also covers worktree gitfiles and broken links.
+            marker.lstat()
         except FileNotFoundError:
             if not ((directory / "HEAD").is_file() and (directory / "objects").is_dir()
                     and (directory / "refs").is_dir()):
                 continue
+        else:
+            # Only the user's own home folder may carry an unrelated .git entry; a
+            # repository marker anywhere else must still be verified by Git.
+            if not marker.is_symlink() and not (marker / "HEAD").is_file():
+                if not marker.is_file():
+                    if physical_path(directory) in homes:
+                        continue
+                else:
+                    with marker.open("rb") as stream:
+                        if stream.read(8) != b"gitdir: ":
+                            continue
         raise ValueError(localize("已停止写任务：检测到 Git 仓库 {0}，但 Git 未能确认工作树。请确认 Antigravity 的 PATH 中有 git 且能读取该仓库，然后重试原派单。", directory))
     if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
         raise ValueError(localize("已停止写任务：Git 无法确认环境变量指定的工作树。请检查 Git 配置后重试原派单。"))
@@ -757,7 +778,7 @@ def plan_working_directory(job, resume_directory=None, *, busy_worktrees=(), par
         return WorkspacePlan(cwd, resume_source=native)
     # A user may explicitly select a Codex Desktop worktree as their project. Only reuse a
     # legacy CLI checkout when the launch record shows that it was isolated from its target.
-    if job["resume"] and job["executor"] == "codex" and repo.is_relative_to(routing.database().parent / "worktrees"):
+    if job["resume"] and job["executor"] == "codex" and repo.is_relative_to(routing.codex_home() / "worktrees"):
         launches = load_codex_dispatches(routing.database().with_name("codex-worker-dispatches.json"))
         if any(row.get("session_id") == job["resume"] and row.get("target_root")
                and not workspace_path(row["target_root"]).resolve().is_relative_to(repo) for row in launches):

@@ -1,4 +1,5 @@
 from monitor_language import active_language, localize, preferred_language, save_language
+import agy_cli
 import conversation_delete
 import manual_compaction
 import codex_context
@@ -8,24 +9,34 @@ import cli_updates
 import dispatch_workspace
 import dispatch_log
 import dsh_control
+import dsh_groups
 import workspace_names
 import legacy_dispatch
+import model_catalog
 import run_models
+import monitor_actions
+import monitor_context
+import monitor_runtime
+import quota_store
 from rollout_compat import is_user_context, legacy_item, message_text
 from state_payload import _fit_state, history_previews, event_page, turn_text_page, MAX_PAYLOAD_BYTES
 
 import argparse
+import asyncio
 import hashlib
 from urllib.parse import parse_qs, urlsplit
 import json
+import logging
 import os
 import pathlib
 import re
 import socket
 import sqlite3
+import subprocess
 import threading
 import time
-from concurrent.futures import Future
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from functools import cache, lru_cache
@@ -37,6 +48,7 @@ from typing import NamedTuple
 
 CODEX_HOME = routing.codex_home()
 STATE_DB = CODEX_HOME / "state_missing.sqlite"
+_LOG = logging.getLogger(__name__)
 
 
 def _sqlite_ro_uri(path):
@@ -55,7 +67,7 @@ def state_database():
 
 SESSIONS_DIR = CODEX_HOME / "sessions"
 DISPATCH_LOG = CODEX_HOME / "codex-worker-dispatches.json"
-DEFAULT_PORT = 18423
+_HEALTH_BUILD = updates.monitor.loaded_version or hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()[:12]
 
 _CLIENTS_LOCK = threading.Lock()
 _ACTIVE_CLIENTS = 0
@@ -221,6 +233,11 @@ _QUOTA_LOCK = threading.Lock()
 _QUOTA_FILE_CACHE = OrderedDict()
 _QUOTA_FILE_CACHE_MAX = 256
 _QUOTA_SCAN_INTERVAL_SEC = 20.0
+_QUOTA_FRESH_MS = 10 * 60 * 1000
+_QUOTA_RPC_RETRY_SEC = 60
+_QUOTA_SAVE_RETRY_SEC = 60
+_QUOTA_RPC_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="codex-quota")
+_QUOTA_RPC_WARNED = False
 _QUOTA_CANDIDATE_LIMIT = 32
 _QUOTA_HOT_PATH_LIMIT = 16
 _QUOTA_CHECKPOINT_BYTES = 128
@@ -238,13 +255,34 @@ class _QuotaFile(NamedTuple):
     checkpoint: bytes | None
 
 
+def _quota_scope():
+    return path_key(SESSIONS_DIR), quota_store.database()
+
+
 def _quota_root():
     # Call with _QUOTA_LOCK held.
-    root = path_key(SESSIONS_DIR)
+    root = _quota_scope()
     if _QUOTA_STATE["root"] != root:
         _QUOTA_FILE_CACHE.clear()
         _QUOTA_STATE.update(root=root, scanned_at=None, scan=None,
-                            quota=None, source_path=None, source_stamp=None)
+                            quota=None, source_path=None, source_stamp=None,
+                            saved=None, save_pending=None, save_after=0,
+                            rpc_quota=None, rpc_after=0, rpc_pending=False)
+        try:
+            # The quota store's one-time v17 import uses the original ledger,
+            # including when the current dispatch ledger is isolated.
+            with routing.use_ledger(routing.shared_database()):
+                record = quota_store.read_codex_quota_snapshot()
+            if record:
+                quota, path, stamp = record
+                if (not isinstance(quota, dict) or type(quota.get("updated_ms")) is not int
+                        or "limit_id" not in quota):
+                    raise ValueError("Invalid quota snapshot")
+                _QUOTA_STATE["saved"] = quota
+                if path is not None and stamp is not None:
+                    _QUOTA_STATE.update(quota=quota, source_path=path, source_stamp=stamp)
+        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+            _LOG.warning("Could not read the saved Codex quota snapshot (%s)", type(exc).__name__)
     return root
 
 
@@ -320,6 +358,85 @@ def _commit_quota(quota, path, stamp):
         if (stamp[1], path_key(path)) < (_QUOTA_STATE["source_stamp"][1], path_key(_QUOTA_STATE["source_path"])):
             return
     _QUOTA_STATE.update(quota=quota, source_path=path, source_stamp=stamp)
+    _save_quota(quota, path, stamp)
+
+
+def _save_quota(quota, path=None, stamp=None):
+    # Call with _QUOTA_LOCK held. Keep the observation in memory if SQLite is unavailable.
+    saved = _QUOTA_STATE["saved"]
+    if quota == saved or newest_quota(quota, saved) is not quota:
+        return
+    _QUOTA_STATE["saved"] = quota
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1":
+        _QUOTA_STATE["save_pending"] = (quota, path, stamp)
+        _flush_quota_snapshot()
+
+
+def _flush_quota_snapshot():
+    pending = _QUOTA_STATE["save_pending"]
+    if pending is None or time.monotonic() < _QUOTA_STATE["save_after"]:
+        return
+    try:
+        with routing.use_ledger(routing.shared_database()):
+            _QUOTA_STATE["saved"] = quota_store.save_codex_quota_snapshot(*pending)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        _QUOTA_STATE["save_after"] = time.monotonic() + _QUOTA_SAVE_RETRY_SEC
+        _LOG.warning("Could not save the Codex quota snapshot (%s)", type(exc).__name__)
+    else:
+        _QUOTA_STATE.update(save_pending=None, save_after=0)
+
+
+async def _query_account_rate_limits():
+    cli = model_catalog.executables.executable("codex")
+    if not cli:
+        raise ValueError("Codex CLI unavailable")
+    command = model_catalog.executables.codex_command(cli)
+    env = routing.codex_environment()
+    async with model_catalog.native_requests(command, routing.ROOT, env) as request:
+        return await request(2, "account/rateLimits/read", None)
+
+
+async def account_rate_limits():
+    """Return a normalized account snapshot from a bounded app-server request."""
+    global _QUOTA_RPC_WARNED
+    try:
+        result = await asyncio.wait_for(_query_account_rate_limits(), model_catalog.TIMEOUT)
+        by_id = result.get("rateLimitsByLimitId")
+        codex = by_id.get("codex") if isinstance(by_id, dict) else None
+        for limits in (codex, result.get("rateLimits")):
+            if not isinstance(limits, dict):
+                continue
+            normalized = dict(limit_id=limits.get("limitId", "codex"), plan_type=limits.get("planType"))
+            for name in ("primary", "secondary"):
+                if isinstance(window := limits.get(name), dict):
+                    normalized[name] = dict(used_percent=window.get("usedPercent"),
+                                            window_minutes=window.get("windowDurationMins"),
+                                            resets_at=window.get("resetsAt"))
+            if quota := parse_rate_limits(normalized, datetime.now(timezone.utc).isoformat()):
+                return quota
+        raise ValueError("No usable rate limit windows")
+    except Exception as exc:
+        with _QUOTA_LOCK:
+            if not _QUOTA_RPC_WARNED:
+                _QUOTA_RPC_WARNED = True
+                _LOG.warning("Codex app-server account/rateLimits/read unavailable (%s)", type(exc).__name__)
+        return None
+
+
+def _refresh_account_quota(root):
+    with _QUOTA_LOCK:
+        if root != _QUOTA_STATE["root"] or root != _quota_scope():
+            return
+        if _quota_is_fresh(_QUOTA_STATE["quota"], routing.now_ms()):
+            _QUOTA_STATE["rpc_pending"] = False
+            return
+    quota = asyncio.run(account_rate_limits())
+    with _QUOTA_LOCK:
+        if root == _QUOTA_STATE["root"] and root == _quota_scope():
+            _QUOTA_STATE.update(rpc_pending=False, rpc_after=time.monotonic() + _QUOTA_RPC_RETRY_SEC)
+            if quota and not _quota_is_fresh(_QUOTA_STATE["quota"], routing.now_ms()):
+                _QUOTA_STATE["rpc_quota"] = quota
+                _save_quota(quota)
 
 
 def remember_codex_quota(quota, path, stamp):
@@ -388,7 +505,7 @@ def _recent_quota_candidates(limit=_QUOTA_CANDIDATE_LIMIT):
     return [path for _, path in sorted(merged.values(), reverse=True)]
 
 
-def latest_codex_quota(extra_paths=(), *, force_scan=False):
+def _scan_rollout_quota(extra_paths=(), *, force_scan=False):
     with _QUOTA_LOCK:
         root = _quota_root()
         source = _QUOTA_STATE["source_path"]
@@ -409,8 +526,9 @@ def latest_codex_quota(extra_paths=(), *, force_scan=False):
                     previous = _QUOTA_STATE["quota"]
                     if stamp is None or replaced:
                         _QUOTA_FILE_CACHE.pop(source_key, None)
-                    _QUOTA_STATE.update(quota=quota, source_path=path if quota else None,
-                                        source_stamp=stamp if quota else None)
+                    _QUOTA_STATE.update(quota=None, source_path=None, source_stamp=None)
+                    if quota:
+                        _commit_quota(quota, path, stamp)
                     if newest_quota(quota, previous) is previous:
                         _QUOTA_STATE["scanned_at"] = None
                         # The file cache bounds recovery. Try its newest observations first.
@@ -425,12 +543,20 @@ def latest_codex_quota(extra_paths=(), *, force_scan=False):
 
     now = time.monotonic()
     scan = None
-    with _QUOTA_LOCK:
-        last = _QUOTA_STATE["scanned_at"]
-        if (root == _quota_root() and _QUOTA_STATE["scan"] is None and
-                (force_scan or last is None or now - last >= _QUOTA_SCAN_INTERVAL_SEC)):
-            scan = object()
-            _QUOTA_STATE.update(scan=scan, scanned_at=now)
+    while True:
+        with _QUOTA_LOCK:
+            if root != _quota_root():
+                break
+            active = _QUOTA_STATE["scan"]
+            last = _QUOTA_STATE["scanned_at"]
+            if active is None:
+                if force_scan or last is None or now - last >= _QUOTA_SCAN_INTERVAL_SEC:
+                    scan = threading.Event()
+                    _QUOTA_STATE.update(scan=scan, scanned_at=time.monotonic())
+                break
+        if not force_scan:
+            break
+        active.wait()
     if scan is not None:
         try:
             for path in _recent_quota_candidates():
@@ -440,8 +566,39 @@ def latest_codex_quota(extra_paths=(), *, force_scan=False):
             with _QUOTA_LOCK:
                 if _QUOTA_STATE["scan"] is scan:
                     _QUOTA_STATE["scan"] = None
+                scan.set()
+    return root
+
+
+def latest_codex_quota(extra_paths=(), *, force_scan=False):
+    root = _scan_rollout_quota(extra_paths, force_scan=force_scan)
+    now = routing.now_ms()
     with _QUOTA_LOCK:
-        return _QUOTA_STATE["quota"] if root == _quota_root() else None
+        if root != _quota_root():
+            return None
+        _flush_quota_snapshot()
+        local, rpc, saved = (_QUOTA_STATE[key] for key in ("quota", "rpc_quota", "saved"))
+        fresh_local = _quota_is_fresh(local, now)
+        fresh_rpc = _quota_is_fresh(rpc, now)
+        if (not (fresh_local or fresh_rpc or _QUOTA_STATE["rpc_pending"] or _QUOTA_STATE["scan"] is not None)
+                and time.monotonic() >= _QUOTA_STATE["rpc_after"]
+                and os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1"):
+            _QUOTA_STATE["rpc_pending"] = True
+            _QUOTA_RPC_POOL.submit(_refresh_account_quota, root)
+        quota = newest_quota(local, rpc, saved)
+        if quota:
+            age_ms = max(0, now - quota["updated_ms"])
+            historical = quota is not local and quota is not rpc
+            return dict(quota, stale=historical or age_ms >= _QUOTA_FRESH_MS, age_ms=age_ms)
+
+
+def _quota_is_fresh(quota, now):
+    return quota is not None and now - quota["updated_ms"] < _QUOTA_FRESH_MS
+
+
+def _quota_fingerprint(quota):
+    # Age changes every poll. Only a new observation or a freshness transition affects the fingerprint.
+    return {key: value for key, value in quota.items() if key != "age_ms"} if quota else None
 
 
 def read_session_header(path):
@@ -498,6 +655,257 @@ def owned_rollouts(launches):
 def collect_exec_threads(limit=30, include_session_ids=(), scan_sessions=True, *, focus_session_id="", owned=None):
     threads, _ = _collect_exec_threads(limit, include_session_ids, scan_sessions, focus_session_id=focus_session_id, owned=owned)
     return threads
+
+
+_PROBE_HIDE_LOCK = threading.Lock()
+_PROBE_HIDE_AT = 0.0
+_PROBE_HIDE_INTERVAL_SEC = 60.0
+
+
+def _add_project_count(counts, cwd, field):
+    key, root, name, _ = _resolve_repo_identity(cwd)
+    if not key:
+        return
+    item = counts.setdefault(key, {"key": key, "name": name or "", "root": root or "",
+                                   "tasks": 0, "native_sessions": 0})
+    item[field] += 1
+    if name and name != "unknown":
+        item["name"] = name
+
+
+def project_index(*, scan_sessions=False):
+    """Count tasks and native sessions per project from the complete index.
+
+    The counts deliberately do not use the current page, so a project cannot be
+    hidden just because its sessions fell outside the visible slice. The
+    automatic probe cleanup only reads the state index; scanning session files
+    would turn a quiet scoped poll into a global scan.
+    """
+    counts = {}
+    with routing.connection() as db:
+        if db is not None:
+            try:
+                for row in db.execute("SELECT cwd FROM jobs"):
+                    _add_project_count(counts, row["cwd"], "tasks")
+            except sqlite3.OperationalError:
+                pass
+    state_db = state_database()
+    if state_db.is_file():
+        try:
+            with closing(sqlite3.connect(_sqlite_ro_uri(state_db), uri=True)) as con:
+                for (cwd,) in con.execute("SELECT cwd FROM threads WHERE source='exec'"):
+                    _add_project_count(counts, cwd, "native_sessions")
+        except sqlite3.Error:
+            pass
+    elif scan_sessions:
+        try:
+            threads = collect_exec_threads(limit=-1, scan_sessions=True)
+        except (OSError, sqlite3.Error):
+            threads = []
+        for thread in threads:
+            _add_project_count(counts, thread.get("cwd"), "native_sessions")
+    return counts
+
+
+def _workspace_project_candidates():
+    """Paths known to the DSH workspace registry even when they have no sessions."""
+    try:
+        registry = workspace_names.read_json(dsh_groups.home() / "storages/workspace.json")
+        groups = registry.get("tables", {}).get("workspaces", {})
+    except (OSError, ValueError):
+        return []
+    candidates = []
+    for group in groups.values() if isinstance(groups, dict) else ():
+        if not isinstance(group, dict) or not isinstance(group.get("path"), str):
+            continue
+        title = group.get("title") if isinstance(group.get("title"), str) else ""
+        candidates.append((group["path"], title))
+    return candidates
+
+
+def auto_hide_empty_probe_projects(index=None):
+    """Persistently hide codex-probe-* projects that contain nothing at all."""
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+        return False
+    if index is None and not state_database().is_file():
+        # Without the native index, "no native sessions" cannot be confirmed.
+        return False
+    index = dict(project_index(scan_sessions=False) if index is None else index)
+    # The registry knows about empty workspaces that never produced a session.
+    for path, title in _workspace_project_candidates():
+        key, root, name, _ = _resolve_repo_identity(path)
+        if not key or path_key(path) != key:
+            # Never hide a shared parent repository because of a nested probe workspace.
+            continue
+        item = index.setdefault(key, {"key": key, "name": name or "", "root": root or "",
+                                      "tasks": 0, "native_sessions": 0})
+        if title and title not in item.setdefault("candidate_names", []):
+            item["candidate_names"].append(title)
+    hidden = routing.hidden_project_keys()
+    restored = routing.restored_project_keys()
+    changed = False
+    for key, item in sorted(index.items()):
+        if key in hidden or key in restored or item.get("tasks") or item.get("native_sessions"):
+            continue
+        names = [item.get("name"), pathlib.Path(key).name, *item.get("candidate_names", [])]
+        if not any(isinstance(name, str) and name.casefold().startswith("codex-probe-") for name in names):
+            continue
+        routing.hide_project(key, str(item.get("name") or pathlib.Path(key).name),
+                             item.get("root") or "", source="auto")
+        hidden.add(key)
+        changed = True
+    return changed
+
+
+def maybe_auto_hide_empty_probe_projects():
+    global _PROBE_HIDE_AT
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+        return
+    now = time.monotonic()
+    with _PROBE_HIDE_LOCK:
+        if now - _PROBE_HIDE_AT < _PROBE_HIDE_INTERVAL_SEC:
+            return
+        _PROBE_HIDE_AT = now
+    try:
+        auto_hide_empty_probe_projects()
+    except (OSError, sqlite3.Error, ValueError):
+        pass
+
+
+def _hidden_project_keys():
+    try:
+        return routing.hidden_project_keys()
+    except (OSError, sqlite3.Error, ValueError):
+        return set()
+
+
+def _visible_under_hide(session, hidden_ms, include_session_id=""):
+    """Hiding a project only covers what already existed when it was hidden.
+
+    A running session, the session the panel is focused on, and any turn that
+    started after the hide stay visible. That keeps an active task reachable and
+    lets new work bring the project back without a manual restore.
+    """
+    hide_ms = hidden_ms.get(session.get("project_key") or "")
+    if hide_ms is None or session.get("session_id") == include_session_id:
+        return True
+    if session.get("status") == "running":
+        return True
+    latest = int(session.get("updated_ms") or 0)
+    for turn in session.get("turns") or ():
+        latest = max(latest, int(turn.get("started_ms") or 0))
+    return latest > hide_ms
+
+
+def project_snapshot():
+    index = project_index(scan_sessions=True)
+    hidden = routing.hidden_projects()
+    for item in hidden:
+        index.setdefault(item["key"], {"key": item["key"], "name": item.get("name") or "",
+                                       "root": item.get("root") or "", "tasks": 0, "native_sessions": 0})
+    return {"projects": sorted(index.values(), key=lambda item: (item.get("name") or "", item["key"])),
+            "hidden": hidden}
+
+
+CODEX_SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def _project_session_entries(sessions, key):
+    """Split one project's sessions into the units a project delete removes."""
+    entries = []
+    for session in sessions:
+        if session.get("project_key") != key:
+            continue
+        sid = str(session.get("session_id") or "")
+        if not sid or sid == "pending":
+            continue
+        turns = session.get("turns") or []
+        active = session.get("status") == "running" or any(
+            turn.get("status") in ("running", "pending", "unverified") for turn in turns)
+        dispatch_id = next((turn.get("dispatch_id") for turn in reversed(turns) if turn.get("dispatch_id")), "")
+        if dispatch_id:
+            kind = "dispatch"
+            executor = next((turn.get("executor") for turn in reversed(turns)
+                             if turn.get("dispatch_id")), "") or ""
+        elif CODEX_SESSION_ID.fullmatch(sid):
+            kind, executor = "codex", "codex"
+        elif sid.startswith("session-"):
+            kind, executor = "dsh", "dsh"
+        else:
+            continue
+        entries.append({"kind": kind, "session_id": sid, "dispatch_id": dispatch_id,
+                        "executor": executor, "active": bool(active)})
+    entries.sort(key=lambda entry: (entry["dispatch_id"] or entry["session_id"], entry["session_id"]))
+    return entries
+
+
+def project_delete_plan(key):
+    """Every session the panel lists for a project, hidden ones included."""
+    state = build_state(limit=500, include_hidden=True)
+    entries = _project_session_entries(state.get("sessions") or [], key)
+    revision = hashlib.sha256(json.dumps({"key": key, "entries": entries}, sort_keys=True).encode()).hexdigest()
+    return entries, revision
+
+
+def _delete_project(key, revision=""):
+    path = dispatch_log.log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with dispatch_log.locked(path.with_suffix(".project-delete.lock")):
+        entries, current = project_delete_plan(key)
+        if not entries:
+            routing.restore_project(key)
+            return {"deleted": 0, "revision": current, **project_snapshot()}
+        if revision != current:
+            if revision:
+                return {"error": localize("项目内容已变化，请重新确认删除"), "code": "reopen_required",
+                        "revision": current, "sessions": entries, **project_snapshot()}
+            return {"revision": current, "sessions": entries, "count": len(entries), **project_snapshot()}
+        active = [entry for entry in entries if entry["active"]]
+        if active:
+            return {"error": localize("项目里还有未结束的任务，请等它们结束后再删除"),
+                    "code": "project_active", "sessions": active, **project_snapshot()}
+        deleted, failed = [], []
+        for entry in entries:
+            try:
+                if entry["kind"] == "dispatch":
+                    ticket = conversation_delete.deletion(entry["dispatch_id"], entry["session_id"], all_history=True)
+                    conversation_delete.deletion(entry["dispatch_id"], entry["session_id"],
+                                                 all_history=True, confirmation=ticket["confirmation"])
+                elif entry["kind"] == "codex":
+                    conversation_delete.delete_codex(entry["session_id"])
+                else:
+                    conversation_delete.delete_dsh(entry["session_id"])
+                deleted.append(entry["session_id"])
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                failed.append({"session_id": entry["session_id"], "error": str(exc)})
+        if deleted and not failed:
+            routing.restore_project(key)
+        snapshot = project_snapshot()
+        if failed:
+            return {"error": localize("部分内容未能删除"), "code": "project_delete_incomplete",
+                    "deleted": deleted, "failed": failed, **snapshot}
+        return {"deleted": len(deleted), "revision": current, **snapshot}
+
+
+def project_action(data):
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+        raise ValueError(localize("当前面板处于只读验证模式"))
+    action = data.get("action")
+    key = data.get("key")
+    if not isinstance(key, str) or not key.strip() or len(key) > 1024:
+        raise ValueError(localize("缺少有效的项目标识"))
+    if action == "hide":
+        routing.hide_project(key.strip(), data.get("name", ""), data.get("root", ""), source="user")
+    elif action == "restore":
+        routing.restore_project(key.strip())
+    elif action == "delete":
+        revision = data.get("revision")
+        if revision is not None and not isinstance(revision, str):
+            raise ValueError(localize("缺少有效的删除确认"))
+        return _delete_project(key.strip(), revision or "")
+    else:
+        raise ValueError(localize("无效的项目操作"))
+    return project_snapshot()
 
 
 def _collect_exec_threads(limit, include_session_ids, scan_sessions=True, *, db_lookahead=0, focus_session_id="", owned=None,
@@ -1217,11 +1625,38 @@ def dispatch_session_ids(dispatches, session_id, dispatch_id):
 _state_reads = {}
 _state_reads_lock = threading.Lock()
 
+HISTORY_SCOPES = ("all", "current")
 
-def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conversation="", query="", selection=None, preview_history=False):
+
+def history_scope_request(opts):
+    """Validate the optional /api/state history scope and its conversation ID.
+
+    A missing parameter keeps the historical all-history behaviour. ``current``
+    must name a valid conversation so a panel never silently searches globally.
+    """
+    get = lambda key: opts.get(key, [""])[0]
+    scope = get("history_scope")
+    selected = opts.get("conversation_id", [None])[0]
+    if scope in ("", None):
+        return "all", selected
+    if scope not in HISTORY_SCOPES:
+        raise ValueError(localize("历史范围无效，请刷新面板后重试"))
+    if scope == "current":
+        if not selected:
+            raise ValueError(localize("缺少当前对话，无法筛选历史"))
+        try:
+            selected = routing.identity(selected)
+        except ValueError:
+            raise ValueError(localize("当前对话无效，请刷新面板后重试")) from None
+    return scope, selected
+
+
+def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conversation="", query="", selection=None,
+                preview_history=False, include_hidden=False):
     if selection is not None:
         return _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection, preview_history)
-    key = (CODEX_HOME, active_language(), limit, include_session_id, include_dispatch_id, conversation, query, preview_history)
+    key = (routing.database(), CODEX_HOME, active_language(), limit, include_session_id, include_dispatch_id,
+           conversation, query, preview_history, include_hidden)
     with _state_reads_lock:
         owner = key not in _state_reads
         if owner:
@@ -1233,7 +1668,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     if not owner:
         return json.loads(future.result())
     try:
-        state = _build_state(limit, include_session_id, include_dispatch_id, conversation, query, preview_history=preview_history)
+        state = _build_state(limit, include_session_id, include_dispatch_id, conversation, query,
+                             preview_history=preview_history, include_hidden=include_hidden)
     except BaseException as exc:
         with _state_reads_lock:
             waiting = _state_reads.pop(key)
@@ -1252,9 +1688,11 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     return state
 
 
-def _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection=None, preview_history=False):
+def _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection=None,
+                 preview_history=False, include_hidden=False):
     routing.reap_interrupted(conversation)
     recover_launchers()
+    maybe_auto_hide_empty_probe_projects()
     query = query.strip().casefold()[:240]
     dispatch_stat = _dispatch_log_stat()
     dispatches = list(selection[2]) if selection is not None else load_dispatches()
@@ -1302,7 +1740,7 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
     by_sid = {}
     repo_identity = cache(_resolve_repo_identity)
     # Validate the current source before incorporating snapshots parsed for history.
-    latest_codex_quota()
+    _scan_rollout_quota()
 
     desktop_sessions = set()
     desktop_jobs = {(d["session_id"], d["dispatch_id"]) for d in dispatches if d.get("registered_sid")}
@@ -1609,9 +2047,17 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
         workspace_names.apply_titles(sessions, sync=False)
         def matches(s):
             fields = [s.get(k) for k in ("session_id", "project", "display_title", "cwd", "model")]
-            fields.extend(t.get(k) for t in s["turns"] for k in ("prompt", "final_message", "dispatch_id", "model", "launch_codex_model"))
+            fields.extend(t.get(k) for t in s["turns"] for k in ("prompt", "final_message", "dispatch_id", "model", "launch_codex_model", "launch_agy_model"))
             return any(query in str(v).casefold() for v in fields if v)
         sessions = [s for s in sessions if matches(s)]
+    hidden = routing.hidden_projects()
+    if hidden:
+        # Titles can rewrite DSH scratch project keys; resolve them before filtering
+        # so a restored/hidden project maps to the same key on every rescan.
+        workspace_names.apply_titles(sessions, sync=False)
+        if not include_hidden:
+            hidden_ms = {row["key"]: int(row.get("hidden_ms") or 0) for row in hidden}
+            sessions = [s for s in sessions if _visible_under_hide(s, hidden_ms, include_session_id)]
     sessions.sort(key=lambda s: (s.get("status") == "running", int(s.get("updated_ms") or 0)), reverse=True)
     visible = sessions[:limit]
     for session in sessions[limit:]:
@@ -1632,7 +2078,7 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
         return hydrated
     quota = latest_codex_quota()
     workspace_names.apply_titles(visible, sync=os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") != "1")
-    return {
+    state = {
         "history_version": 3,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "server_time_ms": int(time.time() * 1000),
@@ -1640,6 +2086,10 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
         "sessions": visible,
         "pending_questions": pending_question_notices(visible, conversation),
     }
+    if hidden:
+        # Omit the empty array so tight payload budgets are unaffected.
+        state["hidden_projects"] = hidden
+    return state
 
 
 def pending_question_notices(sessions, conversation=""):
@@ -1690,16 +2140,21 @@ def _launcher_snapshot(path, stamp):
     return dispatch_workspace.load_codex_dispatches(path) if stamp else []
 
 
-def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
+def agy_quota_state(*, force=False, want=False):
+    """Read or schedule the process-local agy quota snapshot."""
+    return agy_cli.quota(force=force, want=want)
+
+
+def conversation_fingerprint(conversation, session_id="", dispatch_id="", *, force_scan=False, agy_quota=None):
     # Keep global discovery for old records without a known native session.
     routing.reap_interrupted(conversation)
     legacy = legacy_dispatch.conversation_launches(conversation)
     if any(not item.session for item in legacy):
-        return compute_fingerprint(session_id, dispatch_id)
+        return compute_fingerprint(session_id, dispatch_id, agy_quota=agy_quota)
     with routing.connection() as db:
         version = db.execute("PRAGMA user_version").fetchone()[0] if db is not None else 0
         if db is not None and version < 9:
-            return compute_fingerprint(session_id, dispatch_id)
+            return compute_fingerprint(session_id, dispatch_id, agy_quota=agy_quota)
         compact = "json_extract(context_action,'$.state')" if version >= 16 else "NULL"
         rows = db.execute(f"""SELECT id,executor,status,updated,attempt_id,cancel_requested,interaction_revision,
             native_rollout_path,coalesce(native_session_id,json_extract(trace,'$.session_id'),resume),native_turn_id,
@@ -1736,12 +2191,15 @@ def conversation_fingerprint(conversation, session_id="", dispatch_id=""):
         *(native_paths[row[0]] for row in ordered),
         *(pathlib.Path(th["rollout_path"]) for th in threads if th["rollout_path"]),
     ])
-    return (int(time.time() // 60), [tuple(row) for row in rows], launches,
-            [(str(path), run_models.signature(path)) for path in sorted(paths)],
-            latest_codex_quota(islice(quota_paths, _QUOTA_HOT_PATH_LIMIT)))
+    result = (int(time.time() // 60), [tuple(row) for row in rows], launches,
+              [(str(path), run_models.signature(path)) for path in sorted(paths)],
+              _quota_fingerprint(latest_codex_quota(islice(quota_paths, _QUOTA_HOT_PATH_LIMIT), force_scan=force_scan)))
+    if agy_quota is not None:
+        result += (agy_cli.quota_fingerprint(agy_quota),)
+    return result
 
 
-def compute_fingerprint(include_session_id="", include_dispatch_id=""):
+def compute_fingerprint(include_session_id="", include_dispatch_id="", *, force_scan=False, agy_quota=None):
     # Quiet native sessions can cross the inactivity threshold without another file write.
     parts = [str(routing.fingerprint()), str(int(time.time() // 60))]
     quota_paths = {}
@@ -1799,7 +2257,9 @@ def compute_fingerprint(include_session_id="", include_dispatch_id=""):
                 parts.append(f"{fp.name}:{st.st_mtime_ns}:{st.st_size}")
             except OSError:
                 pass
-    parts.append(json.dumps(latest_codex_quota(quota_paths), sort_keys=True))
+    parts.append(json.dumps(_quota_fingerprint(latest_codex_quota(quota_paths, force_scan=force_scan)), sort_keys=True))
+    if agy_quota is not None:
+        parts.append(json.dumps(agy_cli.quota_fingerprint(agy_quota), sort_keys=True))
     return "|".join(parts)
 
 
@@ -1876,7 +2336,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         port = self.server.server_address[1]
         hosts = self.headers.get_all("Host", [])
         if len(hosts) != 1 or hosts[0].lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
-            self.send_error(403)
+            self.update_json({"error": "Invalid Monitor Host header", "code": "forbidden"}, 403)
+            self.drain_rejected_request()
             return False
         return True
 
@@ -1906,26 +2367,32 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    def drain_rejected_request(self):
+        try:
+            self.finish_rejected_upload(int(self.headers.get("Content-Length", "0")))
+        except ValueError:
+            pass
+
     def do_POST(self):
         action = {"/api/language": "language", "/api/conversation/delete": "delete", "/api/dispatch/stop": "stop",
+                  "/api/projects": "projects",
+                  "/api/dispatch/confirm": "confirm", "/api/dispatch/settings": "settings",
                   "/api/dispatch/continue": "continue", "/api/dispatch/steer": "steer",
                   "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
                   "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update"}.get(self.path)
         reply_action = action in ("continue", "question_reply", "steer")
+        dispatch_action = action in ("confirm", "settings")
         if not action:
             self.send_error(404)
             return
         if (self.headers.get("Origin") != "http://" + self.headers["Host"]
                 or self.headers.get("X-Monitor-Action") != action
                 or self.headers.get_content_type() != "application/json"):
-            if reply_action:
+            if reply_action or dispatch_action:
                 self.update_json({"error": localize("请求来源、动作或内容类型无效"), "code": "forbidden", "conflicts": []}, 403)
             else:
                 self.send_error(403)
-            try:
-                self.finish_rejected_upload(int(self.headers.get("Content-Length", "0")))
-            except ValueError:
-                pass
+            self.drain_rejected_request()
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
@@ -1933,18 +2400,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.update_json({"error": localize("回复请求超过 256 KiB"), "code": "request_too_large", "conflicts": []}, 413)
                 self.finish_rejected_upload(size)
                 return
-            if size <= 0 or (not reply_action and size > 1024):
+            if dispatch_action and size > (12 * 1024 * 1024 if action == "confirm" else 16 * 1024):
+                self.update_json({"error": localize("请求大小无效"), "code": "request_too_large"}, 413)
+                self.finish_rejected_upload(size)
+                return
+            if size <= 0 or (not reply_action and not dispatch_action and size > 1024):
                 raise ValueError(localize("请求大小无效"))
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise ValueError(localize("无效的请求"))
             if action == "language":
                 result = save_language(data.get("language"))
+            elif action == "confirm":
+                result = {"receipt": monitor_actions.confirm_request(data)}
+            elif action == "settings":
+                context = monitor_actions.settings_request(data)
+                state = build_state(25)
+                conversation = context.get("conversation_id", "")
+                if conversation:
+                    add_conversation_tasks(state, conversation, 25)
+                state.update(context, capabilities=monitor_actions.CAPABILITIES, language=preferred_language(),
+                             agy_quota=agy_quota_state(), changed=True)
+                result = {"ok": True, "state": _fit_state(state, MAX_PAYLOAD_BYTES)}
             elif action == "compact":
                 result = manual_compaction.request(data.get("conversation_id"), data.get("dispatch_id"),
                     data.get("session_id"), data.get("turn_id"), data.get("action"))
             elif action == "question_reply":
-                receipt = routing.submit_question_reply(data.get("conversation_id"), data.get("dispatch_id"),
+                receipt = monitor_actions.invoke("question_reply", data.get("conversation_id"), data.get("dispatch_id"),
                     data.get("question_id"), data.get("reply_id"), data.get("answers"), attempt_id=data.get("attempt_id", ""),
                     expected_question_revision=data.get("expected_question_revision"), origin="panel")
                 result = {"reply_receipt": receipt, "requested": True}
@@ -1954,10 +2436,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     owner = db.execute("SELECT conversation FROM jobs WHERE id=?", (parent,)).fetchone() if db else None
                 if not owner or data.get("conversation_id", owner[0]) != owner[0]:
                     raise ValueError(localize("当前对话找不到该父派单"))
-                receipt = routing.continue_dispatch(owner[0], parent, data.get("dispatch_id"), data.get("reply"),
+                agy_extra = {"agy_model": data.get("agy_model")} if "agy_model" in data else {}
+                receipt = monitor_actions.invoke("continue", owner[0], parent, data.get("dispatch_id"), data.get("reply"),
                     expected_parent_revision=data.get("expected_parent_revision", ""), origin="panel",
                     effort=data.get("effort"), codex_speed=data.get("codex_speed"), codex_model=data.get("codex_model"),
-                    dsh_model=data.get("dsh_model"), dsh_allow_subagents=data.get("dsh_allow_subagents"))
+                    dsh_model=data.get("dsh_model"), dsh_allow_subagents=data.get("dsh_allow_subagents"), **agy_extra)
                 result = {"dispatch_receipt": receipt, "requested": True}
             elif action == "steer":
                 target = routing.identity(data.get("dispatch_id"))
@@ -1965,15 +2448,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     owner = db.execute("SELECT conversation FROM jobs WHERE id=?", (target,)).fetchone() if db else None
                 if not owner or data.get("conversation_id", owner[0]) != owner[0]:
                     raise ValueError(localize("当前对话找不到这笔派单，请核对派单编号。"))
-                receipt = routing.submit_steer(owner[0], target, data.get("steer_id") or uuid.uuid4().hex,
+                receipt = monitor_actions.invoke("steer", owner[0], target, data.get("steer_id") or uuid.uuid4().hex,
                     data.get("message"), delivery_mode=data.get("delivery_mode", "steer"),
                     fallback=data.get("fallback", "continue"), origin="panel")
                 result = {"steer_receipt": receipt, "requested": True}
             elif action == "stop":
                 result = stop_dispatch(data.get("dispatch_id"), data.get("run_token"), "")
             elif action == "delete":
-                result = conversation_delete.result(session_id=data.get("session_id"), dispatch_id=data.get("dispatch_id"),
-                                                    all_history=True, confirmation=data.get("confirmation", ""))
+                # The panel endpoint only exposes Monitor-record deletion. Native
+                # executor deletion stays on the explicit Antigravity MCP tool.
+                if data.get("mode", "monitor_only") != "monitor_only":
+                    result = {"error": localize("此入口仅支持删除 Monitor 记录"), "code": "forbidden"}
+                else:
+                    result = conversation_delete.monitor_only_result(
+                        session_id=data.get("session_id"), dispatch_id=data.get("dispatch_id"),
+                        conversation_id=data.get("conversation_id", ""), confirmation=data.get("confirmation", ""),
+                        mode="monitor_only", all_history=bool(data.get("all_history")))
+            elif action == "projects":
+                result = project_action(data)
             elif self.path == "/api/update/cli":
                 result = updates.update_result(cli_updates.manage, data.get("action"), data.get("version", ""))
             elif self.path.endswith("/install"):
@@ -1982,25 +2474,67 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 result = updates.update_result(updates.monitor.acknowledge, data.get("from_version"), data.get("to_version"))
         except (OSError, ValueError, sqlite3.Error) as exc:
             result = {"error": str(exc)}
-            if reply_action:
+            if reply_action or dispatch_action:
                 result.update(code=getattr(exc, "code", action + "_failed"), conflicts=getattr(exc, "conflicts", []))
-        self.update_json(result)
+        self.update_json(result, 403 if result.get("code") == "forbidden" else None)
 
     def do_GET(self):
         url = urlsplit(self.path)
+        if url.path == "/api/health":
+            self.update_json({
+                "ready": True, "service": monitor_runtime.SERVICE, "service_id": monitor_runtime.service_id(),
+                "protocol": monitor_runtime.PROTOCOL, "build": _HEALTH_BUILD,
+                "data_root": str(CODEX_HOME),
+                "port": self.server.server_address[1], "pid": os.getpid(),
+            })
+            return
         if url.path == "/api/update":
             query = parse_qs(url.query)
             self.update_json(updates.update_result(cli_updates.check, query.get('manual') == ['1'],
                                                    query.get('target', ['both'])[0]))
+            return
+        if url.path == "/api/projects":
+            try:
+                self.update_json(project_snapshot())
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                self.update_json({"error": str(exc)})
+            return
+        if url.path == "/api/models":
+            query = parse_qs(url.query)
+            executor = query.get("executor", [""])[0]
+            conversation = query.get("conversation_id", [""])[0]
+            cwd = query.get("cwd", [""])[0]
+            try:
+                catalog = asyncio.run(monitor_actions.models(executor, conversation, cwd))
+                if executor == "claude":
+                    self.update_json(catalog)
+                    return
+                configured = monitor_actions.configured_model(executor, conversation)
+                if "unlistedConfiguredModel" in catalog:
+                    configured["unlistedConfiguredModel"] = catalog["unlistedConfiguredModel"]
+                if executor == "agy":
+                    self.update_json({"models": catalog["models"], "configured": configured,
+                                      "catalog_status": catalog.get("catalog_status", "unavailable"),
+                                      "reason_code": catalog.get("reason_code")})
+                    return
+                self.update_json({"models": catalog["models"], "configured": configured})
+            except (ValueError, OSError, sqlite3.Error, asyncio.TimeoutError, subprocess.TimeoutExpired) as exc:
+                self.update_json({"error": str(exc) or localize("模型目录暂不可用")})
             return
         if url.path in ("/api/state", "/api/history", "/api/text"):
             opts = parse_qs(url.query, keep_blank_values=True)
             get = lambda key: opts.get(key, [""])[0]
             query = get("query")[:240]
             sid, did = get("session_id")[:128], get("dispatch_id")[:128]
+            try:
+                history_scope, selected = history_scope_request(opts)
+            except ValueError as exc:
+                self.update_json({"error": str(exc), "code": "history_scope_invalid"})
+                return
             if url.path == "/api/text":
                 try:
-                    data = turn_text_page(build_state(1, sid, did), sid, get("turn_id"), did, get("field"),
+                    scoped = build_state(1, sid, did, conversation=selected or "") if history_scope == "current" else build_state(1, sid, did)
+                    data = turn_text_page(scoped, sid, get("turn_id"), did, get("field"),
                                           get("revision"), int(get("start")), MAX_PAYLOAD_BYTES)
                 except ValueError:
                     self.send_error(400)
@@ -2008,38 +2542,58 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif url.path == "/api/history":
                 try:
                     before = int(get("before"))
-                    data = event_page(build_state(1, sid, did), sid, get("turn_id"), before, MAX_PAYLOAD_BYTES)
+                    scoped = build_state(1, sid, did, conversation=selected or "") if history_scope == "current" else build_state(1, sid, did)
+                    data = event_page(scoped, sid, get("turn_id"), before, MAX_PAYLOAD_BYTES)
                 except ValueError:
                     self.send_error(400)
                     return
             else:
                 # An explicit empty ID selects standalone Codex history.
-                selected = opts.get("conversation_id", [None])[0]
                 language = preferred_language()
                 preview = get("preview") == "1"
-                fp = hashlib.sha256(json.dumps([language, query, sid, did, selected, preview, compute_fingerprint(sid, did)]).encode()).hexdigest()
-                if fp == get("last_fingerprint"):
-                    data = {"language": language, "changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms()}
+                force_scan = get("quota") == "force"
+                agy_quota_mode = get("agy_quota")
+                agy_snapshot = agy_quota_state(force=agy_quota_mode == "force",
+                                               want=agy_quota_mode == "want")
+                files = compute_fingerprint(sid, did, force_scan=force_scan, agy_quota=agy_snapshot)
+                fp = hashlib.sha256(json.dumps(
+                    [language, query, sid, did, selected, preview, history_scope, files]).encode()).hexdigest()
+                if not force_scan and fp == get("last_fingerprint"):
+                    data = {"language": language, "changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms(),
+                            "history_scope": history_scope, "supports_history_scope": True,
+                            "conversation_id": selected or "",
+                            "capabilities": monitor_actions.CAPABILITIES}
                 else:
-                    data = build_state(25, sid, did, query=query, preview_history=preview)
-                    if selected is None:
-                        initial = build_state(25) if query.strip() else data
-                        selected = next((row["conversation_id"] for row in initial["sessions"] if row.get("conversation_id")), "")
-                    if selected:
-                        try:
-                            routing.identity(selected)
-                        except ValueError:
-                            self.send_error(400)
-                            return
+                    if history_scope == "current":
+                        # The conversation filter runs before the query and the
+                        # result window, so current scope never shows other chats.
+                        data = build_state(25, sid, did, conversation=selected, query=query, preview_history=preview)
                         add_conversation_tasks(data, selected, 25, sid, did, preview_history=preview)
-                    data.update(language=language, changed=True, fingerprint=fp, history_query=query, conversation_id=selected)
+                    else:
+                        data = build_state(25, sid, did, query=query, preview_history=preview)
+                        if selected is None:
+                            initial = build_state(25) if query.strip() else data
+                            selected = next((row["conversation_id"] for row in initial["sessions"] if row.get("conversation_id")), "")
+                        if selected:
+                            try:
+                                routing.identity(selected)
+                            except ValueError:
+                                self.send_error(400)
+                                return
+                            add_conversation_tasks(data, selected, 25, sid, did, preview_history=preview)
+                    data.update(language=language, changed=True, fingerprint=fp, history_query=query,
+                                conversation_id=selected or "", history_scope=history_scope,
+                                supports_history_scope=True, capabilities=monitor_actions.CAPABILITIES,
+                                agy_quota=agy_snapshot)
+                    if monitor_context.resolve()["host"] == "dsh":
+                        data.update(monitor_actions.panel_context(selected or ""))
                     data["supports_history_previews"] = True
                     if preview and not did:
                         history_previews(data, sid)
                     data = _fit_state(data, MAX_PAYLOAD_BYTES, sid, did)
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             content_type = "application/json; charset=utf-8"
-        elif self.path == "/":
+        elif url.path in ("/", "/dsh"):
             body = (pathlib.Path(__file__).parent / "ui" / "app.html").read_bytes()
             content_type = "text/html; charset=utf-8"
         else:
@@ -2053,6 +2607,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--port", type=int)
     args = parser.parse_args()
-    ThreadingHTTPServer(("127.0.0.1", args.port), DashboardHandler).serve_forever()
+    port = monitor_runtime.load_runtime()["port"] if args.port is None else args.port
+    with ThreadingHTTPServer(("127.0.0.1", port), DashboardHandler) as server:
+        if monitor_context.resolve()["data_mode"] != "shared":
+            routing.migrate_existing_database()
+        monitor_runtime.service_id()
+        if os.environ.get(monitor_runtime.STARTUP_STDERR_ENV) == "1":
+            # Release the inherited startup log before serving long-lived requests.
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), 2)
+        server.serve_forever()

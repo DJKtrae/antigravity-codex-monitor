@@ -1,0 +1,18 @@
+{
+  "name": "dsh-codex-monitor",
+  "version": "0.1.0",
+  "description": "Browse local Codex sessions and dispatch tasks from DeepSeek Harness",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": ["index.js", "client.js", "cordis.patch.yml", "monitor", "README.md", "LICENSE"],
+  "engines": { "dsh": ">=0.3.0-rc.1 <0.4.0-0" },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web" }
+  }
+}
