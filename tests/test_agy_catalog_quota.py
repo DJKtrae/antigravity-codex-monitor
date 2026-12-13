@@ -467,7 +467,10 @@ class ApiShapeTests(unittest.TestCase):
                 patch.object(dashboard, "add_conversation_tasks"), \
                 patch.object(dashboard, "preferred_language", return_value="en"), \
                 patch.object(dashboard, "_fit_state", side_effect=lambda data, *args: data), \
-                patch.object(dashboard.monitor_context, "resolve", return_value={"host": "mcp"}):
+                patch.object(dashboard.monitor_context, "resolve",
+                             return_value=dashboard.monitor_context.scope_for_ledger(routing.database())), \
+                patch.object(dashboard, "panel_capabilities",
+                             return_value=dict(monitor_actions.CAPABILITIES)):
             data = self.request("/api/state?conversation_id=&agy_quota=want")
         self.assertEqual(data["agy_quota"], snapshot)
         self.assertEqual(data["capabilities"], monitor_actions.CAPABILITIES)
@@ -510,7 +513,7 @@ class PersistenceTests(unittest.TestCase):
         finally:
             raw.close()
         with routing.connection(True) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 20)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], routing.SCHEMA_VERSION)
             self.assertIn("model", {row["name"] for row in db.execute("PRAGMA table_info(agy_settings)")})
             for table, column in (("jobs", "requested_agy_model"), ("jobs", "launch_agy_model"),
                                   ("dispatch_inputs", "agy_model")):

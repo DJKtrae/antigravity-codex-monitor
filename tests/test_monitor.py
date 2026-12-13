@@ -42,6 +42,7 @@ class MonitorTests(unittest.TestCase):
         home.start()
         self.addCleanup(home.stop)
         self.env = patch.dict(os.environ, {'CODEX_HOME': str(self.path),
+                                           'ANTIGRAVITY_MONITOR_RUNTIME_DIR': str(self.path / 'runtime'),
                                            'ANTIGRAVITY_MONITOR_HOST': 'antigravity'})
         self.env.start()
         # Dashboard unit tests own short-lived project trees. Native CLI reads are

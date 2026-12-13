@@ -200,6 +200,25 @@ def publish(path, entry, *, first=False):
                     "SELECT 1 FROM deleting_sessions WHERE executor='codex' AND native=?", (entry["session_id"],)
                 ).fetchone():
                     raise ValueError(localize("正在删除这段原生会话，请等待删除完成"))
+        if entry.get("session_id"):
+            # A deletion or compaction reserved by another ledger must block a
+            # launcher that would attach the same native session.  A same-ledger
+            # handoff successor legitimately shares the ID, so only those two
+            # exclusive operations participate here.
+            import resource_arbitration as arbitration
+            import routing
+            key = routing.session_resource_key("codex", entry["session_id"])
+            ledger_id = monitor_context.ledger_identity(database)
+            owner = (ledger_id, str(entry["dispatch_id"]), str(entry.get("attempt_id") or ""))
+            for row in arbitration.active_reservations():
+                if row["resource_kind"] not in ("native-delete", "compact"):
+                    continue
+                if row["resource_key"] != key:
+                    continue
+                if (str(row["owner_ledger_id"]), str(row["dispatch_id"]),
+                        str(row.get("attempt_id") or "")) == owner:
+                    continue
+                raise ValueError(localize("这段原生会话正被其他账本的删除或压缩占用，请等待完成"))
         rows = read(path)
         rows = [r for r in rows if isinstance(r, dict)]
         previous = next((r for r in rows if r.get("dispatch_id") == entry["dispatch_id"]), None)

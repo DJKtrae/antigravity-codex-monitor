@@ -570,7 +570,10 @@ class DispatchTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.cwd = str(Path(folder.name).resolve())
         self.enter_context(patch.object(Path, "home", return_value=Path(self.cwd)))
-        self.enter_context(patch.dict(os.environ, CODEX_HOME=self.cwd, ANTIGRAVITY_MONITOR_CODEX_TRANSPORT="exec"))
+        self.enter_context(patch.dict(os.environ, CODEX_HOME=self.cwd,
+                                      ANTIGRAVITY_MONITOR_RUNTIME_DIR=str(Path(self.cwd) / "runtime"),
+                                      ANTIGRAVITY_MONITOR_DATA_MODE="shared",
+                                      ANTIGRAVITY_MONITOR_CODEX_TRANSPORT="exec"))
         self.enter_context(patch.object(routing, "executable", side_effect=lambda ex: ex))
         self.enter_context(patch.object(routing, "discover_executable", return_value=None))
         # Planning probes Git before spawning a worker. Only mock the launchers.

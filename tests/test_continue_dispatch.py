@@ -31,7 +31,9 @@ class ContinueTests(unittest.TestCase):
         self.cwd = self.root / "workspace"
         self.cwd.mkdir()
         for mock in (patch.dict(os.environ, CODEX_HOME=str(self.root), DSH_HOME=str(self.root),
-                                ANTIGRAVITY_MONITOR_HOST="antigravity"),
+                                ANTIGRAVITY_MONITOR_HOST="antigravity",
+                                ANTIGRAVITY_MONITOR_RUNTIME_DIR=str(self.root / "runtime"),
+                                ANTIGRAVITY_MONITOR_DATA_MODE="shared"),
                      patch.object(Path, "home", return_value=self.root),
                      patch.multiple(dashboard_server, CODEX_HOME=self.root, STATE_DB=self.root/"state.sqlite",
                                     SESSIONS_DIR=self.root/"sessions", DISPATCH_LOG=self.root/"codex-worker-dispatches.json")):

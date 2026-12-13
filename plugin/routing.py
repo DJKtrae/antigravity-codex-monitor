@@ -24,13 +24,14 @@ from interaction_io import answer_items
 import codex_context
 import legacy_dispatch
 import monitor_context
+import resource_arbitration as arbitration
 import run_models
 
 ROOT = pathlib.Path(__file__).resolve().parent
 EXECUTORS = ("codex", "dsh", "claude", "agy")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 CODEX_SPEEDS = ("inherit", "fast", "standard")
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _UNSET = object()
 
@@ -143,6 +144,27 @@ def dispatch_sandbox_state():
 
 
 _worker_db = ContextVar("monitor_worker_db", default=None)
+_pending_reservations = ContextVar("monitor_pending_reservations", default=None)
+
+
+def defer_reservation(reservation_id, attempt_id):
+    """Promote this reservation to ``committed`` after the ledger commits."""
+    pending = _pending_reservations.get()
+    if pending is not None:
+        pending.append((reservation_id, attempt_id))
+
+
+def _release_pending(pending):
+    released = set()
+    for reservation_id, attempt_id in pending:
+        key = (reservation_id, attempt_id)
+        if key in released:
+            continue
+        released.add(key)
+        try:
+            arbitration.release(reservation_id, attempt_id=attempt_id)
+        except (OSError, sqlite3.Error, ValueError):
+            pass
 
 
 @contextmanager
@@ -222,14 +244,34 @@ def connection(write=False):
             if not reuse and not db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():
                 yield None
                 return
-        yield db
-        ports = ()
-        if write and db.total_changes:
-            import event_followup
-            ports = event_followup.pending_ports(db)
-        db.commit()
-        if ports:
-            event_followup.signal(ports)
+        pending_token = _pending_reservations.set([])
+        try:
+            yield db
+            ports = ()
+            if write and db.total_changes:
+                import event_followup
+                ports = event_followup.pending_ports(db)
+            db.commit()
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            if write:
+                _release_pending(_pending_reservations.get() or ())
+            raise
+        else:
+            if write:
+                # Two database write transactions are never nested: the shared
+                # rows were reserved with short autocommit writes above, and are
+                # promoted only after this ledger transaction has committed.
+                for reservation_id, attempt_id in _pending_reservations.get() or ():
+                    try:
+                        arbitration.mark_committed(reservation_id, attempt_id=attempt_id)
+                    except (OSError, sqlite3.Error, ValueError):
+                        pass
+            if ports:
+                event_followup.signal(ports)
+        finally:
+            _pending_reservations.reset(pending_token)
     finally:
         if reuse:
             if db.in_transaction:
@@ -427,6 +469,13 @@ def _ensure_schema(db):
                 "agy_model" not in {row["name"] for row in db.execute("PRAGMA table_info(dispatch_inputs)")}:
             db.execute("ALTER TABLE dispatch_inputs ADD COLUMN agy_model TEXT")
         db.execute("PRAGMA user_version=20")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 21:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+        if "reservation_id" not in columns:
+            # The shared reservation id is additive. Older builds ignore it and
+            # keep their local resource_leases table.
+            db.execute("ALTER TABLE jobs ADD COLUMN reservation_id TEXT")
+        db.execute("PRAGMA user_version=21")
     db.execute("CREATE INDEX IF NOT EXISTS job_scope ON jobs(conversation,status,created)")
 
 
@@ -616,8 +665,84 @@ class ResourceConflictError(ValueError):
         super().__init__(localize("资源冲突：{0}。请等待旧单结束，或先在面板中止旧单后重试。", details))
 
 
+def native_home(executor):
+    """The physical store that owns a native session ID for this scope."""
+    scope = monitor_context.bound_scope()
+    if executor == "codex":
+        return scope.codex_home if scope is not None else _configured_codex_home()
+    if executor == "dsh":
+        if scope is not None:
+            return scope.dsh_home
+        from codex_paths import dsh_home
+        return dsh_home()
+    if executor == "claude":
+        configured = os.environ.get("CLAUDE_CONFIG_DIR")
+        return pathlib.Path(configured).expanduser() if configured else pathlib.Path.home() / ".claude"
+    if executor == "agy":
+        from codex_paths import _data_home
+        return _data_home("ANTIGRAVITY_HOME", "~/.gemini")
+    return pathlib.Path.home()
+
+
+def session_resource_key(executor, session):
+    """A native key that includes the actual storage home, so equal IDs in
+    different homes stay independent while the same home always arbitrates."""
+    home = os.path.normcase(str(pathlib.Path(native_home(executor)).resolve()))
+    return f"session:{executor}:{home}:{session}"
+
+
+def _ledger_identity():
+    scope = monitor_context.scope_for_ledger(database())
+    return scope.ledger_id, scope.ledger_path
+
+
+def _job_reservation_id(job):
+    if isinstance(job, dict):
+        return job.get("reservation_id") or ""
+    try:
+        return job["reservation_id"] or ""
+    except (KeyError, IndexError):
+        return ""
+
+
+def _remember_reservation(db, job, reservation_id):
+    if _job_reservation_id(job) == reservation_id:
+        return
+    db.execute("UPDATE jobs SET reservation_id=? WHERE id=? AND coalesce(reservation_id,'')=''",
+               (reservation_id, job["id"]))
+    if isinstance(job, dict):
+        job["reservation_id"] = reservation_id
+
+
+def _shared_workspace_rows():
+    rows = []
+    for row in arbitration.active_workspaces():
+        rows.append({
+            "resource_key": row["resource_key"],
+            "dispatch_id": row["dispatch_id"],
+            "attempt_id": row.get("attempt_id"),
+            "conversation_id": row.get("conversation_id") or "",
+            "executor": row.get("executor"),
+            "kind": "workspace",
+            "access_mode": row["mode"],
+            "path": row.get("resource_path") or row["resource_key"].partition(":")[2],
+            "acquisition": row.get("acquired_ms", 0),
+            "reservation_id": row["reservation_id"],
+            "owner_ledger_id": row.get("owner_ledger_id"),
+        })
+    return rows
+
+
+def shared_workspace_paths():
+    """Workspace paths visible to every ledger, for read-only planning."""
+    return [row["path"] for row in _shared_workspace_rows()]
+
+
 def release_resources(db, dispatch_id, attempt_id):
     db.execute("DELETE FROM resource_leases WHERE dispatch_id=? AND attempt_id IS ?", (dispatch_id, attempt_id))
+    # Compaction survives the terminal job row: a queued compaction starts after
+    # this release. Only workspace/session attaches end with the attempt.
+    arbitration.release_dispatch_kinds(dispatch_id, ("workspace", "session"), attempt_id=attempt_id)
 
 
 def clean_leases(db):
@@ -640,7 +765,30 @@ def active_leases(db, kind, job_id, handing_off=""):
         ORDER BY l.acquired,l.dispatch_id""", (kind, job_id, handing_off))
 
 
-def claim_session(db, job, session, handing_off=""):
+def _reserve_native(db, job, kinds, session, *, phase="reserved"):
+    reservation_id = _job_reservation_id(job)
+    ledger_id, ledger_path = _ledger_identity()
+    resources = [{
+        "resource_kind": kind,
+        "resource_key": session_resource_key(job["executor"], session),
+        "mode": "exclusive",
+        "executor": job["executor"],
+        "conversation_id": job["conversation"],
+        "resource_path": session,
+    } for kind in kinds]
+    try:
+        reservation_id = arbitration.reserve(
+            resources, reservation_id=reservation_id or None, dispatch_id=job["id"],
+            attempt_id=job["attempt_id"], ledger_id=ledger_id, ledger_path=ledger_path,
+            phase=phase, worker_pid=os.getpid())
+    except arbitration.ReservationConflict as exc:
+        raise ResourceConflictError(exc.conflicts)
+    _remember_reservation(db, job, reservation_id)
+    defer_reservation(reservation_id, job["attempt_id"])
+    return reservation_id
+
+
+def claim_session(db, job, session, handing_off="", *, shared=True):
     if db.execute("SELECT 1 FROM deleting_sessions WHERE executor=? AND native=?", (job["executor"], session)).fetchone():
         raise ValueError(localize("正在删除这段原生会话，请等待删除完成"))
     if job["executor"] == "codex":
@@ -649,6 +797,8 @@ def claim_session(db, job, session, handing_off=""):
     conflicts = [dict(row) for row in active_leases(db, "session", job["id"], handing_off) if row["resource_key"] == key]
     if conflicts:
         raise ResourceConflictError(conflicts)
+    if shared:
+        _reserve_native(db, job, ("session",), session)
     insert_lease(db, job, key, "session", "exclusive", session)
 
 
@@ -682,14 +832,47 @@ def recover_legacy_leases(db, job_id):
             WHERE status='running' AND id!=? AND {field}!='' AND executor IS NOT NULL""", (now_ms(), job_id))
 
 
+def _handoff_reservation_ids(db, job, handing_off):
+    """Trust a handoff only when the parent row still owns its recorded attempt.
+
+    A dispatch ID alone never excludes a reservation: the parent attempt and the
+    shared row's owner/attempt must both match the registered ledger row.
+    """
+    if not handing_off:
+        return ()
+    row = db.execute("""SELECT attempt_id,reservation_id,status FROM jobs
+        WHERE id=? AND conversation=?""", (handing_off, job["conversation"])).fetchone()
+    if (not row or row["status"] != "running" or not row["attempt_id"]
+            or not row["reservation_id"]):
+        return ()
+    ledger_id, _ = _ledger_identity()
+    rows = arbitration.reservation(row["reservation_id"])
+    if rows and all((entry.get("attempt_id") or "") == row["attempt_id"]
+                    and entry.get("owner_ledger_id") == ledger_id for entry in rows):
+        return (row["reservation_id"],)
+    return ()
+
+
 def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=False):
-    """Called under the job ledger's BEGIN IMMEDIATE, before any workspace mutation."""
+    """Called under the job ledger's BEGIN IMMEDIATE, before any workspace mutation.
+
+    The workspace/session rows are mirrored into the user-level reservation
+    database so another ledger (a second profile or host) sees the same conflict.
+    """
     import dispatch_workspace as workspace
     clean_leases(db)
     recover_legacy_leases(db, job["id"])
+    ledger_id, ledger_path = _ledger_identity()
+    handoff_ids = _handoff_reservation_ids(db, job, handing_off)
     if job["resume"]:
-        claim_session(db, job, job["resume"], handing_off)
-    leases = list(active_leases(db, "workspace", job["id"], handing_off))
+        # Reserve the native key together with the workspace below.
+        claim_session(db, job, job["resume"], handing_off, shared=False)
+    local = [dict(row) for row in active_leases(db, "workspace", job["id"], handing_off)]
+    shared = [row for row in _shared_workspace_rows()
+              if row["reservation_id"] not in handoff_ids
+              and not (row.get("owner_ledger_id") == ledger_id and row["dispatch_id"] == job["id"]
+                       and (row.get("attempt_id") or "") == (job["attempt_id"] or ""))]
+    leases = local + shared
     access = workspace_access(job)
     busy = [row["path"] for row in leases if access == "exclusive" or row["access_mode"] == "exclusive"]
     if plan is None:
@@ -712,6 +895,33 @@ def claim_job_resources(db, job, plan=None, *, handing_off="", parallel_write=Fa
     db.execute("""DELETE FROM resource_leases WHERE dispatch_id=? AND attempt_id IS ?
         AND kind='workspace' AND resource_key!=?""", (job["id"], job["attempt_id"], key))
     insert_lease(db, job, key, "workspace", access, path)
+    reservation_id = _job_reservation_id(job)
+    resources = [{
+        "resource_kind": "workspace",
+        "resource_key": key,
+        "mode": access,
+        "executor": job["executor"],
+        "conversation_id": job["conversation"],
+        "resource_path": str(path),
+    }]
+    if job["resume"]:
+        resources.append({
+            "resource_kind": "session",
+            "resource_key": session_resource_key(job["executor"], job["resume"]),
+            "mode": "exclusive",
+            "executor": job["executor"],
+            "conversation_id": job["conversation"],
+            "resource_path": job["resume"],
+        })
+    try:
+        reservation_id = arbitration.reserve(
+            resources, reservation_id=reservation_id or None, dispatch_id=job["id"],
+            attempt_id=job["attempt_id"], ledger_id=ledger_id, ledger_path=ledger_path,
+            worker_pid=os.getpid(), ignore_reservation_ids=handoff_ids)
+    except arbitration.ReservationConflict as exc:
+        raise ResourceConflictError(exc.conflicts)
+    _remember_reservation(db, job, reservation_id)
+    defer_reservation(reservation_id, job["attempt_id"])
     return plan
 
 
@@ -921,6 +1131,9 @@ def start_job(db, job_id, executor, *, retry=False, handing_off="", effort_overr
                        (job_id, job["effort"]))
             db.execute("UPDATE jobs SET effort=? WHERE id=?", (launch_effort, job_id))
     if retry:
+        # A restarted attempt owns a new reservation group; nothing from the
+        # failed attempt may keep blocking another ledger.
+        arbitration.release_dispatch(job_id)
         if job["executor"] == "codex" and job["native_session_id"]:
             codex_context.require_idle(db, job["native_session_id"], now_ms())
         db.execute("DELETE FROM job_events WHERE job_id=?", (job_id,))
@@ -2180,9 +2393,123 @@ def context_with_cli(conversation):
             "pending_choice": dict(pending) if pending else None, "executors": executors}, cli
 
 
+def _ledger_job_state(path, dispatch_id):
+    """Read one job from an arbitrary registered ledger without opening it for write."""
+    try:
+        target = pathlib.Path(path)
+        if not target.is_file():
+            return None, "ledger_missing"
+        with closing(sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True, timeout=12)) as db:
+            db.row_factory = sqlite3.Row
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():
+                return None, "ledger_uninitialized"
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}
+            reservation = "reservation_id" if "reservation_id" in columns else "NULL AS reservation_id"
+            row = db.execute(f"""SELECT status,attempt_id,trace,{reservation} FROM jobs WHERE id=?""",
+                             (dispatch_id,)).fetchone()
+            return (dict(row) if row else None), ("" if row else "job_missing")
+    except (OSError, sqlite3.Error):
+        return None, "ledger_unreadable"
+
+
+def _operation_owner_alive(row, now):
+    pid = row.get("worker_pid")
+    if pid:
+        return worker_alive(pid, row.get("worker_identity"))
+    if row["resource_kind"] == "compact":
+        # A compaction child without a recorded PID falls back to its bounded TTL.
+        from codex_context import ACTION_TTL_MS
+        return now - int(row.get("acquired_ms") or 0) <= ACTION_TTL_MS
+    # A native delete cannot prove its owner is gone: keep it for diagnostics.
+    return None
+
+
+RESERVED_GRACE_MS = 15_000
+
+
+def recover_shared_reservations():
+    """Reconcile shared reservations with their registered ledger and processes.
+
+    Returns ``{"released": [...], "kept": [...]}``.  Anything that cannot be
+    proven dead (missing ledger, missing worker identity, unreadable ledger) is
+    kept and reported instead of allowing a second writer to race it.  A very
+    recent ``reserved`` row also gets a grace period: its launcher may still be
+    inside the ledger transaction that has not become visible to readers yet.
+    """
+    if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+        return {"released": [], "kept": []}
+    now = now_ms()
+    released, kept = [], []
+    try:
+        groups = arbitration.groups()
+    except (OSError, sqlite3.Error, ValueError):
+        return {"released": [], "kept": []}
+    for reservation_id, rows in groups.items():
+        first = rows[0]
+        kinds = {row["resource_kind"] for row in rows}
+        reason = ""
+        release = False
+        if kinds & {"compact", "native-delete"}:
+            owner = next((row for row in rows if row["resource_kind"] in ("compact", "native-delete")), first)
+            alive = _operation_owner_alive(owner, now)
+            if alive is False:
+                release, reason = True, "owner_exited"
+            elif alive is None:
+                reason = "owner_unknown"
+        else:
+            job, failure = _ledger_job_state(first["owner_ledger_path"], first["dispatch_id"])
+            age = now - int(first.get("acquired_ms") or 0)
+            in_flight = first.get("phase") == "reserved" and age < RESERVED_GRACE_MS
+            if failure and failure != "job_missing":
+                # A ledger that cannot be read cannot prove the owner is gone.
+                reason = failure
+            elif not job:
+                if in_flight:
+                    reason = "reserved_in_flight"
+                else:
+                    release, reason = True, "job_missing"
+            elif (job.get("attempt_id") or "") != (first.get("attempt_id") or ""):
+                release, reason = True, "attempt_changed"
+            elif (job.get("reservation_id") or "") != reservation_id:
+                if in_flight and not job.get("reservation_id"):
+                    reason = "reserved_in_flight"
+                else:
+                    release, reason = True, "reservation_not_committed"
+            elif job.get("status") != "running":
+                release, reason = True, "job_terminal"
+            else:
+                trace = {}
+                try:
+                    trace = json.loads(job.get("trace") or "{}")
+                except ValueError:
+                    trace = {}
+                pid = trace.get("worker") or trace.get("launch_pid")
+                identity = trace.get("worker_identity") or trace.get("launch_identity")
+                if pid and worker_alive(pid, identity) is False:
+                    release, reason = True, "worker_exited"
+                elif not pid:
+                    reason = "worker_unknown"
+                else:
+                    if first.get("phase") == "reserved":
+                        try:
+                            arbitration.mark_committed(reservation_id,
+                                                       attempt_id=first.get("attempt_id"))
+                        except (OSError, sqlite3.Error, ValueError):
+                            pass
+        if release:
+            arbitration.release(reservation_id)
+            released.append({"reservation_id": reservation_id, "dispatch_id": first["dispatch_id"],
+                             "reason": reason})
+        else:
+            kept.append({"reservation_id": reservation_id, "dispatch_id": first["dispatch_id"],
+                         "reason": reason or "active"})
+    return {"released": released, "kept": kept}
+
+
 def reap_interrupted(conversation=""):
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         return
+    recover_shared_reservations()
     # A closed panel does not affect its worker. Recover terminal state after a host crash.
     with connection() as db:
         if db is None:

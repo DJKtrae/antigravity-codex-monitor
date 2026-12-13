@@ -162,6 +162,9 @@ def existing_speed_directory(conversation, project, pending=None):
         with routing.connection() as db:
             busy = [row[0] for row in db.execute("""SELECT resource_path FROM resource_leases
                 WHERE kind='workspace' AND (access_mode='exclusive' OR ?='write')""", (job["mode"],))] if db and db.execute("PRAGMA user_version").fetchone()[0] >= 7 else []
+        # Another profile may hold the same physical workspace in the user-level
+        # reservation database even though it is absent from this ledger.
+        busy.extend(routing.shared_workspace_paths())
         plan = plan_working_directory(job, busy_worktrees=busy, parallel_write=True)
         return plan.directory if not plan.target or plan.directory.is_dir() else plan.repo / plan.relative
     if project == root:

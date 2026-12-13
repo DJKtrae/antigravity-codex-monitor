@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "plugin"))
 
 import monitor_context
 import monitor_runtime as runtime
+import routing
 
 
 def free_port():
@@ -95,7 +96,7 @@ class MonitorRuntimeTests(unittest.TestCase):
                 payload = json.load(response)
             self.assertEqual(payload, {
                 "ready": True, "service": "codex-monitor", "service_id": str(UUID(payload["service_id"])),
-                "protocol": 1, "build": payload["build"], "schema_version": 20,
+                "protocol": 1, "build": payload["build"], "schema_version": routing.SCHEMA_VERSION,
                 "data_root": str(self.home / "codex"),
                 "port": port, "pid": result["pid"], "instance_id": payload["instance_id"],
                 "ledger_id": payload["ledger_id"], "profile": os.environ.get("DSH_PROFILE", ""),
@@ -346,7 +347,8 @@ class MonitorRuntimeTests(unittest.TestCase):
         with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as response:
             health = json.load(response)
         self.assertEqual((health["pid"], health["schema_version"], health["data_root"],
-                          health["profile"]), (daemon_pid, 20, str(self.home / "codex"), "desktop"))
+                          health["profile"]), (daemon_pid, routing.SCHEMA_VERSION,
+                                                str(self.home / "codex"), "desktop"))
         handshake = runtime.handshake(port)
         self.assertEqual(handshake["status"], "ok")
         self.assertEqual(handshake["pid_identity"], runtime.process_identity(daemon_pid))
@@ -357,7 +359,8 @@ class MonitorRuntimeTests(unittest.TestCase):
         drift_port = free_port()
         drift = {"ready": True, "service": runtime.SERVICE, "protocol": 1, "pid": os.getpid(),
                  "service_id": expected["service_id"], "instance_id": "c" * 32,
-                 "build": "older-build", "schema_version": 20, "data_root": expected["data_root"]}
+                 "build": "older-build", "schema_version": routing.SCHEMA_VERSION,
+                 "data_root": expected["data_root"]}
         # serve_health listens on a random port; use the port it reports.
         actual = self.serve_health(drift, {**drift, "pid_identity": runtime.process_identity(os.getpid())})
         with patch.object(runtime, "_start") as start:

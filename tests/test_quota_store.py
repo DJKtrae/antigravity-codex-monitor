@@ -27,6 +27,7 @@ class QuotaStoreTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="quota #%", dir=ROOT / "tests")))
         stack.enter_context(patch.dict(os.environ, {"CODEX_HOME": str(self.home),
+                                                  "ANTIGRAVITY_MONITOR_DATA_MODE": "shared",
                                                   "ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY": "0"}))
         self.quota = {"limit_id": "codex", "updated_ms": 1000, "primary": {"remaining_percent": 80.0}}
         self.sessions = self.home / "sessions"

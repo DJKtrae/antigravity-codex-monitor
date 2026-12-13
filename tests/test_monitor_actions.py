@@ -32,6 +32,7 @@ class MonitorActionTests(unittest.TestCase):
             tempfile.TemporaryDirectory(ignore_cleanup_errors=True))).resolve()
         self.stack.enter_context(patch.dict(os.environ, {
             "CODEX_HOME": str(self.home), "DSH_HOME": str(self.home / "dsh"),
+            "ANTIGRAVITY_MONITOR_RUNTIME_DIR": str(self.home / "runtime"),
             "DSH_PROFILE": "desktop", "ANTIGRAVITY_MONITOR_HOST": "dsh",
             "ANTIGRAVITY_MONITOR_DATA_MODE": "shared", "ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY": "0",
             "ANTIGRAVITY_MONITOR_CODEX_MODEL_POLICY": "allow_override",

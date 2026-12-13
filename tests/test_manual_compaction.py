@@ -24,9 +24,14 @@ class ManualCompactionTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
-        for mock in (patch.dict(os.environ, CODEX_HOME=str(self.root), DSH_HOME=str(self.root)),
+        for mock in (patch.dict(os.environ, CODEX_HOME=str(self.root), DSH_HOME=str(self.root),
+                                ANTIGRAVITY_MONITOR_DATA_MODE="shared",
+                                ANTIGRAVITY_MONITOR_RUNTIME_DIR=str(self.root / "runtime")),
                      patch.multiple(dashboard, CODEX_HOME=self.root, STATE_DB=self.root / "state.sqlite",
-                                    SESSIONS_DIR=self.root / "sessions", DISPATCH_LOG=self.root / "launches.json")):
+                                    SESSIONS_DIR=self.root / "sessions", DISPATCH_LOG=self.root / "launches.json"),
+                     # Never start a real Codex app-server or create its state DB
+                     # from a panel state read in a unit test.
+                     patch.object(dashboard, "latest_codex_quota", return_value=None)):
             mock.start()
             self.addCleanup(mock.stop)
         self.trace = dict(session_id="native", native_turn_id="turn", workdir=str(self.root),

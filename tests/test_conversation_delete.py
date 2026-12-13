@@ -11,6 +11,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
 import conversation_delete as deletion
 import dispatch_log
+import manual_compaction as manual
+import monitor_context
+import resource_arbitration as arbitration
 import routing
 
 
@@ -20,6 +23,8 @@ class ConversationDeletionTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         env = patch.dict(os.environ, CODEX_HOME=str(self.root / "codex"), DSH_HOME=str(self.root / "dsh"),
+                         ANTIGRAVITY_MONITOR_RUNTIME_DIR=str(self.root / "runtime"),
+                         ANTIGRAVITY_MONITOR_DATA_MODE="shared",
                          ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY="0")
         env.start()
         self.addCleanup(env.stop)
@@ -49,6 +54,54 @@ class ConversationDeletionTests(unittest.TestCase):
         transcript = folder / "session.v4.jsonl.zstd"
         transcript.write_bytes(b"native-session")
         return folder, transcript
+
+    def profile(self, name):
+        monitor_context.register_profile(
+            name, codex_home=self.root / "codex", dsh_home=self.root / "dsh",
+            worktree_root=self.root / "scratch", data_mode="profile")
+        return monitor_context.resolve_profile(name)
+
+    @contextmanager
+    def owned(self, scope):
+        with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
+            yield scope
+
+    def test_native_delete_reservation_blocks_cross_ledger_resume_and_compact(self):
+        from unittest.mock import patch
+        sid = "00000000-0000-4000-8000-000000000021"
+        alpha, beta = self.profile("alpha"), self.profile("beta")
+        with self.owned(beta):
+            self.job("resume-b", sid, executor="codex", owner="owner-b")
+            with routing.connection(True) as db:
+                db.execute("""UPDATE jobs SET attempt_id='attempt-b',native_session_id=?,
+                    native_turn_id='turn-b' WHERE id='resume-b'""", (sid,))
+        with self.owned(alpha):
+            self.job("delete-a", sid, executor="codex", owner="owner-a")
+            preview = deletion.result(dispatch_id="delete-a", session_id="delete-a",
+                                      conversation_id="owner-a")
+            self.assertNotIn("error", preview)
+            token = preview["confirmation"]
+
+            def while_deleting(native):
+                self.assertEqual(native, sid)
+                with self.owned(beta):
+                    with routing.connection(True) as db:
+                        blocked = dict(id="cross-resume", conversation="room-b", executor="codex",
+                                       attempt_id="attempt-cross", reservation_id="")
+                        with self.assertRaises(routing.ResourceConflictError) as error:
+                            routing.claim_session(db, blocked, sid)
+                    self.assertIn("delete-a", str(error.exception))
+                    # A separate ledger cannot compact the session while the
+                    # native family is being deleted.
+                    with self.assertRaises(ValueError):
+                        manual.request("owner-b", "resume-b", sid, "turn-b", "start")
+                self.assertTrue(arbitration.active_reservations("native-delete"))
+
+            with patch.object(deletion, "delete_codex", side_effect=while_deleting):
+                done = deletion.result(dispatch_id="delete-a", session_id="delete-a",
+                                       conversation_id="owner-a", confirmation=token)
+            self.assertTrue(done["deleted"])
+        self.assertEqual(arbitration.active_reservations("native-delete"), [])
 
     def test_monitor_only_deletes_records_and_keeps_native_session(self):
         sid = "session-monitor-only"

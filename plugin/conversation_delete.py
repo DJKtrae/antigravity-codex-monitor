@@ -23,6 +23,7 @@ from interaction_io import stdout_queue
 import dsh_groups
 import followup_hook
 import legacy_dispatch
+import resource_arbitration as arbitration
 import routing
 
 
@@ -254,6 +255,10 @@ def deletion(dispatch_id, session_id, conversation_id="", all_history=False, con
         return {"confirmation": revision, "count": len(group), "executor": executor,
                 "native": bool(native) and executor not in ("claude", "agy")}
     with dispatch_log.locked(path.with_suffix(".deletion.lock")):
+        reservation_id = ""
+        attempt_id = ""
+        family = set()
+        executor = ""
         with routing.connection(True) as db, dispatch_log.locked(path.with_suffix(".json.os-lock")):
             launches, group, executor, native, family, revision, _ = deletion_plan(db, path, dispatch_id, session_id, scope)
             if confirmation != revision:
@@ -263,17 +268,44 @@ def deletion(dispatch_id, session_id, conversation_id="", all_history=False, con
                 owner = db.execute("SELECT revision FROM deleting_sessions WHERE executor=? AND native=?", (executor, sid)).fetchone()[0]
                 if owner != revision:
                     raise ValueError(localize("这段原生会话的删除正在进行，请刷新后重试"))
+            if native and executor not in ("claude", "agy"):
+                # Reserve the complete native family in the user-level database
+                # before the ledger write lock is released for slow native I/O.
+                row = db.execute("SELECT attempt_id FROM jobs WHERE id=?", (dispatch_id,)).fetchone()
+                attempt_id = (row[0] if row else "") or ""
+                ledger_id, ledger_path = routing._ledger_identity()
+                resources = [{
+                    "resource_kind": "native-delete",
+                    "resource_key": routing.session_resource_key(executor, sid),
+                    "mode": "exclusive",
+                    "executor": executor,
+                    "conversation_id": scope,
+                    "resource_path": sid,
+                } for sid in family]
+                try:
+                    reservation_id = arbitration.reserve(
+                        resources, dispatch_id=dispatch_id, attempt_id=attempt_id,
+                        ledger_id=ledger_id, ledger_path=ledger_path, worker_pid=os.getpid())
+                except arbitration.ReservationConflict as exc:
+                    raise ValueError(localize("这段原生会话仍被其他账本的任务、压缩或删除占用，请等待完成")) from exc
+                routing.defer_reservation(reservation_id, attempt_id)
         try:
             if native and executor not in ("claude", "agy"):
                 (delete_codex if executor == "codex" else delete_dsh)(native)
         except Exception:
             with routing.connection(True) as db:
                 db.execute("DELETE FROM deleting_sessions WHERE revision=?", (revision,))
+            arbitration.release(reservation_id)
             raise
-        with routing.connection(True) as db:
-            finish_deletion(db, group, launches)
-            db.execute("DELETE FROM deleting_sessions WHERE revision=?", (revision,))
-        recover_launcher_cleanup(path)
+        try:
+            with routing.connection(True) as db:
+                finish_deletion(db, group, launches)
+                db.execute("DELETE FROM deleting_sessions WHERE revision=?", (revision,))
+            recover_launcher_cleanup(path)
+        finally:
+            # A partial native cleanup still reopens the entry for a retry; the
+            # next confirmation rescans the family and revision.
+            arbitration.release(reservation_id)
     return {"deleted": True, "dispatch_ids": list(group)}
 
 

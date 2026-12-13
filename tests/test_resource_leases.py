@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -13,6 +13,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin"))
 import dispatch_worker
 import dispatch_workspace as workspace
+import monitor_context
+import resource_arbitration as arbitration
 import routing
 
 
@@ -26,7 +28,8 @@ class ResourceLeaseTests(unittest.TestCase):
         contexts = ExitStack()
         self.addCleanup(contexts.close)
         contexts.enter_context(patch.dict(os.environ, CODEX_HOME=str(self.root / "home"),
-            ANTIGRAVITY_SCRATCH_DIR=str(self.root / "scratch"), GIT_CONFIG_COUNT="0"))
+            ANTIGRAVITY_SCRATCH_DIR=str(self.root / "scratch"),
+            ANTIGRAVITY_MONITOR_RUNTIME_DIR=str(self.root / "runtime"), GIT_CONFIG_COUNT="0"))
         contexts.enter_context(patch.object(routing, "executable", side_effect=lambda name: name == "codex"))
         contexts.enter_context(patch.object(routing, "discover_executable", return_value=None))
         self.spawn = Mock()
@@ -328,6 +331,220 @@ class ResourceLeaseTests(unittest.TestCase):
         routing.reap_interrupted()
         self.assertEqual(self.job("unknown")["status"], "running")
         self.assertTrue(self.leases("unknown"))
+
+    def profile(self, name, codex_home=None):
+        monitor_context.register_profile(
+            name, codex_home=codex_home or (self.root / "home"), dsh_home=self.root / "dsh",
+            worktree_root=self.root / "scratch", data_mode="profile")
+        return monitor_context.resolve_profile(name)
+
+    @contextmanager
+    def owned(self, scope):
+        with monitor_context.use_scope(scope), routing.use_ledger(scope.ledger_path):
+            yield scope
+
+    def test_cross_ledger_workspace_and_native_conflicts_preserve_parallel_rules(self):
+        alpha = self.profile("alpha")
+        beta = self.profile("beta")
+        # Same dispatch ID in a different ledger is still a conflict on one
+        # exclusive workspace (the Codex plain-folder exception stays separate).
+        with self.owned(alpha), patch.object(routing, "executable", side_effect=lambda name: name == "dsh"):
+            self.assertEqual(self.submit("same-id", conversation="room-a")["status"], "running")
+        with self.owned(beta):
+            before = self.spawn.call_count
+            with self.assertRaises(routing.ResourceConflictError) as error:
+                self.submit("same-id", conversation="room-b")
+            self.assertEqual(error.exception.conflicts[0]["dispatch_id"], "same-id")
+            self.assertIsNone(self.job("same-id"))
+            self.assertEqual(self.spawn.call_count, before)
+            # Distinct Git worktrees from the same repository stay parallel.
+            subprocess.run(["git", "-C", str(self.project), "init", "-q"], check=True)
+            (self.project / "readme").write_text("base")
+            subprocess.run(["git", "-C", str(self.project), "add", "readme"], check=True)
+            subprocess.run(["git", "-C", str(self.project), "-c", "user.name=T",
+                            "-c", "user.email=t@example.invalid", "commit", "-qm", "base"], check=True)
+        with self.owned(alpha):
+            self.finish("same-id")
+            self.assertEqual(self.submit("git-a", conversation="room-a")["status"], "running")
+            git_alpha = Path(self.leases("git-a")[0]["resource_path"])
+        with self.owned(beta):
+            self.assertEqual(self.submit("git-b", conversation="room-b")["status"], "running")
+            git_beta = Path(self.leases("git-b")[0]["resource_path"])
+        self.assertNotEqual(git_alpha, git_beta)
+        # Two Codex workers may share one plain (non-Git) folder across ledgers.
+        plain = self.root / "Plain"
+        plain.mkdir()
+        with self.owned(alpha):
+            self.finish("git-a")
+            self.assertEqual(self.submit("plain-a", path=plain, conversation="room-a")["status"], "running")
+        with self.owned(beta):
+            self.finish("git-b")
+            self.assertEqual(self.submit("plain-b", path=plain, conversation="room-b")["status"], "running")
+        # Read-only workers also run in parallel.
+        with self.owned(alpha):
+            self.finish("plain-a")
+            self.assertEqual(self.submit("read-a", path=plain, conversation="room-a", mode="read-only")["status"], "running")
+        with self.owned(beta):
+            self.finish("plain-b")
+            self.assertEqual(self.submit("read-b", path=plain, conversation="room-b", mode="read-only")["status"], "running")
+        with self.owned(alpha):
+            self.finish("read-a")
+        with self.owned(beta):
+            self.finish("read-b")
+
+        # A native session belongs to executor + actual home.  The same home
+        # arbitrates across ledgers; a different home stays independent.
+        with self.owned(alpha):
+            self.submit("seed-native", conversation="room-a", mode="read-only")
+            self.finish("seed-native", {"session_id": "native-x"})
+            self.assertEqual(self.submit("resume-a", conversation="room-a", mode="read-only",
+                                         resume="native-x")["status"], "running")
+            self.assertTrue(any(row["kind"] == "session" for row in self.leases("resume-a")))
+        with self.owned(beta):
+            with routing.connection(True) as db:
+                blocked = dict(id="resume-b", conversation="room-b", executor="codex",
+                               attempt_id="attempt-b", reservation_id="")
+                with self.assertRaises(routing.ResourceConflictError) as error:
+                    routing.claim_session(db, blocked, "native-x")
+            self.assertIn("resume-a", str(error.exception))
+        other = self.profile("other-home", codex_home=self.root / "second-home")
+        with self.owned(other):
+            with routing.connection(True) as db:
+                allowed = dict(id="resume-other", conversation="room-c", executor="codex",
+                               attempt_id="attempt-c", reservation_id="")
+                routing.claim_session(db, allowed, "native-x")
+        with self.owned(alpha):
+            self.finish("resume-a")
+            self.finish("seed-native")
+
+    def insert_running_job(self, did, attempt, reservation="", *, status="running", trace=None):
+        with routing.connection(True) as db:
+            db.execute("""INSERT OR REPLACE INTO jobs
+                (id,conversation,prompt,cwd,mode,effort,resume,executor,status,created,started,updated,
+                 attempt_id,trace,reservation_id)
+                VALUES(?,?,'task',?,'write','low','','codex',?,1,1,1,?,?,?)""",
+                (did, "room", str(self.project), status, attempt,
+                 json.dumps(trace if trace is not None else {}), reservation or None))
+
+    def reserve_shared(self, discovery, *, phase="reserved", ledger_path=None, path=None):
+        ledger_id, ledger_path = routing._ledger_identity()
+        return arbitration.reserve(
+            [{"resource_kind": "workspace", "resource_key": "workspace:" + str(path or self.project),
+              "mode": "exclusive", "executor": "codex", "conversation_id": "room",
+              "resource_path": str(path or self.project)}],
+            dispatch_id=discovery, attempt_id="attempt-" + discovery, ledger_id=ledger_id,
+            ledger_path=ledger_path, phase=phase, worker_pid=os.getpid())
+
+    def test_reservation_recovery_at_each_commit_boundary(self):
+        with routing.connection(True):
+            pass
+        ledger_id, ledger_path = routing._ledger_identity()
+        identity = routing.process_identity(os.getpid())
+
+        # Reserved before the ledger transaction: no job row means the commit
+        # never happened, so recovery must release the shared rows.
+        ghost = self.reserve_shared("ghost")
+        with arbitration.connection(True) as wrapped:
+            wrapped.db.execute("UPDATE reservations SET acquired_ms=1 WHERE reservation_id=?", (ghost,))
+        result = routing.recover_shared_reservations()
+        self.assertIn(ghost, {item["reservation_id"] for item in result["released"]})
+        self.assertEqual(arbitration.reservation(ghost), [])
+
+        # A concurrent launcher may still be inside its ledger transaction.  A
+        # fresh reserved row is kept conservatively rather than released.
+        in_flight = self.reserve_shared("in-flight")
+        result = routing.recover_shared_reservations()
+        reasons = {item["reservation_id"]: item["reason"] for item in result["kept"]}
+        self.assertEqual(reasons.get(in_flight), "reserved_in_flight")
+        arbitration.release(in_flight)
+
+        # Ledger committed attempt + reservation but the process died before
+        # marking the shared row committed: keep it and promote the phase.
+        self.insert_running_job("committed", "attempt-committed", "reservation-committed",
+                                trace={"launch_pid": os.getpid(), "launch_identity": identity})
+        committed = arbitration.reserve(
+            [{"resource_kind": "workspace", "resource_key": "workspace:" + str(self.project),
+              "mode": "exclusive", "executor": "codex", "conversation_id": "room",
+              "resource_path": str(self.project)}],
+            reservation_id="reservation-committed", dispatch_id="committed",
+            attempt_id="attempt-committed", ledger_id=ledger_id, ledger_path=ledger_path, phase="reserved")
+        result = routing.recover_shared_reservations()
+        self.assertIn(committed, {item["reservation_id"] for item in result["kept"]})
+        self.assertEqual(arbitration.reservation(committed)[0]["phase"], "committed")
+        arbitration.release(committed)
+
+        # A registered running attempt whose worker is gone is released.
+        self.insert_running_job("dead", "attempt-dead", "reservation-dead",
+                                trace={"worker": 424242, "worker_identity": "stale"})
+        dead = arbitration.reserve(
+            [{"resource_kind": "workspace", "resource_key": "workspace:" + str(self.project),
+              "mode": "exclusive", "executor": "codex", "conversation_id": "room",
+              "resource_path": str(self.project)}],
+            reservation_id="reservation-dead", dispatch_id="dead", attempt_id="attempt-dead",
+            ledger_id=ledger_id, ledger_path=ledger_path, phase="committed")
+        with patch.object(routing, "worker_alive", return_value=False):
+            result = routing.recover_shared_reservations()
+        self.assertIn(dead, {item["reservation_id"] for item in result["released"]})
+        self.assertEqual(arbitration.reservation(dead), [])
+
+        # An alive worker keeps its reservation.
+        self.insert_running_job("alive", "attempt-alive", "reservation-alive",
+                                trace={"worker": os.getpid(), "worker_identity": identity})
+        alive = arbitration.reserve(
+            [{"resource_kind": "workspace", "resource_key": "workspace:" + str(self.project),
+              "mode": "exclusive", "executor": "codex", "conversation_id": "room",
+              "resource_path": str(self.project)}],
+            reservation_id="reservation-alive", dispatch_id="alive", attempt_id="attempt-alive",
+            ledger_id=ledger_id, ledger_path=ledger_path, phase="committed")
+        with patch.object(routing, "worker_alive", return_value=True):
+            result = routing.recover_shared_reservations()
+        self.assertIn(alive, {item["reservation_id"] for item in result["kept"]})
+        arbitration.release(alive)
+
+        # Terminal, superseded attempts and an unreadable/missing ledger are
+        # distinct boundaries: the first two release, the last is kept.
+        self.insert_running_job("terminal", "attempt-terminal", "reservation-terminal", status="completed")
+        terminal = self.reserve_shared("terminal")
+        result = routing.recover_shared_reservations()
+        self.assertIn(terminal, {item["reservation_id"] for item in result["released"]})
+
+        self.insert_running_job("superseded", "attempt-new", "reservation-old")
+        old = arbitration.reserve(
+            [{"resource_kind": "workspace", "resource_key": "workspace:" + str(self.project),
+              "mode": "exclusive", "executor": "codex", "conversation_id": "room",
+              "resource_path": str(self.project)}],
+            reservation_id="reservation-old", dispatch_id="superseded", attempt_id="attempt-old",
+            ledger_id=ledger_id, ledger_path=ledger_path, phase="committed")
+        result = routing.recover_shared_reservations()
+        self.assertIn(old, {item["reservation_id"] for item in result["released"]})
+
+        missing = arbitration.reserve(
+            [{"resource_kind": "workspace", "resource_key": "workspace:" + str(self.root / "absent"),
+              "mode": "exclusive", "executor": "codex", "conversation_id": "room",
+              "resource_path": str(self.root / "absent")}],
+            reservation_id="reservation-missing", dispatch_id="missing", attempt_id="attempt-missing",
+            ledger_id="missing-ledger", ledger_path=self.root / "missing.sqlite", phase="committed")
+        result = routing.recover_shared_reservations()
+        kept = {item["reservation_id"]: item["reason"] for item in result["kept"]}
+        self.assertEqual(kept.get(missing), "ledger_missing")
+        # Duplicate release is idempotent and never resurrects a group.
+        self.assertEqual(arbitration.release(missing), 1)
+        self.assertEqual(arbitration.release(missing), 0)
+
+    def test_new_dsh_install_defaults_to_profile_and_existing_shared_stays(self):
+        fresh = self.root / "fresh-home"
+        with patch.dict(os.environ, {"CODEX_HOME": str(fresh), "DSH_PROFILE": "desk",
+                                     "ANTIGRAVITY_MONITOR_HOST": "dsh"}):
+            os.environ.pop("ANTIGRAVITY_MONITOR_DATA_MODE", None)
+            scope = monitor_context.resolve()
+            self.assertEqual(scope.policy["data_mode"], "profile")
+            self.assertEqual(scope.ledger_path,
+                             fresh / "monitor/ledgers/dsh/desk" / monitor_context.LEDGER_NAME)
+            # Once a shared ledger exists this is an upgraded install: never move
+            # its data by silently switching the default.
+            fresh.mkdir(parents=True, exist_ok=True)
+            (fresh / monitor_context.LEDGER_NAME).write_bytes(b"shared")
+            self.assertEqual(monitor_context.resolve().policy["data_mode"], "shared")
 
     def test_stale_attempt_and_v6_running_worker(self):
         self.submit("old")

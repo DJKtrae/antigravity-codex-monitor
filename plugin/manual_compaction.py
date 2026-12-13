@@ -13,6 +13,7 @@ import codex_context
 from executables import codex_command
 from interaction_io import stdout_queue
 from monitor_language import localize
+import resource_arbitration as arbitration
 import routing
 
 
@@ -26,7 +27,8 @@ def request(conversation_id, dispatch_id, session_id, turn_id, action):
     if action not in ("start", "queue", "cancel"):
         raise ValueError(localize("无效的压缩请求"))
     with routing.connection(True) as db:
-        row = db.execute("""SELECT status,attempt_id,cancel_requested,context_action,trace FROM jobs
+        row = db.execute("""SELECT status,attempt_id,cancel_requested,context_action,trace,conversation,
+            reservation_id FROM jobs
             WHERE id=? AND conversation=? AND executor='codex' AND native_session_id=? AND native_turn_id=?""",
             (dispatch_id, conversation_id, session_id, turn_id)).fetchone()
         head = routing.native_session_head(db, "codex", session_id)
@@ -37,6 +39,7 @@ def request(conversation_id, dispatch_id, session_id, turn_id, action):
             if previous.get("state") != "queued":
                 raise ValueError(localize("没有可取消的压缩请求"))
             _store(db, dispatch_id, None)
+            arbitration.release_kinds(previous.get("reservation_id"), ("compact",))
             return {"state": "idle"}
         if db.execute("SELECT 1 FROM deleting_sessions WHERE executor='codex' AND native=?", (session_id,)).fetchone():
             raise ValueError(localize("正在删除这段原生会话，请等待删除完成"))
@@ -52,9 +55,16 @@ def request(conversation_id, dispatch_id, session_id, turn_id, action):
             raise ValueError(localize("当前任务暂时无法压缩，请稍后重试"))
         if running and previous.get("state") == "queued":
             return {"state": "queued"}
+        job = dict(id=dispatch_id, attempt_id=row["attempt_id"], executor="codex",
+                   conversation=row["conversation"], reservation_id=row["reservation_id"] or "")
+        try:
+            reservation_id = routing._reserve_native(db, job, ("compact",), session_id)
+        except routing.ResourceConflictError as exc:
+            raise ValueError(localize("这段原生会话仍被其他账本的任务或删除占用，请等待完成")) from exc
         state = "queued" if running else "running"
         ticket = uuid.uuid4().hex
-        item = dict(state=state, ticket=ticket, updated_ms=routing.now_ms(), count=ctx.get("compactions", 0))
+        item = dict(state=state, ticket=ticket, updated_ms=routing.now_ms(), count=ctx.get("compactions", 0),
+                    reservation_id=reservation_id)
         _store(db, dispatch_id, item)
         if not running:
             # The child checks its ticket after the transaction commits. No CLI
@@ -79,6 +89,7 @@ def take_queued(db, did, attempt, trace):
     head = routing.native_session_head(db, "codex", sid)
     if (row["status"] != "completed" or not head or head["id"] != did
             or (trace.get("codex_context") or {}).get("compactions", 0) > item["count"]):
+        arbitration.release_kinds(item.get("reservation_id"), ("compact",))
         _store(db, did, None)
         return None
     item.update(state="running", updated_ms=routing.now_ms())
@@ -102,6 +113,7 @@ def _run(did, ticket):
         sid, tid = row["native_session_id"], row["native_turn_id"]
         trace = json.loads(row["trace"])
         head = routing.native_session_head(db, "codex", sid)
+        reservation_id = item.get("reservation_id")
     try:
         if not head or head["id"] != did or routing.now_ms() - item["updated_ms"] > 20_000:
             raise ValueError(localize("会话已更新，请在最新任务中压缩"))
@@ -109,10 +121,15 @@ def _run(did, ticket):
         item.update(state="completed", context=context)
     except Exception as exc:
         item.update(state="failed", error=str(exc)[:360] or localize("压缩失败，请稍后重试"))
-    with routing.connection(True) as db:
-        item.update(updated_ms=routing.now_ms())
-        db.execute("""UPDATE jobs SET context_action=? WHERE id=?
-                   AND json_extract(context_action,'$.ticket')=?""", (json.dumps(item), did, ticket))
+    try:
+        with routing.connection(True) as db:
+            item.update(updated_ms=routing.now_ms())
+            db.execute("""UPDATE jobs SET context_action=? WHERE id=?
+                       AND json_extract(context_action,'$.ticket')=?""", (json.dumps(item), did, ticket))
+    finally:
+        # A partial compaction still releases the exclusive native reservation;
+        # the next request revalidates the session head before starting again.
+        arbitration.release_kinds(reservation_id, ("compact",))
 
 
 def compact(sid, tid, trace):

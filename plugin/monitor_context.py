@@ -218,6 +218,30 @@ def _default_policy(data_mode):
     }
 
 
+def install_has_shared_data(codex_home):
+    """True when this installation already has shared state worth preserving.
+
+    A new DSH install may default to profile ledgers.  An installation with a
+    shared ledger or an older shared launcher log keeps its current mode so an
+    upgrade never strands existing tasks in a new database.  A registry of
+    profile installs does not itself imply shared data.
+    """
+    home = codex_paths.Path(codex_home)
+    return ((home / LEDGER_NAME).is_file()
+            or (home / "codex-worker-dispatches.json").is_file())
+
+
+def default_data_mode(host, codex_home):
+    """Select a mode for an unconfigured process, never overriding an env choice."""
+    configured = os.environ.get("ANTIGRAVITY_MONITOR_DATA_MODE")
+    if configured:
+        return configured.strip().lower()
+    if host == "dsh" and not install_has_shared_data(codex_home):
+        # Only a fresh DSH install with no shared history defaults to profiles.
+        return "profile"
+    return "shared"
+
+
 def _worktree_root(entry=None):
     configured = (entry or {}).get("worktree_root")
     if configured:
@@ -294,10 +318,10 @@ def resolve():
         policy = {**_default_policy(data_mode), **(entry.get("policy") or {})}
         registered = True
     else:
-        data_mode = (os.environ.get("ANTIGRAVITY_MONITOR_DATA_MODE") or "shared").strip().lower()
+        codex_home = codex_paths.codex_home()
+        data_mode = default_data_mode(host, codex_home)
         if data_mode not in _DATA_MODES:
             raise ValueError("ANTIGRAVITY_MONITOR_DATA_MODE must be shared, host or profile")
-        codex_home = codex_paths.codex_home()
         dsh_home = codex_paths.dsh_home()
         worktree_root = _worktree_root()
         policy = _default_policy(data_mode)
@@ -381,10 +405,10 @@ def register_from_environment():
     profile = os.environ.get("DSH_PROFILE", "").strip()
     if not profile:
         return None
-    mode = (os.environ.get("ANTIGRAVITY_MONITOR_DATA_MODE") or "shared").strip().lower()
+    host = os.environ.get("ANTIGRAVITY_MONITOR_HOST", "").strip().lower() or "dsh"
+    mode = default_data_mode(host, codex_paths.codex_home())
     if mode not in _DATA_MODES:
         raise ValueError("ANTIGRAVITY_MONITOR_DATA_MODE must be shared, host or profile")
-    host = os.environ.get("ANTIGRAVITY_MONITOR_HOST", "").strip().lower() or "dsh"
     if host != "dsh" and mode == "shared":
         # An Antigravity caller that merely inherits DSH_PROFILE from its shell
         # must not become a DSH profile registration.
