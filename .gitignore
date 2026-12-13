@@ -14,3 +14,4 @@ plugin/mcp_config.json
 *.jsonl
 *.jsonl.zstd
 dist/
+.codegraph/

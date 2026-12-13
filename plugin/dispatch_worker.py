@@ -419,6 +419,10 @@ def run_agy(job, trace, diagnostics):
             "Antigravity 提示词需作为命令行参数传递，当前长度 {0} 字符，超过 Windows 约 32,000 字符的限制。请缩短提示词或改用其他执行器。",
             len(job["prompt"])))
     args = [cli, "--print", job["prompt"], "--output-format", "stream-json", "--mode", mode]
+    if mode == "accept-edits":
+        # Print mode has no one to answer permission prompts, so an otherwise
+        # healthy write task would stop at its first tool call.
+        args.append("--dangerously-skip-permissions")
     launch_model = job["launch_agy_model"] if "launch_agy_model" in job.keys() else None
     if launch_model:
         args += ["--model", launch_model]
