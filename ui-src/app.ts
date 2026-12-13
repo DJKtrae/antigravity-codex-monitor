@@ -196,6 +196,7 @@ let panelTicket = '';
 let panelTicketExpires = 0;
 let panelRenewTimer = 0;
 let panelExpiryTimer = 0;
+let selfGrant = false;
 
 function randomNonce(): string {
   const bytes = new Uint8Array(24);
@@ -214,6 +215,7 @@ function writeHeaders(action: string): Record<string, string> {
 function clearPanelGrant(reason = ''): void {
   panelTicket = '';
   panelTicketExpires = 0;
+  selfGrant = false;
   if (panelRenewTimer) clearTimeout(panelRenewTimer);
   if (panelExpiryTimer) clearTimeout(panelExpiryTimer);
   panelRenewTimer = panelExpiryTimer = 0;
@@ -243,13 +245,14 @@ function schedulePanelRenewal(): void {
   if (panelRenewTimer) clearTimeout(panelRenewTimer);
   if (panelExpiryTimer) clearTimeout(panelExpiryTimer);
   panelRenewTimer = panelExpiryTimer = 0;
-  if (!panelTicket || !registeredHostOrigin) return;
+  if (!panelTicket || (!registeredHostOrigin && !selfGrant)) return;
   const now = Date.now();
   const renewIn = Math.max(1000, panelTicketExpires - now - 30_000);
   panelRenewTimer = window.setTimeout(() => {
-    if (!panelTicket || !registeredHostOrigin) return;
-    window.parent.postMessage({type: 'codex-monitor/renew', version: 1, nonce: panelNonce},
-      registeredHostOrigin);
+    if (!panelTicket) return;
+    if (selfGrant) { void bootstrapSelfGrant(); return; }
+    if (!registeredHostOrigin) return;
+    window.parent.postMessage({type: 'codex-monitor/renew', version: 1, nonce: panelNonce}, registeredHostOrigin);
   }, renewIn);
   const expireIn = Math.max(500, panelTicketExpires - now);
   panelExpiryTimer = window.setTimeout(() => {
@@ -257,12 +260,28 @@ function schedulePanelRenewal(): void {
   }, expireIn + 250);
 }
 
-function applyPanelGrant(data: {ticket?: unknown; expires_at_ms?: unknown}): void {
-  if (forceReadOnly || !registeredHostOrigin) return;
+async function bootstrapSelfGrant(): Promise<void> {
+  if (!isDshPanel || window.parent === window || forceReadOnly) return;
+  try {
+    const response = await fetch('/api/panel/self', {method: 'POST', cache: 'no-store',
+      headers: {'Content-Type': 'application/json', 'X-Monitor-Action': 'panel_self', 'X-Monitor-Frame': '1'},
+      body: JSON.stringify({conversation_id: ''})});
+    if (!response.ok) return;
+    const data = await response.json();
+    if (!data || typeof data.ticket !== 'string') return;
+    applyPanelGrant(data, true);
+  } catch {
+    // Stay read-only; the host grant path and retry still apply.
+  }
+}
+
+function applyPanelGrant(data: {ticket?: unknown; expires_at_ms?: unknown}, fromSelf = false): void {
+  if (forceReadOnly || (!registeredHostOrigin && !fromSelf)) return;
   if (typeof data.ticket !== 'string' || data.ticket.length < 16) return;
   if (typeof data.expires_at_ms !== 'number' || !Number.isFinite(data.expires_at_ms)) return;
   panelTicket = data.ticket;
   panelTicketExpires = data.expires_at_ms;
+  selfGrant = fromSelf;
   schedulePanelRenewal();
   stateEpoch++;
   lastFingerprint = '';
@@ -5325,6 +5344,11 @@ async function boot(): Promise<void> {
       window.addEventListener('message', onHostMessage);
       window.parent.postMessage({type: 'codex-monitor/ready', version: 1, nonce: panelNonce,
         mode: 'write'}, registeredHostOrigin);
+    }
+    if (!forceReadOnly) {
+      // The DSH host cannot resolve the active chat yet, so fall back to the
+      // page's own same-origin grant when the host does not answer in time.
+      window.setTimeout(() => { if (!panelTicket) void bootstrapSelfGrant(); }, 1200);
     }
   }
   if (demoMode) {

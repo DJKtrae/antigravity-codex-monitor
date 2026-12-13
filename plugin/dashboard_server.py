@@ -75,6 +75,7 @@ _POST_ACTIONS = {
     "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
     "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update",
     "/api/panel/session": "panel_session", "/api/panel/revoke": "panel_revoke",
+    "/api/panel/self": "panel_self",
     "/api/runtime/handshake": "runtime_handshake",
     "/internal/dsh-followup/v1/claim": "dsh_followup_claim",
     "/internal/dsh-followup/v1/ack": "dsh_followup_ack",
@@ -2594,6 +2595,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise ValueError(localize("无效的请求"))
+            if action == "panel_self":
+                self.handle_panel_self(data)
+                return
             # One policy table gates every side-effecting POST. Missing, expired,
             # cross-ledger or out-of-scope grants never reach the business code.
             try:
@@ -2681,6 +2685,36 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 result.update(conflicts=getattr(exc, "conflicts", []))
         status = {"forbidden": 403, "project_delete_disabled": 409, "schema_too_new": 409}.get(result.get("code"))
         self.update_json(result, status)
+
+    def handle_panel_self(self, data):
+        """Issue a panel grant to the Monitor page itself.
+
+        The DSH host cannot resolve the active chat, so its ticket is
+        conversation-less; this bootstrap lets the served page obtain the same
+        ledger-wide grant without a host round trip. It is same-origin only
+        (checked before parsing) and requires the page's private header, so a
+        directly opened tab or a remote page cannot claim it.
+        """
+        if self.headers.get("X-Monitor-Frame") != "1":
+            self.update_json({"error": localize("无效的面板请求"), "code": "forbidden"}, 403)
+            return
+        conversation = data.get("conversation_id", "")
+        if conversation and not routing.is_identity(conversation):
+            self.update_json({"error": localize("无效的对话"), "code": "invalid_request"}, 400)
+            return
+        issued, record = panel_auth.PANEL_AUTH.issue(
+            host_instance="panel-self", ledger_id=panel_auth.ledger_id(),
+            profile_id=panel_auth.profile_id(), conversation_id=conversation,
+            scope_generation=0, allowed_actions=panel_auth.actions_for(conversation))
+        self.update_json({
+            "ticket": issued,
+            "expires_at_ms": record["expires_at_ms"],
+            "conversation_id": record["conversation_id"],
+            "scope_generation": record["scope_generation"],
+            "ledger_id": record["ledger_id"],
+            "profile_id": record["profile_id"],
+            "capabilities": panel_auth.capabilities_for(record["allowed_actions"]),
+        })
 
     def handle_panel_host(self, action, request_id):
         """Authenticated host-to-daemon bootstrap for panel tickets.
