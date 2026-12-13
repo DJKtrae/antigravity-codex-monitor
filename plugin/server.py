@@ -120,6 +120,10 @@ def _compact_state(limit: int | None = None, max_bytes: int | None = None, *, se
     state.update(context or {})
     state["capabilities"] = monitor_actions.CAPABILITIES
     state["write_sandbox"] = routing.dispatch_sandbox("write")
+    # Capability details are optional metadata. A caller enforcing a tiny
+    # payload budget still needs the focused turn to survive the fit.
+    if (MAX_PAYLOAD_BYTES if max_bytes is None else max_bytes) >= 2048:
+        state["sandbox"] = routing.dispatch_sandbox_state()
     state.update(fingerprint=fingerprint or _fingerprint(limit, session_id, dispatch_id, context, conversation,
                                                          agy_quota=agy_quota), changed=True)
     if opened_at_ms is not None:

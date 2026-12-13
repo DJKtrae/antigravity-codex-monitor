@@ -94,6 +94,48 @@ def dispatch_sandbox(mode):
     return sandbox
 
 
+# Executors whose launch path can enforce Monitor's workspace-write policy.
+# This is descriptive: it must match the launch branches, not replace them.
+SANDBOX_WORKSPACE_WRITE = {"codex": True, "dsh": True, "claude": False, "agy": False}
+
+
+def sandbox_support(executor):
+    """Return the executor's support bits and a localized rejection reason."""
+    supported = SANDBOX_WORKSPACE_WRITE.get(executor, False)
+    result = {"executor": executor, "workspace_write": supported, "full_access": True}
+    if not supported:
+        result["reason"] = (
+            localize("Antigravity 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。")
+            if executor == "agy" else
+            localize("Claude Code 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
+    return result
+
+
+def sandbox_rejection(executor, policy):
+    """The structured rejection start_job raises before any launch is attempted."""
+    if policy != "workspace-write" or SANDBOX_WORKSPACE_WRITE.get(executor, False):
+        return None
+    support = sandbox_support(executor)
+    return {"code": "sandbox_unsupported", "policy": policy, **support}
+
+
+def dispatch_sandbox_state():
+    """Describe the effective write policy for the panel without changing it."""
+    try:
+        policy = dispatch_sandbox("write")
+    except ValueError:
+        policy = None
+    state = {
+        "default": "full-access",
+        "write": policy,
+        "read_only": "read-only",
+        "executors": {key: sandbox_support(key) for key in EXECUTORS},
+    }
+    if policy is None:
+        state["error"] = "invalid_configuration"
+    return state
+
+
 _worker_db = ContextVar("monitor_worker_db", default=None)
 
 
@@ -818,10 +860,12 @@ def start_job(db, job_id, executor, *, retry=False, handing_off="", effort_overr
     if updates.monitor.local_state()["reload_required"]:
         raise ValueError(localize("Monitor 已更新，请重新加载 Monitor MCP 后用原派单编号重试。"))
     job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-    if executor == "claude" and dispatch_sandbox(job["mode"]) == "workspace-write":
-        raise ValueError(localize("Claude Code 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
-    if executor == "agy" and dispatch_sandbox(job["mode"]) == "workspace-write":
-        raise ValueError(localize("Antigravity 不支持 Monitor 的工作区写入沙盒。请选择只读任务或切换执行器。"))
+    rejection = sandbox_rejection(executor, dispatch_sandbox(job["mode"]))
+    if rejection:
+        error = ValueError(rejection["reason"])
+        error.code = rejection["code"]
+        error.sandbox = rejection
+        raise error
     policy, panel_model, effort, speed = conversation_settings(db, job["conversation"])
     freeze_model(db, job, executor, retry, policy, panel_model)
     requested_agy = job["requested_agy_model"] if "requested_agy_model" in job.keys() else None

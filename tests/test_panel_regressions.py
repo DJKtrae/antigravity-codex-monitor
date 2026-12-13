@@ -44,6 +44,23 @@ class PanelRegressions(unittest.TestCase):
                 http.shutdown()
                 thread.join()
 
+    def test_state_publishes_effective_sandbox_and_compact_capability(self):
+        with self.web() as get:
+            get('state')  # Let the first request settle its ledger writes.
+            state = get('state')
+            unchanged = get('state', last_fingerprint=state['fingerprint'])
+        self.assertEqual(state['capabilities']['compact'], True)
+        self.assertEqual(state['write_sandbox'], self.server.routing.dispatch_sandbox('write'))
+        self.assertEqual(state['sandbox']['write'], state['write_sandbox'])
+        self.assertTrue(state['sandbox']['executors']['codex']['workspace_write'])
+        self.assertTrue(state['sandbox']['executors']['dsh']['workspace_write'])
+        self.assertFalse(state['sandbox']['executors']['claude']['workspace_write'])
+        self.assertFalse(state['sandbox']['executors']['agy']['workspace_write'])
+        # The unchanged fast path must publish the same policy for the UI.
+        self.assertEqual(unchanged['changed'], False)
+        self.assertEqual(unchanged['sandbox'], state['sandbox'])
+        self.assertEqual(unchanged['capabilities']['compact'], True)
+
     def test_full_text_pages_keep_unicode_and_match_the_current_turn(self):
         prompt = '请检查🙂。' * 1200
         reply = '答复🙂\n' * 37_000 + '最终结论'

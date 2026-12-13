@@ -33,9 +33,11 @@ import re
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import uuid
+from logging.handlers import RotatingFileHandler
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -49,6 +51,91 @@ from typing import NamedTuple
 CODEX_HOME = routing.codex_home()
 STATE_DB = CODEX_HOME / "state_missing.sqlite"
 _LOG = logging.getLogger(__name__)
+
+# Diagnostics are written by the daemon after it binds its port. Keep the
+# inherited startup stderr pipe until then so launch failures stay visible.
+DIAGNOSTICS_LOG_MAX_BYTES = 2 * 1024 * 1024
+DIAGNOSTICS_LOG_BACKUPS = 3
+_DIAGNOSTICS_LOCK = threading.Lock()
+_DIAGNOSTICS_HANDLER = None
+_DIAGNOSTICS_STATE = {"configured": False, "degraded": False, "reason": "", "path": None}
+_REQUEST_CONTEXT = threading.local()
+_POST_ACTIONS = {
+    "/api/language": "language", "/api/conversation/delete": "delete",
+    "/api/dispatch/stop": "stop", "/api/projects": "projects",
+    "/api/dispatch/confirm": "confirm", "/api/dispatch/settings": "settings",
+    "/api/dispatch/continue": "continue", "/api/dispatch/steer": "steer",
+    "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
+    "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update",
+}
+_GET_ACTIONS = {
+    "/api/health": "health", "/api/update": "update_check", "/api/projects": "projects",
+    "/api/models": "models", "/api/state": "state", "/api/history": "history",
+    "/api/text": "text", "/": "page", "/dsh": "page",
+}
+
+
+def diagnostics_log_path():
+    return monitor_runtime.runtime_dir() / "monitor.log"
+
+
+def configure_diagnostics_logging(*, path=None, max_bytes=DIAGNOSTICS_LOG_MAX_BYTES,
+                                  backup_count=DIAGNOSTICS_LOG_BACKUPS, force=False):
+    """Install the size-limited daemon log. A missing directory is degraded, not fatal."""
+    global _DIAGNOSTICS_HANDLER
+    target = pathlib.Path(path) if path is not None else diagnostics_log_path()
+    with _DIAGNOSTICS_LOCK:
+        if _DIAGNOSTICS_STATE["configured"] and not force:
+            return dict(_DIAGNOSTICS_STATE)
+        if force and _DIAGNOSTICS_HANDLER is not None:
+            logging.getLogger().removeHandler(_DIAGNOSTICS_HANDLER)
+            _DIAGNOSTICS_HANDLER.close()
+            _DIAGNOSTICS_HANDLER = None
+            _DIAGNOSTICS_STATE.update(configured=False, degraded=False, reason="", path=None)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(target, maxBytes=max_bytes, backupCount=backup_count,
+                                          encoding="utf-8")
+        except OSError as exc:
+            # Publish the category once; do not emit again per request.
+            _DIAGNOSTICS_STATE.update(configured=True, degraded=True,
+                                      reason=type(exc).__name__, path=str(target))
+            _LOG.warning("diagnostics_log_degraded category=%s", type(exc).__name__)
+            return dict(_DIAGNOSTICS_STATE)
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s %(message)s"))
+        root = logging.getLogger()
+        root.setLevel(logging.INFO)
+        root.addHandler(handler)
+        _DIAGNOSTICS_HANDLER = handler
+        _DIAGNOSTICS_STATE.update(configured=True, degraded=False, reason="", path=str(target))
+        return dict(_DIAGNOSTICS_STATE)
+
+
+def diagnostics_log_status():
+    with _DIAGNOSTICS_LOCK:
+        return dict(_DIAGNOSTICS_STATE)
+
+
+def _install_thread_exception_logging():
+    if getattr(threading.excepthook, "_monitor_diagnostics", False):
+        return
+
+    def hook(args):
+        category = args.exc_type.__name__ if args.exc_type else "Unknown"
+        _LOG.error("thread_exception category=%s", category)
+
+    hook._monitor_diagnostics = True
+    threading.excepthook = hook
+
+
+def _request_action(method, raw_path):
+    route = urlsplit(raw_path).path
+    if method == "POST":
+        return _POST_ACTIONS.get(route, "unregistered")
+    if method == "GET":
+        return _GET_ACTIONS.get(route, "not_found")
+    return "other"
 
 
 def _sqlite_ro_uri(path):
@@ -282,7 +369,7 @@ def _quota_root():
                 if path is not None and stamp is not None:
                     _QUOTA_STATE.update(quota=quota, source_path=path, source_stamp=stamp)
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
-            _LOG.warning("Could not read the saved Codex quota snapshot (%s)", type(exc).__name__)
+            _LOG.warning("quota_snapshot_read_failed category=%s", type(exc).__name__)
     return root
 
 
@@ -381,7 +468,7 @@ def _flush_quota_snapshot():
             _QUOTA_STATE["saved"] = quota_store.save_codex_quota_snapshot(*pending)
     except (OSError, sqlite3.Error, ValueError) as exc:
         _QUOTA_STATE["save_after"] = time.monotonic() + _QUOTA_SAVE_RETRY_SEC
-        _LOG.warning("Could not save the Codex quota snapshot (%s)", type(exc).__name__)
+        _LOG.warning("quota_snapshot_save_failed category=%s", type(exc).__name__)
     else:
         _QUOTA_STATE.update(save_pending=None, save_after=0)
 
@@ -419,7 +506,7 @@ async def account_rate_limits():
         with _QUOTA_LOCK:
             if not _QUOTA_RPC_WARNED:
                 _QUOTA_RPC_WARNED = True
-                _LOG.warning("Codex app-server account/rateLimits/read unavailable (%s)", type(exc).__name__)
+                _LOG.warning("quota_refresh_failed category=%s", type(exc).__name__)
         return None
 
 
@@ -2252,6 +2339,29 @@ def stop_dispatch(dispatch_id, run_token="", scope="", *, reason=""):
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
+    def handle_one_request(self):
+        _REQUEST_CONTEXT.request_id = uuid.uuid4().hex[:12]
+        _REQUEST_CONTEXT.action = "unknown"
+        return super().handle_one_request()
+
+    def log_message(self, format, *args):
+        # Never persist the default request line: it includes the raw path and query.
+        return
+
+    def log_request(self, code="-", size="-"):
+        try:
+            status = int(code)
+        except (TypeError, ValueError):
+            status = "-"
+        _REQUEST_CONTEXT.action = _request_action(self.command, self.path)
+        _LOG.info("http_request action=%s status=%s", _REQUEST_CONTEXT.action, status)
+
+    def log_error(self, format, *args):
+        status = args[0] if args and isinstance(args[0], int) else 0
+        level = logging.WARNING if status >= 500 else logging.INFO
+        _LOG.log(level, "http_error action=%s status=%s",
+                 getattr(_REQUEST_CONTEXT, "action", "unknown"), status or "-")
+
     def parse_request(self):
         if not super().parse_request():
             return False
@@ -2296,12 +2406,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
-        action = {"/api/language": "language", "/api/conversation/delete": "delete", "/api/dispatch/stop": "stop",
-                  "/api/projects": "projects",
-                  "/api/dispatch/confirm": "confirm", "/api/dispatch/settings": "settings",
-                  "/api/dispatch/continue": "continue", "/api/dispatch/steer": "steer",
-                  "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
-                  "/api/update/install": "update", "/api/update/cli": "update", "/api/update/dismiss": "update"}.get(self.path)
+        action = _POST_ACTIONS.get(urlsplit(self.path).path)
+        _REQUEST_CONTEXT.action = action or "unregistered"
+        request_id = getattr(_REQUEST_CONTEXT, "request_id", "") or uuid.uuid4().hex[:12]
         reply_action = action in ("continue", "question_reply", "steer")
         dispatch_action = action in ("confirm", "settings")
         if not action:
@@ -2401,6 +2508,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             else:
                 result = updates.update_result(updates.monitor.acknowledge, data.get("from_version"), data.get("to_version"))
         except (OSError, ValueError, sqlite3.Error) as exc:
+            # Only the audited category and correlation ID belong in the log; the
+            # user-facing message stays in the response.
+            _LOG.warning("request_failed action=%s category=%s request_id=%s",
+                         action, type(exc).__name__, request_id)
             result = {"error": str(exc)}
             if getattr(exc, "code", None):
                 result["code"] = exc.code
@@ -2411,14 +2522,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.update_json(result, status)
 
     def do_GET(self):
+        _REQUEST_CONTEXT.action = _request_action("GET", self.path)
         url = urlsplit(self.path)
         if url.path == "/api/health":
-            self.update_json({
+            health = {
                 "ready": True, "service": monitor_runtime.SERVICE, "service_id": monitor_runtime.service_id(),
                 "protocol": monitor_runtime.PROTOCOL, "build": _HEALTH_BUILD,
                 "data_root": str(CODEX_HOME),
                 "port": self.server.server_address[1], "pid": os.getpid(),
-            })
+            }
+            log_status = diagnostics_log_status()
+            if log_status["degraded"]:
+                # Absence of this field means the diagnostic log is healthy.
+                health["diagnostics"] = {"logging": "degraded",
+                                         "category": log_status["reason"] or "unknown"}
+            self.update_json(health)
             return
         if url.path == "/api/update":
             query = parse_qs(url.query)
@@ -2491,10 +2609,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 fp = hashlib.sha256(json.dumps(
                     [language, query, sid, did, selected, preview, history_scope, files]).encode()).hexdigest()
                 if not force_scan and fp == get("last_fingerprint"):
+                    sandbox = routing.dispatch_sandbox_state()
                     data = {"language": language, "changed": False, "fingerprint": fp, "server_time_ms": routing.now_ms(),
                             "history_scope": history_scope, "supports_history_scope": True,
                             "conversation_id": selected or "",
-                            "capabilities": monitor_actions.CAPABILITIES}
+                            "capabilities": monitor_actions.CAPABILITIES,
+                            "sandbox": sandbox, "write_sandbox": sandbox["write"]}
                 else:
                     if history_scope == "current":
                         # The conversation filter runs before the query and the
@@ -2519,6 +2639,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 agy_quota=agy_snapshot)
                     if monitor_context.resolve()["host"] == "dsh":
                         data.update(monitor_actions.panel_context(selected or ""))
+                    sandbox = routing.dispatch_sandbox_state()
+                    data.update(sandbox=sandbox, write_sandbox=sandbox["write"])
                     data["supports_history_previews"] = True
                     if preview and not did:
                         history_previews(data, sid)
@@ -2537,17 +2659,36 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+class DashboardHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # Handler threads carry request bodies and prompts; log only the category.
+        category = sys.exc_info()[0]
+        _LOG.error("http_handler_error action=%s category=%s request_id=%s",
+                   getattr(_REQUEST_CONTEXT, "action", "unknown"),
+                   category.__name__ if category else "Unknown",
+                   getattr(_REQUEST_CONTEXT, "request_id", "-"))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int)
     args = parser.parse_args()
     port = monitor_runtime.load_runtime()["port"] if args.port is None else args.port
-    with ThreadingHTTPServer(("127.0.0.1", port), DashboardHandler) as server:
-        if monitor_context.resolve()["data_mode"] != "shared":
-            routing.migrate_existing_database()
-        monitor_runtime.service_id()
+    with DashboardHTTPServer(("127.0.0.1", port), DashboardHandler) as server:
+        # The port is bound, so long-lived diagnostics can move to the rotator.
+        configure_diagnostics_logging()
+        _install_thread_exception_logging()
+        try:
+            if monitor_context.resolve()["data_mode"] != "shared":
+                routing.migrate_existing_database()
+            monitor_runtime.service_id()
+        except BaseException as exc:
+            _LOG.error("startup result=failed category=%s", type(exc).__name__)
+            raise
+        _LOG.info("startup result=serving port=%s pid=%s build=%s protocol=%s",
+                  port, os.getpid(), _HEALTH_BUILD, monitor_runtime.PROTOCOL)
         if os.environ.get(monitor_runtime.STARTUP_STDERR_ENV) == "1":
-            # Release the inherited startup log before serving long-lived requests.
+            # Release the inherited startup log after the file handler is active.
             with open(os.devnull, "wb") as sink:
                 os.dup2(sink.fileno(), 2)
         server.serve_forever()

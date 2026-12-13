@@ -22,20 +22,27 @@ def chromium():
     return next((str(path) for path in candidates if path and Path(path).is_file()), None)
 
 
-def session(sid, conversation, dispatch, *, project='demo'):
+def session(sid, conversation, dispatch, *, project='demo', codex=False):
+    turn = {
+        'turn_id': f'turn-{sid}', 'dispatch_id': dispatch, 'conversation_id': conversation,
+        'executor': 'codex' if codex else 'dsh', 'status': 'completed', 'started_ms': 1765600000000,
+        'started_fmt': '2026-12-13 10:00:00', 'ended_fmt': '2026-12-13 10:00:03',
+        'duration_s': 3, 'model': 'gpt-5.2-codex' if codex else 'deepseek-v4-really-long-model-id-for-wrapping',
+        'effort': 'high', 'cwd': f'/{project}', 'prompt': f'task in {conversation}',
+        'final_message': 'done', 'files': [], 'events': [], 'cmd_count': 0,
+    }
+    if codex:
+        turn.update(native_session_id=f'native-{sid}', can_continue=True,
+                    compact_action={'state': 'idle', 'turn_id': f'action-{sid}'},
+                    codex_context={'used': 50_000, 'window': 200_000, 'updated_ms': 1765600000000})
     return {
         'session_id': sid, 'conversation_id': conversation, 'dispatch_ids': [dispatch],
-        'direction': 'ag_to_dsh', 'executor': 'dsh', 'project': project, 'project_key': f'/{project}',
-        'project_root': f'/{project}', 'cwd': f'/{project}', 'model': 'deepseek-chat', 'effort': 'high',
+        'direction': 'local_codex' if codex else 'ag_to_dsh', 'executor': 'codex' if codex else 'dsh',
+        'project': project, 'project_key': f'/{project}',
+        'project_root': f'/{project}', 'cwd': f'/{project}',
+        'model': turn['model'], 'effort': 'high',
         'tokens_used': 120, 'status': 'completed', 'updated_ms': 1765600000000,
-        'turns': [{
-            'turn_id': f'turn-{sid}', 'dispatch_id': dispatch, 'conversation_id': conversation,
-            'executor': 'dsh', 'status': 'completed', 'started_ms': 1765600000000,
-            'started_fmt': '2026-12-13 10:00:00', 'ended_fmt': '2026-12-13 10:00:03',
-            'duration_s': 3, 'model': 'deepseek-v4-really-long-model-id-for-wrapping',
-            'effort': 'high', 'cwd': f'/{project}', 'prompt': f'task in {conversation}',
-            'final_message': 'done', 'files': [], 'events': [], 'cmd_count': 0,
-        }],
+        'turns': [turn],
     }
 
 
@@ -45,6 +52,7 @@ class DshServer(BaseHTTPRequestHandler):
         'delete': False, 'preview_reason': '', 'preview_scope': '', 'commit_reason': '',
         'requests': [], 'deletes': [], 'polls': 0, 'remove': set(),
         'hidden': [], 'project_posts': [],
+        'compact': True, 'codex_session': False, 'sandbox': 'workspace-write', 'pending': False,
     }
 
     def log_message(self, *args):
@@ -67,8 +75,10 @@ class DshServer(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(self.panel)
             return
-        if url.path in ('/index.html', '/project.html'):
-            body = (HOST_PAGE if url.path == '/index.html' else PROJECT_HOST_PAGE).encode('utf-8')
+        if url.path in ('/index.html', '/project.html', '/policy.html'):
+            body = (HOST_PAGE if url.path == '/index.html'
+                    else PROJECT_HOST_PAGE if url.path == '/project.html'
+                    else POLICY_HOST_PAGE).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
@@ -84,6 +94,13 @@ class DshServer(BaseHTTPRequestHandler):
             for key in ('delete_enabled',):
                 if key in query:
                     self.state['delete'] = query[key][0] == '1'
+            for key in ('compact', 'codex_session', 'pending'):
+                if key in query:
+                    self.state[key] = query[key][0] == '1'
+                    self.state.setdefault('controls', []).append([key, self.state[key]])
+            if 'sandbox' in query:
+                self.state['sandbox'] = '' if query['sandbox'][0] == 'none' else query['sandbox'][0]
+                self.state.setdefault('controls', []).append(['sandbox', self.state['sandbox']])
             for key in ('preview_reason', 'preview_scope', 'commit_reason'):
                 if key in query:
                     self.state[key] = '' if query[key][0] == 'none' else query[key][0]
@@ -106,21 +123,38 @@ class DshServer(BaseHTTPRequestHandler):
             if scope not in ('all', 'current'):
                 self.send_json({'error': 'invalid scope', 'code': 'history_scope_invalid'}, 400)
                 return
-            current = session('s1', 'conv-a', 'd1')
+            codex = self.state['codex_session']
+            current = session('s1', 'conv-a', 'd1', codex=codex)
             rows = [current] if scope == 'current' else [current, session('s2', 'conv-b', 'd2', project='other')]
             rows = [row for row in rows if row['session_id'] not in self.state['remove']]
             hidden_keys = {item['key'] for item in self.state['hidden']}
             rows = [row for row in rows if row['project_key'] not in hidden_keys]
-            self.send_json({
+            sandbox_policy = self.state['sandbox'] or 'full-access'
+            payload = {
                 'language': 'zh-CN', 'changed': True, 'fingerprint': f'fp-{self.state["polls"]}',
                 'history_version': 3, 'conversation_id': 'conv-a', 'history_scope': scope,
                 'supports_history_scope': True, 'history_session_ids': [row['session_id'] for row in rows],
                 'route_executor': 'codex', 'sessions': rows, 'supports_history_previews': True,
                 'codex_model_policy': 'inherit_only', 'dsh_model_policy': 'inherit_only',
                 'executors': {key: {'available': True} for key in ('codex', 'dsh', 'claude', 'agy')},
-                'capabilities': {'dispatch': True, 'models': True, 'delete': self.state['delete']},
+                'capabilities': {'dispatch': True, 'models': True, 'delete': self.state['delete'],
+                                 'compact': self.state['compact']},
+                'sandbox': {
+                    'write': sandbox_policy, 'read_only': 'read-only', 'default': 'full-access',
+                    'executors': {
+                        'codex': {'workspace_write': True, 'full_access': True},
+                        'dsh': {'workspace_write': True, 'full_access': True},
+                        'claude': {'workspace_write': False, 'full_access': True},
+                        'agy': {'workspace_write': False, 'full_access': True},
+                    },
+                },
+                'write_sandbox': sandbox_policy,
                 **({'hidden_projects': self.state['hidden']} if self.state['hidden'] else {}),
-            })
+            }
+            if self.state['pending']:
+                payload['pending_choice'] = {'dispatch_id': 'pending-1', 'prompt': 'Write the fix',
+                                             'mode': 'write', 'cwd': '/demo'}
+            self.send_json(payload)
             return
         if url.path == '/api/projects':
             self.send_json({
@@ -180,7 +214,9 @@ class DshMonitorUiTests(unittest.TestCase):
     def setUp(self):
         DshServer.state = {'delete': False, 'preview_reason': '', 'preview_scope': '', 'commit_reason': '',
                            'requests': [], 'deletes': [], 'polls': 0, 'remove': set(),
-                           'hidden': [], 'project_posts': []}
+                           'hidden': [], 'project_posts': [],
+                           'compact': True, 'codex_session': False, 'sandbox': 'workspace-write',
+                           'pending': False}
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), DshServer)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -231,6 +267,23 @@ class DshMonitorUiTests(unittest.TestCase):
         self.assertTrue(any(body.get('action') == 'restore' for body in posts), posts)
         self.assertEqual([body for body in posts if body.get('action') == 'delete'],
                          [{'action': 'delete', 'key': '/demo'} for _ in range(2)])
+
+
+    @unittest.skipUnless(chromium(), 'Chromium browser is unavailable')
+    def test_compact_and_sandbox_follow_dsh_capabilities_at_both_widths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = subprocess.run([
+                chromium(), '--headless', '--disable-gpu', '--disable-background-networking',
+                '--no-first-run', '--no-sandbox', '--no-proxy-server', '--force-prefers-reduced-motion',
+                '--user-data-dir=' + str(Path(directory) / 'profile'), '--virtual-time-budget=60000', '--dump-dom',
+                f'http://127.0.0.1:{self.server.server_port}/policy.html',
+            ], capture_output=True, encoding='utf-8', errors='replace', timeout=90, check=True)
+        parser = ResultParser()
+        parser.feed(proc.stdout)
+        self.assertEqual(parser.result, 'passed', parser.result or proc.stderr[-3000:])
+        controls = DshServer.state['controls']
+        self.assertIn(['compact', False], controls)
+        self.assertIn(['sandbox', 'full-access'], controls)
 
 
 class ResultParser(HTMLParser):
@@ -434,6 +487,65 @@ async function run(){
     const body=await legacy.json();
     check(legacy.status===409 && body.code==='project_delete_disabled','legacy delete rejected '+lang);
   }
+}
+run().then(()=>document.body.dataset.result='passed',error=>document.body.dataset.result=String(error.stack));
+</script>'''
+
+POLICY_HOST_PAGE = r'''<!doctype html><meta charset="utf-8"><body data-result="starting">
+<iframe id="panel" style="width:1200px;height:720px;border:0"></iframe><script>
+const panel=document.querySelector('iframe');
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+function check(value,why){if(!value) throw Error(why)}
+async function until(condition,label){
+  for(let i=0;i<400;i++){if(await condition())return;await pause(25)}
+  throw Error('Waiting for '+label);
+}
+async function control(query){
+  const response=await fetch('/control?'+query);
+  check(response.ok,'control '+query);
+  await pause(60);
+}
+async function run(){
+  await control('reset=1&compact=1&codex_session=1&pending=0&sandbox=workspace-write');
+  panel.src='/dsh?readonly=0&lang=zh-CN';
+  await until(()=>panel.contentDocument?.querySelector('#codex-context'),'panel');
+  const doc=()=>panel.contentDocument, q=s=>doc().querySelector(s);
+  await until(()=>{const bar=q('#codex-context');return bar&&!bar.hidden},'context bar');
+  for(const width of [1200,360]){
+    panel.style.width=width+'px'; await pause(100);
+    const bar=q('#codex-context');
+    check(!bar.hidden,'context visible '+width);
+    bar.open=true; await pause(40);
+    const button=q('#ctx-compact');
+    check(button&&!button.hidden&&button.offsetWidth>0,'compact button '+width);
+    check(button.textContent.includes('压缩'),'compact label '+width);
+  }
+  await control('compact=0');
+  await until(()=>{const button=q('#ctx-compact');return button&&button.hidden},'compact hidden');
+  await control('compact=1&codex_session=0&pending=1&sandbox=workspace-write');
+  await until(()=>q('#first-choice')?.open,'choice dialog');
+  const note=()=>q('#choice-sandbox');
+  await until(()=>note()&&!note().hidden&&note().textContent.includes('工作区写入'),'sandbox note');
+  const claude=q('[data-pick="claude"]'), agy=q('[data-pick="agy"]'), codex=q('[data-pick="codex"]');
+  check(claude.disabled&&agy.disabled,'unsupported executors disabled');
+  check(!codex.disabled,'supported executor enabled');
+  check(claude.title.includes('不支持工作区写入'),'claude reason: '+claude.title);
+  for(const width of [1200,360]){
+    panel.style.width=width+'px'; await pause(100);
+    const hint=note(), dialog=q('#first-choice');
+    check(!hint.hidden&&hint.textContent.includes('工作区写入'),'sandbox note '+width);
+    check(hint.getBoundingClientRect().right<=dialog.getBoundingClientRect().right+1,'note fits '+width);
+    check(hint.getBoundingClientRect().height>0,'note readable '+width);
+  }
+  q('#defer-dsh-choice').click();
+  await until(()=>!q('#first-choice').open&&!q('#reopen-choice').hidden,'deferred choice');
+  check(q('#reopen-choice').textContent.includes('工作区写入'),'reopen policy: '+q('#reopen-choice').textContent);
+  check(q('#reopen-choice').title.includes('不支持工作区写入'),'reopen reason: '+q('#reopen-choice').title);
+  q('#reopen-choice').click();
+  await until(()=>q('#first-choice').open,'reopened dialog');
+  await control('sandbox=full-access');
+  await until(()=>note().textContent.includes('完全访问'),'full access note');
+  check(!claude.disabled&&!agy.disabled,'full access enables every executor');
 }
 run().then(()=>document.body.dataset.result='passed',error=>document.body.dataset.result=String(error.stack));
 </script>'''

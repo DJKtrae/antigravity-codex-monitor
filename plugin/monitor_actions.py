@@ -8,7 +8,7 @@ import model_catalog
 import routing
 
 
-CAPABILITIES = {"dispatch": True, "models": True, "delete": True,
+CAPABILITIES = {"dispatch": True, "models": True, "delete": True, "compact": True,
                 "agy_models": True, "agy_quota": True}
 
 

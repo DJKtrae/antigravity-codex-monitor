@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 from pathlib import Path
 import socket
@@ -9,9 +10,11 @@ import subprocess
 import sys
 import tempfile
 from threading import Barrier, Thread
+import time
 import unittest
 from unittest.mock import patch
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from uuid import UUID
 
 
@@ -158,6 +161,87 @@ class MonitorRuntimeTests(unittest.TestCase):
             probe.return_value = (1234, None)
             self.assertTrue(runtime.ensure_running(sys.executable, "dashboard_server.py")["reused"])
             self.assertEqual(runtime.load_runtime(), {"port": 18424})
+
+    def test_daemon_log_rotates_and_redacts_after_startup_pipe_closes(self):
+        import dashboard_server as dashboard
+
+        log_path = self.home / "CodexMonitor" / "monitor.log"
+        try:
+            status = dashboard.configure_diagnostics_logging(path=log_path, max_bytes=256,
+                                                             backup_count=3, force=True)
+            self.assertFalse(status["degraded"], status)
+            logger = logging.getLogger("monitor-runtime-test")
+            for index in range(40):
+                logger.info("rotation_probe index=%s payload=%s", index, "x" * 32)
+            handler = dashboard._DIAGNOSTICS_HANDLER
+            self.assertEqual(handler.maxBytes, 256)
+            self.assertEqual(handler.backupCount, 3)
+            handler.flush()
+            self.assertTrue(log_path.is_file())
+            self.assertTrue(log_path.with_name("monitor.log.1").is_file())
+            rotated = log_path.with_name("monitor.log.1").read_text(encoding="utf-8")
+            self.assertIn("rotation_probe", rotated)
+        finally:
+            root = logging.getLogger()
+            if dashboard._DIAGNOSTICS_HANDLER is not None:
+                root.removeHandler(dashboard._DIAGNOSTICS_HANDLER)
+                dashboard._DIAGNOSTICS_HANDLER.close()
+                dashboard._DIAGNOSTICS_HANDLER = None
+            dashboard._DIAGNOSTICS_STATE.update(configured=False, degraded=False, reason="", path=None)
+
+        # A blocked runtime directory degrades instead of aborting startup.
+        blocker = self.home / "blocked"
+        blocker.write_text("not a directory", encoding="utf-8")
+        degraded = dashboard.configure_diagnostics_logging(path=blocker / "monitor.log", force=True)
+        self.assertTrue(degraded["degraded"])
+        self.assertEqual(degraded["reason"], "FileExistsError")
+        self.assertEqual(dashboard.diagnostics_log_status()["degraded"], True)
+        dashboard._DIAGNOSTICS_STATE.update(configured=False, degraded=False, reason="", path=None)
+
+        dashboard_server = ROOT / "plugin" / "dashboard_server.py"
+        port = free_port()
+        env = {**os.environ, "LOCALAPPDATA": str(self.home), "CODEX_HOME": str(self.home / "codex"),
+               runtime.STARTUP_STDERR_ENV: "1", "PYTHONIOENCODING": "utf-8"}
+        child = subprocess.Popen([sys.executable, str(dashboard_server), "--port", str(port)], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(child.stderr.close)
+        self.addCleanup(child.wait, 10)
+        self.addCleanup(child.kill)
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1) as response:
+                    self.assertEqual(json.load(response)["ready"], True)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+        secret = "SUPERSECRET_QUERY_AND_PROMPT"
+        with urlopen(f"http://127.0.0.1:{port}/api/state?query={secret}&preview=1", timeout=5) as response:
+            response.read()
+        post = Request(f"http://127.0.0.1:{port}/api/dispatch/compact",
+                       data=json.dumps({"conversation_id": "chat", "dispatch_id": "d1",
+                                        "prompt": secret}).encode(),
+                       headers={"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}",
+                                "X-Monitor-Action": "compact", "Content-Type": "application/json"},
+                       method="POST")
+        try:
+            urlopen(post, timeout=5).read()
+        except HTTPError:
+            pass
+        try:
+            urlopen(f"http://127.0.0.1:{port}/api/unknown?token={secret}", timeout=5).read()
+        except HTTPError:
+            pass
+        child.terminate()
+        child.wait(10)
+        text = (self.home / "CodexMonitor" / "monitor.log").read_text(encoding="utf-8")
+        self.assertIn("http_request action=state", text)
+        self.assertIn("http_request action=not_found", text)
+        self.assertIn("request_failed action=compact", text)
+        self.assertNotIn(secret, text)
+        self.assertNotIn("/api/state?", text)
 
     def test_context_uses_host_override_and_home_resolvers(self):
         with patch.dict(os.environ, {"USERPROFILE": str(self.home), "HOME": str(self.home),

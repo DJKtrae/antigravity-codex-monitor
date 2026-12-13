@@ -11,7 +11,7 @@ type Failure = Error & {code?: string; reason?: string};
 export function wireConversationMenu(find: (sid: string) => Target | undefined,
     request: (target: Target, confirmation: string) => Promise<DeleteReply>,
     deleted: (target: Target, ids: string[]) => void, requestStop: (run: StopTarget) => Promise<void>,
-    allowStop = true, refreshList?: () => void) {
+    allowStop: boolean | (() => boolean) = true, refreshList?: () => void) {
   const menu = document.getElementById('conversation-menu');
   const dialog = document.getElementById('delete-dialog') as HTMLDialogElement | null;
   if (!menu || !dialog) return;
@@ -41,7 +41,8 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
   let previewSeq = 0;
   let deleting = false;
   let confirmingStop = false;
-  stop.hidden = !allowStop;
+  const stopAllowed = () => typeof allowStop === 'function' ? allowStop() : allowStop;
+  stop.hidden = !stopAllowed();
   const confirmLabel = (mode?: 'monitor_only') => mode === 'monitor_only' ? tr("删除 Monitor 记录") : tr("永久删除");
   const menuButtons = () => [...menu!.querySelectorAll<HTMLButtonElement>('button')]
     .filter(button => !button.hidden && !button.disabled);
@@ -125,6 +126,7 @@ export function wireConversationMenu(find: (sid: string) => Target | undefined,
     return true;
   }
   function refresh() {
+    stop.hidden = !stopAllowed();
     const latest = target ? find(target.session_id) : undefined;
     if (dialog!.open) {
       // A revoked capability or an ambiguous/replaced row invalidates the

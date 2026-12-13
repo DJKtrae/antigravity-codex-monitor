@@ -108,8 +108,11 @@ type Session = {
   turns: Turn[];
 };
 type HiddenProject = {key: string; name?: string; root?: string; source?: string; hidden_ms?: number};
+type SandboxSupport = {executor?: string; workspace_write?: boolean; full_access?: boolean; reason?: string};
+type SandboxState = {default?: string; write?: string | null; read_only?: string; error?: string;
+  executors?: Partial<Record<Executor, SandboxSupport>>};
 type DashboardState = {
-  capabilities?: {dispatch?: boolean; models?: boolean; delete?: boolean; agy_models?: boolean; agy_quota?: boolean};
+  capabilities?: {dispatch?: boolean; models?: boolean; delete?: boolean; compact?: boolean; agy_models?: boolean; agy_quota?: boolean};
   hidden_projects?: HiddenProject[];
   supports_history_previews?: boolean;
   supports_history_scope?: boolean;
@@ -121,6 +124,7 @@ type DashboardState = {
   history_query?: string;
   history_session_ids?: string[];
   write_sandbox?: string;
+  sandbox?: SandboxState;
   configured_fast?: boolean | null;
   conversation_id?: string;
   route_executor?: Executor | null;
@@ -160,12 +164,15 @@ const pageParams: {get(key: string): string | null} = typeof URLSearchParams ===
   ? {get: () => null}
   : new URLSearchParams(typeof location === 'undefined' ? '' : location.search);
 const forceReadOnly = pageParams.get('readonly') === '1';
-// DSH uses the dispatch API only for the actions advertised by /api/state.
-const readOnly = isDshPanel || forceReadOnly;
+// DSH uses the dispatch API only for the actions advertised by /api/state, so
+// write surfaces ask dispatchEnabled() instead of blanket-locking this panel.
+const readOnly = forceReadOnly;
 let demoMode = false;
 let showHiddenProjects = false;
 const projectHideIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.8 10S5.6 5.6 10 5.6s7.2 4.4 7.2 4.4-2.8 4.4-7.2 4.4S2.8 10 2.8 10Z"/><circle cx="10" cy="10" r="2.1"/><path d="M3.6 3.6l12.8 12.8"/></svg>';
-let panelLanguage = readOnly ? pageParams.get('lang') : null;
+// The DSH host pins the iframe language in the URL; a read-only direct page
+// has no server write path for it either.
+let panelLanguage = isDshPanel || readOnly ? pageParams.get('lang') : null;
 let lastReadOnlySync = 0;
 let readOnlySyncFailed = false;
 
@@ -175,6 +182,52 @@ function dispatchEnabled(): boolean {
 
 function modelSettingsEnabled(): boolean {
   return dispatchEnabled() && (!isDshPanel || state.capabilities?.models === true);
+}
+
+const DEFAULT_WORKSPACE_WRITE: Record<Executor, boolean> = {codex: true, dsh: true, claude: false, agy: false};
+
+function writeSandboxPolicy(): string | null {
+  if (state.sandbox) return state.sandbox.write ?? null;
+  return state.write_sandbox ?? 'full-access';
+}
+
+function workspaceWriteSupported(executor: Executor): boolean {
+  const support = state.sandbox?.executors?.[executor];
+  return support?.workspace_write ?? DEFAULT_WORKSPACE_WRITE[executor];
+}
+
+function sandboxPolicyLabel(policy: string | null): string {
+  if (policy === 'workspace-write') return tr('工作区写入（workspace-write）');
+  if (policy === 'full-access') return tr('完全访问（full-access）');
+  if (policy === 'read-only') return tr('只读（read-only）');
+  return tr('未知（配置无效）');
+}
+
+function sandboxPolicyShort(policy: string | null): string {
+  if (policy === 'workspace-write') return tr('工作区写入');
+  if (policy === 'full-access') return tr('完全访问');
+  if (policy === 'read-only') return tr('只读');
+  return tr('未知');
+}
+
+function sandboxNoteText(pending: NonNullable<DashboardState['pending_choice']>): string {
+  if (pending.mode !== 'write') return tr('本单为只读任务，不写入工作区。');
+  const policy = writeSandboxPolicy();
+  if (policy === 'workspace-write') {
+    const blocked = executors.filter(key => !workspaceWriteSupported(key)).map(executorLabel);
+    if (blocked.length) {
+      return tr('写入沙盒：{0}。{1} 不支持工作区写入，请选择其他执行器或只读任务。',
+        sandboxPolicyLabel(policy), blocked.join(language === 'en' ? ', ' : '、'));
+    }
+  }
+  return tr('写入沙盒：{0}。', sandboxPolicyLabel(policy));
+}
+
+// The compact action is a write, and a DSH host must explicitly advertise it.
+function compactEnabled(): boolean {
+  if (!dispatchEnabled()) return false;
+  const advertised = state.capabilities?.compact;
+  return isDshPanel ? advertised === true : advertised !== false;
 }
 
 function dshConversationBound(): boolean {
@@ -1270,7 +1323,7 @@ let confirmCompact = '';
 let compactError = '';
 
 async function requestCompact(turn: Turn, operation: CompactOperation, key: string): Promise<void> {
-  if (readOnly || !turn.compact_action || compactPending.has(key)) return;
+  if (!compactEnabled() || !turn.compact_action || compactPending.has(key)) return;
   compactPending.add(key);
   confirmCompact = compactError = '';
   const args = {dispatch_id:turn.dispatch_id, conversation_id:turn.conversation_id,
@@ -1310,7 +1363,8 @@ function renderContext(turn?: Turn, executor?: Executor): void {
   const context = executor === 'codex' ? turn?.codex_context : undefined;
   const {used, window: limit, updated_ms, compactions = 0} = context || {};
   const action = executor === 'codex' && turn?.dispatch_id && turn.native_session_id && turn.conversation_id
-    && (!hostConversation || turn.conversation_id === hostConversation) && !demoMode && !readOnly ? turn.compact_action : undefined;
+    && (!hostConversation || turn.conversation_id === hostConversation) && !demoMode && compactEnabled()
+    ? turn.compact_action : undefined;
   const running = turn?.status === 'running' || !!turn?.worker_running;
   const compacting = action?.state === 'running' || (context?.compacting && running);
   const queued = action?.state === 'queued';
@@ -1511,6 +1565,7 @@ function selectSession(sessionId: string | null): void {
 function syncRouteUi(executor?: Executor, status?: string, multitask = false): void {
   const control = document.getElementById('route-control');
   if (!control) return;
+  if (dispatchEnabled()) delete document.documentElement.dataset.readonly;
   if (isDshPanel) document.getElementById('readonly-badge')!.hidden = dispatchEnabled();
   if (!dispatchEnabled()) {
     for (const id of ['route-control', 'empty-model-actions', 'reopen-choice', 'route-notice', 'mixed-route']) {
@@ -1660,22 +1715,39 @@ function syncRouteUi(executor?: Executor, status?: string, multitask = false): v
   }
   const show = waiting && !sendingTo && !verifying && deferredDispatch !== pending!.dispatch_id;
   reopen.hidden = !waiting || show || !!sendingTo || verifying;
+  const sandboxSummary = pending ? sandboxNoteText(pending) : '';
+  reopen.textContent = pending
+    ? tr("待派任务 · 选择执行器") + ' · ' + (pending.mode === 'write'
+      ? sandboxPolicyShort(writeSandboxPolicy()) : tr("只读"))
+    : tr("待派任务 · 选择执行器");
+  reopen.title = sandboxSummary;
+  reopen.setAttribute('aria-description', sandboxSummary);
   document.getElementById('choice-summary')!.textContent = pending?.prompt || '';
   const choiceFollowup = document.getElementById('choice-followup');
   if (choiceFollowup) choiceFollowup.textContent = pending?.followup_mode ? tr("本单跟进 · {0}", followupLabel(pending.followup_mode)) : '';
   const workspaceHint = document.getElementById('choice-worktree');
   if (workspaceHint) workspaceHint.hidden = pending?.mode !== 'write';
+  const sandboxNote = document.getElementById('choice-sandbox');
+  if (sandboxNote) {
+    sandboxNote.hidden = !pending;
+    sandboxNote.textContent = sandboxSummary;
+  }
+  const workspaceWriteBlocked = !!pending && pending.mode === 'write' && writeSandboxPolicy() === 'workspace-write';
   document.querySelectorAll<HTMLButtonElement>('[data-route-pick], [data-pick]').forEach((btn) => {
     const key = (btn.dataset.pick || btn.dataset.routePick) as Executor;
     const info = state.executors?.[key];
+    const unsupported = workspaceWriteBlocked && !workspaceWriteSupported(key);
     btn.disabled = !bound || choiceBusy || !!(btn.dataset.pick && (sendingTo || verifying))
-      || ((key === 'claude' || key === 'agy') && !info?.available) || info?.available === false || !!(btn.dataset.pick && ((key !== 'codex' && requested) || (key !== 'dsh' && pending?.requested_dsh_model)));
+      || ((key === 'claude' || key === 'agy') && !info?.available) || info?.available === false || unsupported
+      || !!(btn.dataset.pick && ((key !== 'codex' && requested) || (key !== 'dsh' && pending?.requested_dsh_model)));
     if (btn.dataset.routePick) {
       btn.setAttribute('aria-pressed', String(route === key));
-      btn.dataset.unavailable = String(info?.available === false);
+      btn.dataset.unavailable = String(info?.available === false || unsupported);
     }
     const destination = btn.dataset.routePick ? tr("下一个派发任务给 ") + executorLabel(key) : executorLabel(key);
-    btn.title = info?.available === false ? info.reason || tr("不可用") : destination;
+    btn.title = unsupported
+      ? tr("{0} 不支持工作区写入，请选择只读任务或切换执行器。", executorLabel(key))
+      : info?.available === false ? info.reason || tr("不可用") : destination;
     if (btn.dataset.routePick) btn.setAttribute('aria-label', destination);
   });
   const missing = bound && state.executors ? Object.values(state.executors).filter(e => !e.available) : [];
@@ -1889,7 +1961,7 @@ function waitingBadge(session: Session): string {
 }
 
 function renderQuestionNotices(): void {
-  if (readOnly) return;
+  if (!dispatchEnabled()) return;
   const bar = document.getElementById('question-notices');
   if (!bar) return;
   const notices = state.pending_questions || [];
@@ -2015,7 +2087,7 @@ function questionCards(turn: Turn, owned: boolean): string {
       cards.push(submittedQuestionCard(draft.receipt));
       continue;
     }
-    if (readOnly) continue;
+    if (!dispatchEnabled()) continue;
     const questions = (q?.questions || []).map((item, i) => {
       const approval = q?.source === 'codex_approval';
       const title = approval ? approvalQuestion(questionTitle(item), item.approval_label_lines) : questionTitle(item);
@@ -2335,7 +2407,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
               </details>`;
           })
           .join('') + governanceRow
-      : governanceRow || `<div class="empty-side">${tr(readOnly ? "暂无本机会话" : "暂无历史派单")}</div>`;
+      : governanceRow || `<div class="empty-side">${tr(!dispatchEnabled() ? "暂无本机会话" : "暂无历史派单")}</div>`;
 
     if (sideHtml !== wideListHtml) {
       const previous = document.activeElement as HTMLElement | null;
@@ -2404,7 +2476,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
   const now = displayTime();
   renderMultiTaskDeck(cohort, retainedMeters, now);
 
-  const currentFollowup = readOnly ? null : document.getElementById('followup-current');
+  const currentFollowup = !dispatchEnabled() ? null : document.getElementById('followup-current');
   if (!sess) {
     renderContext();
     if (currentFollowup) currentFollowup.textContent = followupLabel(state.pending_choice?.followup_mode ?? (demoMode ? state.followup_mode : undefined));
@@ -2420,8 +2492,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     feedEl.innerHTML = `
       <div class="empty-chat">
         <div class="empty-emblem">✦</div>
-        <div class="empty-title">${tr(readOnly ? "暂无本机会话" : "暂无执行记录")}</div>
-        <div class="empty-sub">${tr(readOnly ? "本机 Codex 保存会话后，会显示在这里。" : "任务启动后，这里会显示执行过程和回复。")}</div>
+        <div class="empty-title">${tr(!dispatchEnabled() ? "暂无本机会话" : "暂无执行记录")}</div>
+        <div class="empty-sub">${tr(!dispatchEnabled() ? "本机 Codex 保存会话后，会显示在这里。" : "任务启动后，这里会显示执行过程和回复。")}</div>
       </div>`;
     return;
   }
@@ -2725,7 +2797,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
             ${execSpeaker}
 
             <div class="exec-content ${executorOnRight ? 'exec-align-right' : 'exec-align-left'}">
-              ${!readOnly && (received.status === 'running' || received.worker_running) && received.cancel_token && received.dispatch_id ? `<details class="workspace-path" data-key="${esc(cancelKey)}" ${expandedKeys.has(cancelKey) ? 'open' : ''}>
+              ${dispatchEnabled() && (received.status === 'running' || received.worker_running) && received.cancel_token && received.dispatch_id ? `<details class="workspace-path" data-key="${esc(cancelKey)}" ${expandedKeys.has(cancelKey) ? 'open' : ''}>
                 <summary>${tr("中止本单")}</summary><button type="button" class="older-events" data-stop-job="${esc(received.dispatch_id)}" data-run="${esc(received.cancel_token)}"${stopState?.pending ? ' disabled' : ''}>${esc(stopState?.message || tr("确认中止这笔 {0} 任务", executorName))}</button></details>` : ''}
               ${t.workspace_kind === 'worktree' ? `<details class="workspace-path" data-key="${esc(tKey)}:worktree" ${expandedKeys.has(tKey + ':worktree') ? 'open' : ''}><summary>${tr("本对话的 Git 工作副本")}</summary><code>${esc(t.cwd)}</code></details>` : ''}
               ${usageDetails(t.tokens, t === latest ? sess.tokens_used : undefined, tKey + ':usage')}
@@ -2764,7 +2836,7 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
 
       const parent = received.dispatch_id;
       const owned = received.conversation_id && (!hostConversation || received.conversation_id === hostConversation);
-      const composing = !readOnly && parent && owned && !received.pending_questions?.length && (canContinue(received) ||
+      const composing = dispatchEnabled() && parent && owned && !received.pending_questions?.length && (canContinue(received) ||
         (received === latest && (received.worker_running || received.status === 'running')) || replyDrafts.has(parent));
       return `<div class="round-pair${finishing ? ' finishing-turn' : ''}" data-executor="${executor}"${received.origin ? ` data-origin="${esc(received.origin)}"` : ''}>${agBubble}${codexBubble}
         ${parent && received.conversation_id ? questionCards(received, !!owned) : ''}
@@ -3317,7 +3389,7 @@ async function pollNow(): Promise<void> {
       }
     }
     quietPolls = data.changed === false ? Math.min(6, quietPolls + 1) : 0;
-    if (readOnly) {
+    if (!dispatchEnabled()) {
       lastReadOnlySync = Date.now();
       if (readOnlySyncFailed) {
         showReadOnlySyncError(false);
@@ -3342,7 +3414,7 @@ async function pollNow(): Promise<void> {
         historyScopeFailed = tr("切换历史范围失败，请重试");
         syncHistoryScopeControls();
       }
-      if (readOnly && !readOnlySyncFailed) {
+      if (!dispatchEnabled() && !readOnlySyncFailed) {
         showReadOnlySyncError(true);
         if (isDshPanel) render();
       }
@@ -3391,8 +3463,8 @@ async function chooseLanguage(next: Language): Promise<void> {
   const dialog = document.getElementById('language-dialog') as HTMLDialogElement;
   if (savingLanguage) return;
   if (next === language) { dialog.close(); return; }
-  if (demoMode || readOnly) {
-    if (readOnly) panelLanguage = next;
+  if (demoMode || !dispatchEnabled()) {
+    if (!dispatchEnabled()) panelLanguage = next;
     state.language = next;
     displayLanguage(next);
     dialog.close();
@@ -3415,6 +3487,7 @@ async function chooseLanguage(next: Language): Promise<void> {
     }
     if (saved?.language !== next) throw Error();
     displayLanguage(next);
+    if (isDshPanel) panelLanguage = next;
     dialog.close();
   } catch {
     error.textContent = tr('保存语言失败，请重试。');
@@ -4619,7 +4692,7 @@ function resolveConversationTarget(sid: string): Target | undefined {
   const owner = turnOwner(session, turn);
   if (!owner) return;
   const running = turn.status === 'running' || turn.worker_running;
-  const stop = !readOnly && running && !!turn.cancel_token
+  const stop = dispatchEnabled() && running && !!turn.cancel_token
     ? {dispatch_id: turn.dispatch_id, run_token: turn.cancel_token, conversation_id: owner, all_history: allHistory}
     : undefined;
   return {
@@ -4769,7 +4842,7 @@ function wireControls(): void {
   });
   feed?.addEventListener('submit', event => {
     event.preventDefault();
-    if (readOnly) return;
+    if (!dispatchEnabled()) return;
     const form = event.target as HTMLFormElement;
     if (form.dataset.question) void sendQuestion(form);
     else void sendReply(form);
@@ -4794,7 +4867,7 @@ function wireControls(): void {
   // so it must not decide whether the document-level delegate exists.
   refreshConversationMenu = wireConversationMenu(
     sid => demoMode ? undefined : resolveConversationTarget(sid),
-    requestConversationDeletion, applyConversationDeletion, requestStop, !readOnly,
+    requestConversationDeletion, applyConversationDeletion, requestStop, () => dispatchEnabled(),
     () => { lastFingerprint = ''; void pollNow(); });
   const codexIcon = document.getElementById('route-codex-icon');
   if (codexIcon) codexIcon.innerHTML = MINI_OPENAI_SVG;
@@ -4813,7 +4886,7 @@ function wireControls(): void {
       return;
     }
     const stop = (event.target as Element).closest<HTMLButtonElement>('[data-stop-job]');
-    if (stop && !readOnly) {
+    if (stop && dispatchEnabled()) {
       const token = stop.dataset.run!;
       if (stopFeedback.get(token)?.pending) return;
       stopFeedback.set(token, {pending:true, message:tr("正在中止…")});
@@ -5103,16 +5176,16 @@ async function boot(): Promise<void> {
     document.getElementById('choice-host')!.textContent = 'DSH';
     document.getElementById('choice-source')!.innerHTML = DSH_SVG;
   }
-  if (readOnly) {
+  if (!dispatchEnabled()) {
     document.documentElement.dataset.readonly = 'true';
     document.getElementById('readonly-badge')!.hidden = false;
     document.getElementById('readonly-retry')!.onclick = () => { void pollNow(); };
-    if (panelLanguage === 'en' || panelLanguage === 'zh-CN') translateShell(panelLanguage);
-    else panelLanguage = null;
-    if (window.parent !== window) {
-      window.parent.postMessage('codex-monitor/ready', '*');
-      if (forceReadOnly) window.parent.postMessage('codex-monitor/readonly-ready', '*');
-    }
+  }
+  if (panelLanguage === 'en' || panelLanguage === 'zh-CN') translateShell(panelLanguage);
+  else panelLanguage = null;
+  if (isDshPanel && window.parent !== window) {
+    window.parent.postMessage('codex-monitor/ready', '*');
+    if (forceReadOnly) window.parent.postMessage('codex-monitor/readonly-ready', '*');
   }
   if (demoMode) {
     const now = Date.now();
@@ -5249,7 +5322,7 @@ async function boot(): Promise<void> {
     return;
   }
   render();
-  if (!readOnly) releasePanel = wireUpdates(updateRequest);
+  if (!isDshPanel && !readOnly) releasePanel = wireUpdates(updateRequest);
   const releaseDialog = document.getElementById('release-dialog')!;
   releaseDialog.onclose = () => { if (state.pending_choice) render(); };
   const releaseLink = document.getElementById('release-link') as HTMLAnchorElement;

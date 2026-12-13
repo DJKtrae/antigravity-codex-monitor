@@ -1052,6 +1052,39 @@ class DispatchTests(unittest.TestCase):
         self.assertTrue(successor["prompt"].endswith(job["prompt"]))
         self.assertEqual(trace["handoff_from"], "session-a")
 
+    def test_dispatch_sandbox_exposes_policy_without_changing_defaults(self):
+        variable = "ANTIGRAVITY_MONITOR_WRITE_SANDBOX"
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(variable, None)
+            self.assertEqual(routing.dispatch_sandbox("write"), "full-access")
+            self.assertEqual(routing.dispatch_sandbox("read-only"), "read-only")
+            state = routing.dispatch_sandbox_state()
+            self.assertEqual(state["write"], "full-access")
+            self.assertEqual(state["default"], "full-access")
+            self.assertTrue(state["executors"]["codex"]["workspace_write"])
+            self.assertTrue(state["executors"]["dsh"]["workspace_write"])
+            self.assertFalse(state["executors"]["claude"]["workspace_write"])
+            self.assertFalse(state["executors"]["agy"]["workspace_write"])
+
+        with patch.dict(os.environ, {variable: "workspace-write"}):
+            state = routing.dispatch_sandbox_state()
+            self.assertEqual(state["write"], "workspace-write")
+            rejection = routing.sandbox_rejection("claude", "workspace-write")
+            self.assertEqual(rejection["code"], "sandbox_unsupported")
+            self.assertEqual(rejection["executor"], "claude")
+            self.assertIn("工作区写入", rejection["reason"])
+            self.assertEqual(routing.sandbox_rejection("agy", "workspace-write")["executor"], "agy")
+            self.assertIsNone(routing.sandbox_rejection("codex", "workspace-write"))
+            self.assertIsNone(routing.sandbox_rejection("dsh", "workspace-write"))
+            # Read-only and the default full-access policy never reject an executor.
+            self.assertIsNone(routing.sandbox_rejection("claude", "read-only"))
+            self.assertIsNone(routing.sandbox_rejection("agy", "full-access"))
+
+        with patch.dict(os.environ, {variable: "invalid"}):
+            self.assertEqual(routing.dispatch_sandbox_state()["error"], "invalid_configuration")
+            with self.assertRaises(ValueError):
+                routing.dispatch_sandbox("write")
+
     def test_write_sandbox_reaches_both_executors_on_launch_and_resume(self):
         variable = "ANTIGRAVITY_MONITOR_WRITE_SANDBOX"
         for configured in (None, "workspace-write", "full-access"):

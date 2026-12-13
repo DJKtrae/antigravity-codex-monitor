@@ -508,5 +508,15 @@
   "任务归属已变化，请刷新历史并重新选择": "The task's conversation changed. Refresh history and select it again.",
   "确认已过期，请重新核对": "Confirmation expired. Review again.",
   "执行器：{0} · 所属对话：{1}": "Executor: {0} · Conversation: {1}",
-  "任务运行中，结束后可删除": "This task is running. Delete it after it finishes."
+  "任务运行中，结束后可删除": "This task is running. Delete it after it finishes.",
+  "工作区写入（workspace-write）": "Workspace write (workspace-write)",
+  "完全访问（full-access）": "Full access (full-access)",
+  "只读（read-only）": "Read-only (read-only)",
+  "未知（配置无效）": "Unknown (invalid configuration)",
+  "工作区写入": "Workspace write",
+  "完全访问": "Full access",
+  "写入沙盒：{0}。": "Write sandbox: {0}.",
+  "写入沙盒：{0}。{1} 不支持工作区写入，请选择其他执行器或只读任务。": "Write sandbox: {0}. {1} does not support workspace write; choose another executor or a read-only task.",
+  "本单为只读任务，不写入工作区。": "This task is read-only and will not write to the workspace.",
+  "{0} 不支持工作区写入，请选择只读任务或切换执行器。": "{0} does not support workspace write; choose a read-only task or another executor."
 }

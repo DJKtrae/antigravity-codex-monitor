@@ -27,6 +27,11 @@ def _runtime_dir():
     return (Path(local) if local else Path.home() / "AppData" / "Local") / "CodexMonitor"
 
 
+def runtime_dir() -> Path:
+    """The per-user directory that holds runtime state and the diagnostics log."""
+    return _runtime_dir()
+
+
 def _read_json(path):
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
