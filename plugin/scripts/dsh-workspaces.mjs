@@ -15,8 +15,12 @@ async function rememberTitle(pending, workspace) {
   }
 }
 
+async function unlinkIfPresent(file) {
+  await unlink(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
+}
+
 // WorkspaceRegistry belongs to the desktop host. Its mutations also notify the live sidebar.
-async function drain(ctx, pending, failures) {
+async function drain(ctx, pending, failures, shadow) {
   const names = await readdir(pending).catch(error => {
     if (error.code === 'ENOENT') return [];
     throw error;
@@ -26,9 +30,9 @@ async function drain(ctx, pending, failures) {
     const renameRequest = /^name-([\da-f-]{36})-[\da-f]{16}\.json$/i.exec(name);
     const removed = /^removed-(session-[\w-]+)\.json$/.exec(name);
     if (!removed && !renameRequest && !/^session-[\w-]+\.json$/.test(name)) continue;
-    const failed = failures.get(name);
-    if (failed && Date.now() < failed.next) continue;
     const file = join(pending, name);
+    const failed = failures.get(file);
+    if (failed && Date.now() < failed.next) continue;
     try {
       const { session, cwd, title, workspace: id, previous } = JSON.parse(await readFile(file, 'utf8'));
       if (removed) {
@@ -40,7 +44,8 @@ async function drain(ctx, pending, failures) {
         if (ctx.workspaceRegistry.archivedSessionIds.includes(session)) await ctx.workspaceRegistry.unarchiveSession(session);
         ctx.emit('api-session/removed', session);
         await unlink(file);
-        failures.delete(name);
+        if (shadow) await unlinkIfPresent(join(shadow, name));
+        failures.delete(file);
         continue;
       }
       if (renameRequest) {
@@ -51,7 +56,8 @@ async function drain(ctx, pending, failures) {
           await rememberTitle(pending, workspace);
         }
         await unlink(file);
-        failures.delete(name);
+        if (shadow) await unlinkIfPresent(join(shadow, name));
+        failures.delete(file);
         continue;
       }
       if (name !== session + '.json') throw new Error('Session ID mismatch');
@@ -66,26 +72,37 @@ async function drain(ctx, pending, failures) {
       await workspace.attachSession(session);
       ctx.emit('api-session/added', summary);
       await unlink(file);
-      failures.delete(name);
+      if (shadow) await unlinkIfPresent(join(shadow, name));
+      failures.delete(file);
     } catch (error) {
       if (!failed) console.warn('Antigravity workspace grouping:', String(error));
       const delay = Math.min((failed?.delay || 1000) * 2, 60000);
-      failures.set(name, { next: Date.now() + delay, delay });
+      failures.set(file, { next: Date.now() + delay, delay });
     }
   }
 }
 
 export async function apply(ctx) {
-  // Producers currently share one queue per DSH home, owned by the desktop profile.
+  // Each profile drains only its own queue. The pre-profile queue had no owner;
+  // its original desktop consumer keeps draining it for compatibility.
   const profile = ctx.get?.('profileContext');
-  if ((profile?.name || process.env.DSH_PROFILE || 'desktop') !== 'desktop') return;
-  const pending = join(profile?.home || process.env.DSH_HOME || join(homedir(), '.dsh'), 'antigravity-monitor', 'pending');
+  const name = profile?.name || process.env.DSH_PROFILE || 'desktop';
+  const root = join(profile?.home || process.env.DSH_HOME || join(homedir(), '.dsh'), 'antigravity-monitor');
+  const legacy = join(root, 'pending');
+  const queues = [{pending: join(root, 'profiles', name, 'pending'), shadow: null}];
+  if (name === 'desktop') {
+    // The profile queue is authoritative; its legacy mirror only feeds a
+    // not-yet-upgraded consumer. Removing the mirror after a successful drain
+    // keeps the item from being processed twice.
+    queues[0].shadow = legacy;
+    queues.push({pending: legacy, shadow: null});
+  }
   const failures = new Map();
   let timer;
   let stopped = false;
   async function poll() {
     try {
-      await drain(ctx, pending, failures);
+      for (const queue of queues) await drain(ctx, queue.pending, failures, queue.shadow);
     } catch (error) {
       console.warn('Antigravity workspace grouping:', String(error));
     } finally {

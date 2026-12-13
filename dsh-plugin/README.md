@@ -18,4 +18,14 @@ dsh plugin --profile desktop add "D:\path\to\dsh-codex-monitor-0.1.0.tgz"
 
 ## Build
 
-在仓库根目录安装 UI 依赖后，运行 `python dsh-plugin/pack.py`。脚本先重建 Monitor 网页，再打包并核对归档内的 MCP 注册、启动入口和 Monitor 运行文件。包内 `monitor/build-manifest.json` 记录插件版本及运行文件的 SHA-256。可以用 `--output` 指定打包目录。
+在仓库根目录安装 UI 依赖后，运行 `python dsh-plugin/pack.py`。脚本先确认解释器为 Python 3.13 且可导入 `mcp`、`backports.zstd`，再重建 Monitor 网页，打包并核对归档内的 MCP 注册、启动入口和 Monitor 运行文件。包内 `monitor/build-manifest.json` 记录插件版本、核心构建 ID 及运行文件的 SHA-256。可以用 `--output` 指定打包目录。
+
+```powershell
+# 构建后直接交给 DSH 自己的插件命令安装
+python dsh-plugin/pack.py --install --profile desktop
+
+# 只检查已有安装或构建包：清单、哈希、Python 与依赖、源构建漂移
+python dsh-plugin/pack.py --doctor --package "D:\path\to\dsh-codex-monitor-0.1.0.tgz"
+```
+
+`--install` 不会调用反重力安装器；它只执行 `dsh plugin --profile <profile> add <tgz>`（省略 `--profile` 时不带该参数）。`--doctor` 只读，不修改包或运行中的服务。

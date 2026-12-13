@@ -4,10 +4,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tarfile
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 from plugin import dsh_groups
 
@@ -481,15 +484,254 @@ class DshPluginTests(unittest.TestCase):
             title_records = list((pending.parent / "names").glob("*.json"))
             self.assertEqual([json.loads(path.read_text("utf-8"))["title"] for path in title_records], [title])
 
+    def test_profile_queues_keep_producers_apart_and_retain_legacy_items(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            workspace = "123e4567-e89b-12d3-a456-426614174000"
+            with patch.dict(os.environ, DSH_HOME=str(home), DSH_PROFILE="alpha"):
+                dsh_groups.enqueue("session-alpha", home, "Alpha")
+                dsh_groups.request_title(workspace, "old", "Renamed")
+            alpha = home / "antigravity-monitor/profiles/alpha/pending"
+            self.assertTrue((alpha / "session-alpha.json").is_file())
+            self.assertEqual(len(list(alpha.glob("name-*.json"))), 1)
+            with patch.dict(os.environ, DSH_HOME=str(home), DSH_PROFILE="beta"):
+                dsh_groups.enqueue("session-beta", home, "Beta")
+            self.assertFalse((alpha / "session-beta.json").exists())
+            self.assertTrue((home / "antigravity-monitor/profiles/beta/pending/session-beta.json").is_file())
+            with patch.dict(os.environ, DSH_HOME=str(home), DSH_PROFILE="desktop"):
+                dsh_groups.enqueue("session-desktop", home, "Desktop")
+            self.assertTrue((home / "antigravity-monitor/profiles/desktop/pending/session-desktop.json").is_file())
+            # The original desktop consumer still reads the legacy mirror.
+            self.assertTrue((home / "antigravity-monitor/pending/session-desktop.json").is_file())
+            with patch.dict(os.environ, DSH_HOME=str(home), DSH_PROFILE="../escape"):
+                dsh_groups.enqueue("session-unsafe", home, "Unsafe")
+            self.assertTrue((home / "antigravity-monitor/pending/session-unsafe.json").is_file())
+            self.assertFalse((home.parent / "escape").exists())
+
+            profile_names = alpha.parent / "names"
+            profile_names.mkdir(parents=True)
+            (profile_names / (workspace + ".json")).write_text(json.dumps({"title": "Renamed"}), "utf-8")
+            legacy_names = home / "antigravity-monitor/names"
+            legacy_names.mkdir(parents=True)
+            (legacy_names / (workspace + ".json")).write_text(json.dumps({"title": "Legacy"}), "utf-8")
+            with patch.dict(os.environ, DSH_HOME=str(home), DSH_PROFILE="alpha"):
+                self.assertEqual(dsh_groups.title_record(workspace)["title"], "Renamed")
+            with patch.dict(os.environ, DSH_HOME=str(home), DSH_PROFILE="beta"):
+                self.assertEqual(dsh_groups.title_record(workspace)["title"], "Legacy")
+
+    def test_two_profiles_drain_only_their_queues_and_resume_desktop_legacy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            root = home / "antigravity-monitor"
+            (root / "profiles/alpha/pending").mkdir(parents=True)
+            (root / "profiles/desktop/pending").mkdir(parents=True)
+            (root / "pending").mkdir(parents=True)
+
+            def record(session, title):
+                return json.dumps({"session": session, "cwd": str(home), "title": title})
+
+            (root / "profiles/alpha/pending/session-alpha.json").write_text(
+                record("session-alpha", "Alpha"), "utf-8")
+            (root / "pending/session-legacy.json").write_text(
+                record("session-legacy", "Legacy"), "utf-8")
+            # The desktop producer mirrors each item into the legacy queue. The
+            # consumer must remove the mirror instead of attaching it twice.
+            for folder in (root / "profiles/desktop/pending", root / "pending"):
+                (folder / "session-desktop.json").write_text(
+                    record("session-desktop", "Desktop"), "utf-8")
+                (folder / "session-mirror.json").write_text(
+                    record("session-mirror", "Mirror"), "utf-8")
+            self.run_node("""
+                import assert from 'node:assert/strict';
+                import { existsSync } from 'node:fs';
+                import { join } from 'node:path';
+                import { apply } from './plugin/scripts/dsh-workspaces.mjs';
+
+                const home = process.env.DSH_HOME;
+                const sessions = ['session-alpha', 'session-legacy', 'session-desktop', 'session-mirror'];
+                const attached = [];
+                const context = name => {
+                    let dispose;
+                    let ids = 0;
+                    return {
+                        dispose: () => dispose(),
+                        ctx: {
+                            get: key => key === 'profileContext' ? {home, name} : undefined,
+                            effect: setup => { dispose = setup(); },
+                            emit() {},
+                            workspaceRegistry: {
+                                resolveByPath: () => null,
+                                create(cwd, title) {
+                                    return {id: 'workspace-' + name + '-' + (++ids), title, sessionIds: [],
+                                            attachSession(session) { attached.push([title, session]); }};
+                                },
+                            },
+                            sessionController: {
+                                list: () => ({items: sessions.map(sessionId => ({sessionId, blank: false}))}),
+                            },
+                        },
+                    };
+                };
+                const run = async name => {
+                    const {ctx, dispose} = context(name);
+                    await apply(ctx);
+                    dispose();
+                };
+                await run('beta');
+                assert.ok(existsSync(join(home, 'antigravity-monitor/profiles/alpha/pending/session-alpha.json')));
+                assert.ok(existsSync(join(home, 'antigravity-monitor/pending/session-legacy.json')));
+                await run('alpha');
+                assert.ok(!existsSync(join(home, 'antigravity-monitor/profiles/alpha/pending/session-alpha.json')));
+                assert.ok(existsSync(join(home, 'antigravity-monitor/pending/session-legacy.json')));
+                assert.deepEqual(attached, [['Alpha', 'session-alpha']]);
+                await run('desktop');
+                for (const session of ['session-desktop', 'session-mirror']) {
+                    assert.ok(!existsSync(join(home, 'antigravity-monitor/profiles/desktop/pending', session + '.json')));
+                    assert.ok(!existsSync(join(home, 'antigravity-monitor/pending', session + '.json')));
+                }
+                assert.ok(!existsSync(join(home, 'antigravity-monitor/pending/session-legacy.json')));
+                assert.deepEqual(attached.map(row => row.join(':')).sort(), [
+                    'Alpha:session-alpha', 'Desktop:session-desktop',
+                    'Legacy:session-legacy', 'Mirror:session-mirror'].sort());
+            """, DSH_HOME=str(home))
+
     def test_package_manifest_hashes_packaged_runtime(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
-            pack.stage_package(package)
+            manifest = pack.stage_package(package)
             version = json.loads((package / "package.json").read_text("utf-8"))["version"]
             monitor = package / "monitor"
             manifest = json.loads((monitor / "build-manifest.json").read_text("utf-8"))
             self.assertEqual(manifest["version"], version)
+            self.assertEqual(manifest["core_build_id"], pack.core_build_id(manifest["sha256"]))
+            self.assertIn("dsh-headless.yml", manifest["sha256"])
             self.assertFalse((monitor / "mcp_config.json").exists())
             self.assertTrue((package / "cordis.patch.yml").is_file())
             for key in ("dashboard_server.py", "server.py", "ui/app.html", "scripts/dsh-workspaces.mjs"):
                 self.assertEqual(manifest["sha256"][key], hashlib.sha256((monitor / key).read_bytes()).hexdigest())
+
+    def test_doctor_distinguishes_tampered_package_and_runtime_build_drift(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / "package"
+            pack.stage_package(package)
+            report = pack.doctor_package(package, available=lambda name: True)
+            self.assertTrue(report["ok"], report["issues"])
+            self.assertEqual(report["version"], json.loads((package / "package.json").read_text("utf-8"))["version"])
+            manifest = json.loads((package / "monitor/build-manifest.json").read_text("utf-8"))
+            self.assertEqual(report["core_build_id"], manifest["core_build_id"])
+            self.assertEqual(report["file_count"], len(manifest["sha256"]))
+
+            (package / "monitor/server.py").write_text("# tampered\n", "utf-8")
+            tampered = pack.doctor_package(package, available=lambda name: True)
+            self.assertFalse(tampered["ok"])
+            self.assertIn("tampered", [issue["code"] for issue in tampered["issues"]])
+
+            (package / "monitor/dsh-headless.yml").unlink()
+            missing = pack.doctor_package(package, available=lambda name: True)
+            codes = [issue["code"] for issue in missing["issues"]]
+            self.assertIn("missing_files", codes)
+            self.assertIn("missing_file", codes)
+
+            clean = root / "clean"
+            pack.stage_package(clean)
+            reference = root / "source-runtime"
+            shutil.copytree(clean / "monitor", reference)
+            (reference / "server.py").write_text("# newer source\n", "utf-8")
+            (reference / "new_module.py").write_text("", "utf-8")
+            drift = pack.doctor_package(clean, reference=reference, available=lambda name: True)
+            codes = [issue["code"] for issue in drift["issues"]]
+            self.assertIn("runtime_drift", codes)
+            self.assertIn("source_added", codes)
+            self.assertEqual(drift["drift"]["changed"], ["server.py"])
+            self.assertEqual(drift["drift"]["added"], ["new_module.py"])
+
+            (clean / "monitor/build-manifest.json").unlink()
+            no_manifest = pack.doctor_package(clean, available=lambda name: True)
+            self.assertIn("missing_manifest", [issue["code"] for issue in no_manifest["issues"]])
+
+    def test_doctor_reads_a_built_archive_without_path_escapes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / "package"
+            pack.stage_package(package)
+            archive = root / "bundle.tgz"
+            with tarfile.open(archive, "w:gz") as bundle:
+                bundle.add(package, arcname="package")
+            extracted = pack.extract_archive(archive, root / "extract")
+            report = pack.doctor_package(extracted, available=lambda name: True)
+            self.assertTrue(report["ok"], report["issues"])
+            unsafe = root / "unsafe.tgz"
+            with tarfile.open(unsafe, "w:gz") as bundle:
+                info = tarfile.TarInfo("../escape.txt")
+                info.size = 0
+                bundle.addfile(info)
+            with self.assertRaises(ValueError):
+                pack.extract_archive(unsafe, root / "unsafe")
+
+    def test_doctor_reports_python_and_dependency_requirement_gaps(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            pack.stage_package(package)
+            for version, supported in (((3, 13), True), ((3, 12), False), ((3, 14), False)):
+                with self.subTest(version=version):
+                    report = pack.doctor_package(package, version_info=version, available=lambda name: True)
+                    self.assertEqual(report["python"]["supported"], supported)
+                    codes = [issue["code"] for issue in report["issues"]]
+                    self.assertEqual("python_unsupported" in codes, not supported)
+            missing_zstd = pack.doctor_package(
+                package, version_info=(3, 13),
+                available=lambda name: name != "backports.zstd")
+            issues = missing_zstd["issues"]
+            self.assertIn("missing_dependency", [issue["code"] for issue in issues])
+            self.assertIn("backports.zstd", [issue["detail"] for issue in issues])
+            missing_mcp = pack.doctor_package(
+                package, version_info=(3, 13),
+                available=lambda name: name != "mcp")
+            self.assertIn("missing_dependency", [issue["code"] for issue in missing_mcp["issues"]])
+            newer = pack.doctor_package(
+                package, version_info=(3, 14),
+                available=lambda name: name in ("mcp", "compression.zstd"))
+            self.assertNotIn("missing_dependency", [issue["code"] for issue in newer["issues"]])
+
+    def test_pack_preflight_requires_release_python_and_zstd(self):
+        self.assertEqual(pack.preflight_release(version_info=(3, 13), available=lambda name: True), (3, 13))
+        for version in ((3, 10), (3, 12), (3, 14)):
+            with self.subTest(version=version), self.assertRaises(SystemExit):
+                pack.preflight_release(version_info=version, available=lambda name: True)
+        with self.assertRaises(SystemExit):
+            pack.preflight_release(version_info=(3, 13), available=lambda name: name != "backports.zstd")
+
+    def test_install_uses_dsh_plugin_add_with_optional_profile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "dsh-codex-monitor-0.1.0.tgz"
+            archive.write_bytes(b"bundle")
+            calls = []
+            command = pack.install_package(
+                archive, profile="team web", dsh="C:/tools/dsh.exe",
+                run=lambda argv, check: calls.append((argv, check)))
+            self.assertEqual(command, ["C:/tools/dsh.exe", "plugin", "--profile", "team web",
+                                       "add", str(archive)])
+            self.assertEqual(calls, [(command, True)])
+            calls.clear()
+            command = pack.install_package(archive, dsh="dsh",
+                                           run=lambda argv, check: calls.append((argv, check)))
+            self.assertEqual(command, ["dsh", "plugin", "add", str(archive)])
+            self.assertEqual(calls, [(command, True)])
+            with self.assertRaises(ValueError):
+                pack.install_package(archive, profile="--help", dsh="dsh", run=lambda *args, **kwargs: None)
+            with patch.object(pack.shutil, "which", return_value=None), self.assertRaises(SystemExit):
+                pack.install_package(archive)
+
+    def test_release_workflow_builds_and_doctors_on_windows_python_313(self):
+        workflow = (ROOT / ".github" / "workflows" / "verify.yml").read_text("utf-8")
+        self.assertIn("release-runtime:", workflow)
+        self.assertIn("python-version: '3.13'", workflow)
+        self.assertIn("python dsh-plugin/pack.py --output", workflow)
+        self.assertIn("python dsh-plugin/pack.py --doctor --package", workflow)
+        self.assertIn("python -m unittest discover -s tests -q", workflow)
+        for existing in ("python: '3.10'", "python: '3.12'", "runs-on: windows-latest"):
+            self.assertIn(existing, workflow)
+        lowered = workflow.lower()
+        for forbidden in ("dsh plugin add", "model download", "huggingface"):
+            self.assertNotIn(forbidden, lowered)

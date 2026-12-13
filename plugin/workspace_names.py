@@ -129,7 +129,7 @@ class WorkspaceNames:
             legacy = {"Antigravity · scratch"} if path == self.root else set()
             if managed and conversation:
                 legacy.update((path.name, "Antigravity · " + conversation[:8], "对话工作区 · " + conversation[:8]))
-            last = read_json(dsh_groups.home() / "antigravity-monitor/names" / (wid + ".json")).get("title")
+            last = dsh_groups.title_record(wid).get("title")
             custom = readable(current)
             if current not in legacy and current != last and custom:
                 normalized = " ".join(unicodedata.normalize("NFC", current).split())

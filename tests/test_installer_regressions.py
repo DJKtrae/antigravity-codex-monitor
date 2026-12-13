@@ -146,9 +146,12 @@ class InstallerRegressions(unittest.TestCase):
         self.config.write_text(json.dumps({"mcpServers": {"monitor": entry}}))
         info = {"python": {"path": sys.executable}, "standalone_skill_conflict": False}
         with patch.object(install, "DEFAULT_TARGET", self.target), patch.object(install, "doctor", return_value=info):
-            self.assertTrue(install.install(self.args)["dsh_desktop_groups"])
+            # Desktop workspace registration ships with the DSH plugin package.
+            # The installer only removes its legacy managed section, so neither
+            # profile's explicit content changes during install.
+            self.assertFalse(install.install(self.args)["dsh_desktop_groups"])
             self.assertEqual(profiles[0].read_bytes(), before)
-            self.assertIn(b"antigravity-monitor-workspaces", profiles[1].read_bytes())
+            self.assertEqual(profiles[1].read_bytes(), before)
             self.assertEqual(install.uninstall(self.args)["preserved_data"], [str(configured_home)])
         for profile in profiles:
             self.assertEqual(profile.read_bytes(), before)
@@ -178,11 +181,11 @@ class InstallerRegressions(unittest.TestCase):
                 overlay.write_bytes(source.encode("utf-8-sig"))
                 dsh_groups.configure_desktop(self.target)
                 installed = overlay.read_bytes()
-                self.assertEqual(installed.count(b"antigravity-monitor-workspaces"), 1)
+                self.assertEqual(installed.count(b"workspaceModule"), 1)
                 if "[" in source:
                     self.assertIn(b"[ # BEGIN antigravity-codex-monitor", installed)
                 if "..." in source:
-                    self.assertLess(installed.index(b"antigravity-monitor-workspaces"), installed.index(b"..."))
+                    self.assertLess(installed.index(b"workspaceModule"), installed.index(b"..."))
                 dsh_groups.configure_desktop(self.target)
                 self.assertEqual(overlay.read_bytes(), installed)
                 dsh_groups.configure_desktop(self.target, enable=False)

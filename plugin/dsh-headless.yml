@@ -1,0 +1,7 @@
+# Keep Monitor's own DSH plugins out of background dispatches. A headless run
+# must not register the chat MCP or load the desktop panel plugin, otherwise it
+# can recursively register itself or dispatch more tasks back into Monitor.
+- id: codex-monitor
+  disabled: true
+- id: mcp-codex-monitor
+  disabled: true

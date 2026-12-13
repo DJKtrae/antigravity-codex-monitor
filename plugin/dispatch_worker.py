@@ -612,6 +612,13 @@ def run_dsh(job, trace, diagnostics, control=None):
     args += ["--patch", str(routing.ROOT / "dsh-effort.yml")]
     if job.get("dsh_allow_subagents") == 0:
         args += ["--patch", str(routing.ROOT / "dsh-no-subagent.yml")]
+    # Fail closed when the packaged isolation patch is unavailable: silently
+    # inheriting the desktop profile would let the dispatch register the chat
+    # MCP and recursively dispatch more tasks.
+    headless_patch = routing.ROOT / "dsh-headless.yml"
+    if not headless_patch.is_file():
+        raise ValueError(localize("DSH 缺少 headless 插件隔离配置，请升级 Monitor 包：{0}", headless_patch))
+    args += ["--patch", str(headless_patch)]
     args += ["--json", "--permission-mode",
              "danger-full-access" if sandbox == "full-access" else sandbox, "--approval-policy", "never"]
     if job["resume"]:

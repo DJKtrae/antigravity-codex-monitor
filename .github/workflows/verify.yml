@@ -62,3 +62,41 @@ jobs:
           python install.py install --target-dir "$target"
           python install.py verify --panel-only --target-dir "$target"
           python install.py uninstall --target-dir "$target"
+
+  release-runtime:
+    # Build the DSH release bundle on the documented Python 3.13 runtime.
+    # This runs offline against pinned dependencies; it never downloads a
+    # model or drives the real DSH desktop CLI.
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - name: Use Git Bash on Windows
+        shell: pwsh
+        run: |
+          $bin = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) bin
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - run: python -m pip install --require-hashes -r .github/requirements-ci.txt
+      - name: Assert the release interpreter and compression dependency
+        run: python -c "import sys, mcp, backports.zstd; assert sys.version_info[:2] == (3, 13)"
+      - run: npm ci --no-audit --no-fund
+        working-directory: ui-src
+      - run: npm run build
+        working-directory: ui-src
+      - run: git diff --exit-code -- plugin/ui/app.html
+      - run: python -m unittest discover -s tests -q
+      - name: Build and verify the DSH package
+        shell: bash
+        run: |
+          output="$(python -c 'import tempfile; print(tempfile.mkdtemp())')/dist"
+          python dsh-plugin/pack.py --output "$output"
+          archive="$(ls "$output"/dsh-codex-monitor-*.tgz)"
+          python dsh-plugin/pack.py --doctor --package "$archive" --json

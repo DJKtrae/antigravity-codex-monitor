@@ -1169,6 +1169,49 @@ class DispatchTests(unittest.TestCase):
                 self.assertIn(str(PLUGIN / "dsh-effort.yml"), args)
                 self.assertEqual(self.spawn.call_args.kwargs["env"]["ANTIGRAVITY_MONITOR_DSH_EFFORT"], "medium")
 
+    def test_dsh_headless_disables_monitor_plugins_and_preserves_bridge_inputs(self):
+        job = dict(id="job", prompt="task", cwd=self.cwd, mode="read-only", resume="session-prior",
+                   effort="medium", dsh_model="deepseek-v4-pro", dsh_effort="high",
+                   conversation="", dsh_allow_subagents=0)
+        trace = {"events": []}
+        dsh_home = Path(self.cwd) / "dsh"
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_DSH_STORED_AUTH="1",
+                        DSH_PROFILE="desk", DSH_HOME=str(dsh_home)), \
+                patch.object(dispatch_worker, "save"):
+            dispatch_worker.run_dsh(job, trace, None)
+        args = self.spawn.call_args.args[0]
+        headless = PLUGIN / "dsh-headless.yml"
+        self.assertIn(str(headless), args)
+        self.assertEqual(args[args.index(str(headless)) - 1], "--patch")
+        content = headless.read_text("utf-8")
+        self.assertIn("- id: codex-monitor\n  disabled: true", content)
+        self.assertIn("- id: mcp-codex-monitor\n  disabled: true", content)
+        for name in ("dsh-effort.yml", "dsh-stored-auth.yml", "dsh-no-subagent.yml"):
+            self.assertIn(str(PLUGIN / name), args)
+        self.assertEqual(args[args.index("--session-id") + 1], "session-prior")
+        self.assertEqual(args[args.index("--permission-mode") + 1], "read-only")
+        self.assertEqual(args[args.index("--approval-policy") + 1], "never")
+        env = self.spawn.call_args.kwargs["env"]
+        self.assertEqual(env["DSH_PROFILE"], "desk")
+        self.assertEqual(env["DSH_HOME"], str(dsh_home))
+        self.assertEqual(env["ANTIGRAVITY_MONITOR_DSH_EFFORT"], "medium")
+        self.assertEqual(env["ANTIGRAVITY_MONITOR_DSH_MODEL_OVERRIDE"], "deepseek-v4-pro")
+        self.assertEqual(env["ANTIGRAVITY_MONITOR_DSH_EFFORT_OVERRIDE"], "high")
+        # The question/steer bridge and its resume identity stay available.
+        self.assertEqual(env["AGCM_DSH_SESSION"], "session-prior")
+        self.assertIn("AGCM_DSH_QDIR", env)
+        self.assertIn("AGCM_DSH_STEER_DIR", env)
+        self.assertEqual(trace["transport_kind"], "dsh_headless_bridge")
+
+    def test_dsh_headless_fails_closed_without_the_isolation_patch(self):
+        job = dict(id="job", prompt="task", cwd=self.cwd, mode="read-only", resume="",
+                   effort="medium")
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(dispatch_worker.routing, "ROOT", Path(temporary)):
+            with self.assertRaisesRegex(ValueError, "headless"):
+                dispatch_worker.run_dsh(job, {"events": []}, None)
+        self.assertFalse(self.spawn.called)
+
     def test_model_contract_and_managed_policy(self):
         for empty in (None, "", " \t\n"):
             self.assertIsNone(routing.normalize_model(empty))

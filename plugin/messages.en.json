@@ -138,6 +138,7 @@
   "DSH 返回的原生会话与派单不符": "The native DSH session does not match this dispatch.",
   "DSH 启动目录与派单不符：期望 {0}，实际 {1}": "DSH started in the wrong directory. Expected {0}, got {1}.",
   "DSH 工作区登记失败：{0}": "Could not register the DSH workspace: {0}",
+  "DSH 缺少 headless 插件隔离配置，请升级 Monitor 包：{0}": "The DSH headless plugin-isolation patch is missing. Upgrade the Monitor package: {0}",
   "找不到 Codex 启动程序": "Codex launcher not found",
   "Codex CLI 退出，状态码 {0}。": "Codex CLI exited with status {0}.",
   "已在 Git 工作副本新开 DSH 会话，接续原会话的任务和回复。": "Opened a DSH session in the Git worktree with the previous tasks and replies.",

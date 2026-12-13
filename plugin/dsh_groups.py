@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from pathlib import PureWindowsPath
 
 if __package__:
     from .monitor_language import localize
@@ -21,6 +22,83 @@ def home():
     return dsh_home(resolve=False)
 
 
+def valid_profile(profile):
+    if not isinstance(profile, str) or not profile or profile in (".", ".."):
+        return False
+    if any(char in profile for char in "/\\:\0") or profile.startswith("-"):
+        return False
+    if os.name == "nt":
+        if profile.endswith((" ", ".")) or any(char in profile for char in '<>"|?*'):
+            return False
+        if PureWindowsPath(profile).is_reserved():
+            return False
+    return True
+
+
+def active_profile():
+    """The registered DSH profile that owns this producer, else an empty string.
+
+    Producers inherit ``DSH_PROFILE`` from the host. When no environment value
+    is present, an explicitly bound Monitor scope still identifies the profile.
+    An unknown profile falls back to the legacy shared queue instead of writing
+    outside the DSH home.
+    """
+    value = os.environ.get("DSH_PROFILE", "").strip()
+    if value and valid_profile(value):
+        return value
+    try:
+        import monitor_context
+    except ImportError:
+        return ""
+    scope = monitor_context.bound_scope()
+    return scope.profile if scope is not None and valid_profile(scope.profile) else ""
+
+
+def queue_dir(profile=None):
+    """Per-profile queue, with the pre-profile queue kept for old desktop items."""
+    root = home() / "antigravity-monitor"
+    name = active_profile() if profile is None else profile
+    if name and valid_profile(name):
+        return root / "profiles" / name / "pending"
+    return root / "pending"
+
+
+def queue_dirs(profile=None):
+    """Queues a producer writes: the profile queue plus a desktop legacy mirror.
+
+    The mirror keeps a not-yet-upgraded desktop consumer working during the
+    rollout. The packaged consumer deletes the mirror after draining the
+    profile entry, so the item is never processed twice.
+    """
+    name = active_profile() if profile is None else profile
+    if name and valid_profile(name):
+        directories = [queue_dir(name)]
+        if name == "desktop":
+            directories.append(queue_dir(""))
+        return directories
+    return [queue_dir("")]
+
+
+def names_dir(profile=None):
+    return queue_dir(profile).parent / "names"
+
+
+def title_record(workspace_id):
+    """Read a remembered workspace title, preferring this profile over legacy."""
+    name = active_profile()
+    folders = [names_dir(name)]
+    if name:
+        folders.append(names_dir(""))
+    for folder in folders:
+        try:
+            data = json.loads((folder / (workspace_id + ".json")).read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
 def atomic_write(path, content):
     fd, name = tempfile.mkstemp(dir=path.parent)
     tmp = Path(name)
@@ -32,29 +110,30 @@ def atomic_write(path, content):
         tmp.unlink(missing_ok=True)
 
 
-def enqueue(session_id, cwd, title):
+def enqueue(session_id, cwd, title, profile=None):
     if not re.fullmatch(r"session-[A-Za-z0-9_-]{1,128}", session_id or ""):
         return
-    pending = home() / "antigravity-monitor" / "pending"
-    pending.mkdir(parents=True, exist_ok=True)
     payload = dict(session=session_id, cwd=str(cwd), title=title)
-    atomic_write(pending / (session_id + ".json"), json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    for pending in queue_dirs(profile):
+        pending.mkdir(parents=True, exist_ok=True)
+        atomic_write(pending / (session_id + ".json"), content)
 
 
-def request_title(workspace_id, previous, title):
+def request_title(workspace_id, previous, title, profile=None):
     if not re.fullmatch(r"[a-fA-F0-9-]{36}", workspace_id):
         return
-    pending = home() / "antigravity-monitor/pending"
     content = json.dumps(dict(workspace=workspace_id, previous=previous, title=title), ensure_ascii=False).encode("utf-8")
     token = hashlib.sha256(content).hexdigest()[:16]
-    path = pending / f"name-{workspace_id}-{token}.json"
-    try:
-        if path.read_bytes() == content:
-            return
-    except FileNotFoundError:
-        pass
-    pending.mkdir(parents=True, exist_ok=True)
-    atomic_write(path, content)
+    for pending in queue_dirs(profile):
+        path = pending / f"name-{workspace_id}-{token}.json"
+        try:
+            if path.read_bytes() == content:
+                continue
+        except FileNotFoundError:
+            pass
+        pending.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, content)
 
 
 GROUP_START = "# BEGIN antigravity-codex-monitor workspace groups"
