@@ -19,6 +19,7 @@ from interaction_io import stdout_queue
 import dispatch_log
 import dsh_file_changes
 import dispatch_workspace
+import context_pack
 import workspace_names
 import dsh_groups
 import routing
@@ -953,6 +954,12 @@ def _run_job(job_id, attempt):
             job = dict(job)
             if job["executor"] == "codex" and not job["resume"]:
                 job["project_cwd"] = str(plan.repo / plan.relative) if plan.target else job["cwd"] or workdir
+            project_cwd = job["cwd"] or workdir
+            job["prompt"], pack_chars = context_pack.prompt_with_pack(
+                job["prompt"], project_cwd, resume=bool(job.get("resume")),
+                continuation=bool(job.get("parent_dispatch_id")))
+            if pack_chars:
+                trace["context_pack"] = {"chars": pack_chars}
             job["cwd"] = workdir
             check_cancel()
             if job["executor"] == "dsh":
