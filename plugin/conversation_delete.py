@@ -95,7 +95,7 @@ def delete_codex(sid):
             send("initialize", {"clientInfo": {"name": "antigravity-monitor", "version": "1"},
                                 "capabilities": {"experimentalApi": True}}, 1)
             init = response(1)
-            if Path(init.get("result", {}).get("codexHome", "")).resolve() != routing.database().parent.resolve():
+            if Path(init.get("result", {}).get("codexHome", "")).resolve() != routing.codex_home().resolve():
                 raise ValueError(localize("Codex 会话目录与监控面板不一致"))
             send("initialized", {})
             send("thread/delete", {"threadId": sid}, 2)
@@ -108,7 +108,7 @@ def delete_codex(sid):
                 detail = str(error.get("message", ""))
                 if not (sid in detail and ("not found" in detail.lower() or "no rollout found" in detail.lower())
                         and not any(p.name.endswith((".jsonl", ".jsonl.zst")) for name in ("sessions", "archived_sessions")
-                                    for p in (routing.database().parent / name).rglob(f"*{sid}.jsonl*"))):
+                                    for p in (routing.codex_home() / name).rglob(f"*{sid}.jsonl*"))):
                     raise ValueError(localize("Codex 删除失败：") + (detail or localize("请刷新后重试")))
         finally:
             try:
@@ -200,7 +200,7 @@ def delete_dsh(sid):
 def codex_family(sid):
     from dashboard_server import state_database
     path = state_database()
-    if path.parent.resolve() != routing.database().parent.resolve() or not path.is_file():
+    if path.parent.resolve() != routing.codex_home().resolve() or not path.is_file():
         return {sid}
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='thread_spawn_edges'").fetchone():

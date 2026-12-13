@@ -3,6 +3,7 @@ from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,21 @@ class AgyDiscoveryTests(unittest.TestCase):
             self.assertEqual(executables.executable("agy"), str(cli))
         with patch.dict(os.environ, {"ANTIGRAVITY_MONITOR_AGY_PATH": str(self.root / "missing.exe")}):
             self.assertIsNone(executables.executable("agy"))
+
+    def test_dispatch_worker_honors_explicit_agy_path_outside_path(self):
+        cli = self.make_cli("outside/agy.exe")
+        # A real probe needs an executable; copy the interpreter and the
+        # filtered dispatch environment must still carry the override.
+        shutil.copyfile(sys.executable, cli)
+        cli.chmod(0o755)
+        with patch.dict(os.environ, {"ANTIGRAVITY_MONITOR_AGY_PATH": str(cli)}):
+            env = routing.codex_environment()
+        self.assertEqual(env["ANTIGRAVITY_MONITOR_AGY_PATH"], str(cli))
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(executables, "windows_path_dirs", return_value=[]):
+            executables.refresh()
+            # PATH has no usable agy; only the explicit env override resolves it.
+            self.assertEqual(executables.executable("agy"), str(cli))
 
     def test_routing_reports_agy_availability(self):
         self.assertIn("agy", routing.EXECUTORS)

@@ -13,6 +13,7 @@ import time
 
 from dispatch_log import locked
 import followup_hook
+import monitor_context
 import routing
 import run_models
 
@@ -178,7 +179,14 @@ def register_in_transaction(db, conversation, dispatch):
 def switch(conversation, dispatch, mode):
     routing.identity(conversation)
     routing.identity(dispatch)
-    result = dict(dispatch_id=dispatch, followup_mode="timer", followup_artifact=followup_hook.receipt_filename(dispatch))
+    result = dict(dispatch_id=dispatch, followup_mode="timer")
+    if monitor_context.resolve()["host"] == "dsh":
+        # A DSH conversation has no Antigravity artifacts directory. Keep the
+        # timer contract, but point at the status tool instead of a file.
+        result["followup_tool"] = "get_dispatch_status"
+        result["followup_hint"] = "Use get_dispatch_status with the dispatch ID to check progress."
+    else:
+        result["followup_artifact"] = followup_hook.receipt_filename(dispatch)
     with routing.connection(True) as db:
         if not db.execute("SELECT 1 FROM jobs WHERE id=? AND conversation=?", (dispatch, conversation)).fetchone():
             raise ValueError("Dispatch not found in this conversation.")

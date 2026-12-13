@@ -807,86 +807,6 @@ def project_snapshot():
             "hidden": hidden}
 
 
-CODEX_SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-
-
-def _project_session_entries(sessions, key):
-    """Split one project's sessions into the units a project delete removes."""
-    entries = []
-    for session in sessions:
-        if session.get("project_key") != key:
-            continue
-        sid = str(session.get("session_id") or "")
-        if not sid or sid == "pending":
-            continue
-        turns = session.get("turns") or []
-        active = session.get("status") == "running" or any(
-            turn.get("status") in ("running", "pending", "unverified") for turn in turns)
-        dispatch_id = next((turn.get("dispatch_id") for turn in reversed(turns) if turn.get("dispatch_id")), "")
-        if dispatch_id:
-            kind = "dispatch"
-            executor = next((turn.get("executor") for turn in reversed(turns)
-                             if turn.get("dispatch_id")), "") or ""
-        elif CODEX_SESSION_ID.fullmatch(sid):
-            kind, executor = "codex", "codex"
-        elif sid.startswith("session-"):
-            kind, executor = "dsh", "dsh"
-        else:
-            continue
-        entries.append({"kind": kind, "session_id": sid, "dispatch_id": dispatch_id,
-                        "executor": executor, "active": bool(active)})
-    entries.sort(key=lambda entry: (entry["dispatch_id"] or entry["session_id"], entry["session_id"]))
-    return entries
-
-
-def project_delete_plan(key):
-    """Every session the panel lists for a project, hidden ones included."""
-    state = build_state(limit=500, include_hidden=True)
-    entries = _project_session_entries(state.get("sessions") or [], key)
-    revision = hashlib.sha256(json.dumps({"key": key, "entries": entries}, sort_keys=True).encode()).hexdigest()
-    return entries, revision
-
-
-def _delete_project(key, revision=""):
-    path = dispatch_log.log_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with dispatch_log.locked(path.with_suffix(".project-delete.lock")):
-        entries, current = project_delete_plan(key)
-        if not entries:
-            routing.restore_project(key)
-            return {"deleted": 0, "revision": current, **project_snapshot()}
-        if revision != current:
-            if revision:
-                return {"error": localize("项目内容已变化，请重新确认删除"), "code": "reopen_required",
-                        "revision": current, "sessions": entries, **project_snapshot()}
-            return {"revision": current, "sessions": entries, "count": len(entries), **project_snapshot()}
-        active = [entry for entry in entries if entry["active"]]
-        if active:
-            return {"error": localize("项目里还有未结束的任务，请等它们结束后再删除"),
-                    "code": "project_active", "sessions": active, **project_snapshot()}
-        deleted, failed = [], []
-        for entry in entries:
-            try:
-                if entry["kind"] == "dispatch":
-                    ticket = conversation_delete.deletion(entry["dispatch_id"], entry["session_id"], all_history=True)
-                    conversation_delete.deletion(entry["dispatch_id"], entry["session_id"],
-                                                 all_history=True, confirmation=ticket["confirmation"])
-                elif entry["kind"] == "codex":
-                    conversation_delete.delete_codex(entry["session_id"])
-                else:
-                    conversation_delete.delete_dsh(entry["session_id"])
-                deleted.append(entry["session_id"])
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                failed.append({"session_id": entry["session_id"], "error": str(exc)})
-        if deleted and not failed:
-            routing.restore_project(key)
-        snapshot = project_snapshot()
-        if failed:
-            return {"error": localize("部分内容未能删除"), "code": "project_delete_incomplete",
-                    "deleted": deleted, "failed": failed, **snapshot}
-        return {"deleted": len(deleted), "revision": current, **snapshot}
-
-
 def project_action(data):
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         raise ValueError(localize("当前面板处于只读验证模式"))
@@ -899,10 +819,12 @@ def project_action(data):
     elif action == "restore":
         routing.restore_project(key.strip())
     elif action == "delete":
-        revision = data.get("revision")
-        if revision is not None and not isinstance(revision, str):
-            raise ValueError(localize("缺少有效的删除确认"))
-        return _delete_project(key.strip(), revision or "")
+        # Project deletion used to cascade into native Codex/DSH history from a
+        # paginated panel snapshot. Keep the reject stable for old pages: hiding
+        # preserves the management intent without touching native data.
+        return {"error": localize("项目删除已停用，请改用隐藏项目；原生会话请在各自宿主中管理。"),
+                "code": "project_delete_disabled",
+                "hint": localize("请使用「隐藏项目」隐藏整组，或逐个删除 Monitor 记录。")}
     else:
         raise ValueError(localize("无效的项目操作"))
     return project_snapshot()
@@ -2394,6 +2316,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_error(403)
             self.drain_rejected_request()
             return
+        if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
+            # One gate covers every registered write action: language, dispatch,
+            # governance and updates. Read routes remain available.
+            self.update_json({"error": localize("当前面板处于只读验证模式"), "code": "read_only"}, 403)
+            self.drain_rejected_request()
+            return
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if reply_action and size > 262144:
@@ -2474,9 +2402,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 result = updates.update_result(updates.monitor.acknowledge, data.get("from_version"), data.get("to_version"))
         except (OSError, ValueError, sqlite3.Error) as exc:
             result = {"error": str(exc)}
+            if getattr(exc, "code", None):
+                result["code"] = exc.code
             if reply_action or dispatch_action:
-                result.update(code=getattr(exc, "code", action + "_failed"), conflicts=getattr(exc, "conflicts", []))
-        self.update_json(result, 403 if result.get("code") == "forbidden" else None)
+                result.setdefault("code", action + "_failed")
+                result.update(conflicts=getattr(exc, "conflicts", []))
+        status = {"forbidden": 403, "project_delete_disabled": 409, "schema_too_new": 409}.get(result.get("code"))
+        self.update_json(result, status)
 
     def do_GET(self):
         url = urlsplit(self.path)

@@ -164,7 +164,6 @@ const forceReadOnly = pageParams.get('readonly') === '1';
 const readOnly = isDshPanel || forceReadOnly;
 let demoMode = false;
 let showHiddenProjects = false;
-const projectTrashIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5h13M7.5 5.5V4A1 1 0 0 1 8.5 3h3a1 1 0 0 1 1 1v1.5M5.5 5.5l.7 10.4A1.3 1.3 0 0 0 7.5 17h5a1.3 1.3 0 0 0 1.3-1.1l.7-10.4M8.5 8.5v5M11.5 8.5v5"/></svg>';
 const projectHideIcon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.8 10S5.6 5.6 10 5.6s7.2 4.4 7.2 4.4-2.8 4.4-7.2 4.4S2.8 10 2.8 10Z"/><circle cx="10" cy="10" r="2.1"/><path d="M3.6 3.6l12.8 12.8"/></svg>';
 let panelLanguage = readOnly ? pageParams.get('lang') : null;
 let lastReadOnlySync = 0;
@@ -613,9 +612,9 @@ function settleHistoryScope(next: DashboardState): void {
   syncHistoryScopeControls();
 }
 
-type ProjectDialogMode = 'hide' | 'restore' | 'delete';
+type ProjectDialogMode = 'hide' | 'restore';
 type ProjectDialogTarget = {mode: ProjectDialogMode; key: string; name: string; root: string;
-  revision?: string; opener?: HTMLButtonElement | null};
+  opener?: HTMLButtonElement | null};
 let projectDialogTarget: ProjectDialogTarget | null = null;
 let projectDialogBusy = false;
 
@@ -627,10 +626,8 @@ async function handleProjectAction(button: HTMLButtonElement): Promise<void> {
       .find(el => el.getClientRects().length)?.focus({preventScroll:true});
     return;
   }
-  const mode: ProjectDialogMode = button.hasAttribute('data-project-restore') ? 'restore'
-    : button.hasAttribute('data-project-delete') ? 'delete' : 'hide';
-  const key = (mode === 'restore' ? button.dataset.projectRestore
-    : mode === 'delete' ? button.dataset.projectDelete : button.dataset.projectHide) || '';
+  const mode: ProjectDialogMode = button.hasAttribute('data-project-restore') ? 'restore' : 'hide';
+  const key = (mode === 'restore' ? button.dataset.projectRestore : button.dataset.projectHide) || '';
   if (!key) return;
   await openProjectDialog(mode, key, button.dataset.projectName || '', button.dataset.projectRoot || '', button);
 }
@@ -646,12 +643,11 @@ async function openProjectDialog(mode: ProjectDialogMode, key: string, name: str
   const cancel = dialog.querySelector<HTMLButtonElement>('[data-project-cancel]')!;
   const confirm = dialog.querySelector<HTMLButtonElement>('[data-project-confirm]')!;
   projectDialogTarget = {mode, key, name, root, opener};
-  if (heading) heading.textContent = mode === 'restore' ? tr("恢复项目？")
-    : mode === 'delete' ? tr("删除项目？") : tr("隐藏项目？");
+  if (heading) heading.textContent = mode === 'restore' ? tr("恢复项目？") : tr("隐藏项目？");
   title.textContent = name || key;
   error.hidden = true;
   error.textContent = '';
-  confirm.textContent = mode === 'restore' ? tr("恢复项目") : mode === 'delete' ? tr("删除项目") : tr("隐藏项目");
+  confirm.textContent = mode === 'restore' ? tr("恢复项目") : tr("隐藏项目");
   confirm.disabled = mode !== 'restore';
   detail.textContent = mode === 'restore'
     ? tr("恢复后，该项目会重新出现在项目列表中。")
@@ -659,32 +655,6 @@ async function openProjectDialog(mode: ProjectDialogMode, key: string, name: str
   dialog.showModal();
   cancel.focus();
   if (mode === 'restore') return;
-  if (mode === 'delete') {
-    try {
-      const response = await fetch('/api/projects', {method: 'POST',
-        headers: {'Content-Type': 'application/json', 'X-Monitor-Action': 'projects'},
-        body: JSON.stringify({action: 'delete', key, name, root})});
-      const data = await response.json();
-      if (!dialog.open || projectDialogTarget?.key !== key) return;
-      if (!response.ok || data.error) throw Error(data.error || tr("项目操作未完成"));
-      const item = (data.projects || []).find((project: {key: string}) => project.key === key) as
-        {tasks?: number; native_sessions?: number} | undefined;
-      if (projectDialogTarget) projectDialogTarget.revision = String(data.revision || '');
-      const tasks = Number(item?.tasks || 0);
-      const native = Number(item?.native_sessions || 0);
-      detail.textContent = tr("Monitor 任务 {0} 个，原生会话 {1} 个。", tasks, native) + ' ' +
-        tr("删除后这些任务记录与会话会从列表中消失，且无法恢复；项目文件夹本身不会被删除。");
-      confirm.disabled = !Number(data.count || 0);
-      if (!Number(data.count || 0)) detail.textContent += ' ' + tr("该项目没有可删除的内容。");
-    } catch (e) {
-      if (!dialog.open || projectDialogTarget?.key !== key) return;
-      detail.textContent = '';
-      error.textContent = e instanceof Error ? e.message : String(e);
-      error.hidden = false;
-      confirm.disabled = true;
-    }
-    return;
-  }
   try {
     const response = await fetch('/api/projects', {cache: 'no-store'});
     const data = await response.json();
@@ -733,7 +703,6 @@ function wireProjectGovernance(): void {
     try {
       const body: Record<string, unknown> = {action: target.mode, key: target.key,
         name: target.name, root: target.root};
-      if (target.mode === 'delete' && target.revision) body.revision = target.revision;
       const response = await fetch('/api/projects', {method:'POST',
         headers:{'Content-Type':'application/json', 'X-Monitor-Action':'projects'},
         body:JSON.stringify(body)});
@@ -751,8 +720,7 @@ function wireProjectGovernance(): void {
     } finally {
       projectDialogBusy = false;
       cancel.disabled = false;
-      confirm.textContent = target.mode === 'restore' ? tr("恢复项目")
-        : target.mode === 'delete' ? tr("删除项目") : tr("隐藏项目");
+      confirm.textContent = target.mode === 'restore' ? tr("恢复项目") : tr("隐藏项目");
       if (dialog.open) confirm.disabled = false;
     }
   };
@@ -2285,8 +2253,8 @@ function render(focusedTurn?: Turn, cohort = computeMultiTaskCohort(state.sessio
     : [];
   const displayGroups = [...groups, ...hiddenGroups];
   const projectActionButton = (g: ProjectGroup) => typeof isWebMode === 'undefined' || !isWebMode ? '' : g.hidden
-    ? `<button type="button" class="proj-action" data-project-restore="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("恢复项目")}" title="${tr("恢复项目")}">${tr("恢复")}</button><button type="button" class="proj-action" data-project-delete="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("删除项目")}" title="${tr("删除项目")}">${projectTrashIcon}</button>`
-    : `<button type="button" class="proj-action" data-project-hide="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("隐藏项目")}" title="${tr("隐藏项目")}">${projectHideIcon}</button><button type="button" class="proj-action" data-project-delete="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("删除项目")}" title="${tr("删除项目")}">${projectTrashIcon}</button>`;
+    ? `<button type="button" class="proj-action" data-project-restore="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("恢复项目")}" title="${tr("恢复项目")}">${tr("恢复")}</button>`
+    : `<button type="button" class="proj-action" data-project-hide="${esc(g.key)}" data-project-name="${esc(g.name)}" data-project-root="${esc(g.root)}" aria-label="${tr("隐藏项目")}" title="${tr("隐藏项目")}">${projectHideIcon}</button>`;
   const governanceRow = hiddenProjects.length || showHiddenProjects
     ? `<div class="project-governance"><button type="button" data-show-hidden aria-pressed="${showHiddenProjects}">${showHiddenProjects ? tr("隐藏已隐藏项目") : tr("显示已隐藏项目")}${hiddenProjects.length ? tr("（{0}）", hiddenProjects.length) : ''}</button></div>`
     : '';
@@ -4837,7 +4805,7 @@ function wireControls(): void {
   const agyIcon = document.getElementById("choice-agy");
   if (agyIcon) agyIcon.innerHTML = executorIcon("agy");
   document.addEventListener?.('click', event => {
-    const projectButton = (event.target as Element).closest<HTMLButtonElement>('[data-project-hide],[data-project-delete],[data-project-restore],[data-show-hidden]');
+    const projectButton = (event.target as Element).closest<HTMLButtonElement>('[data-project-hide],[data-project-restore],[data-show-hidden]');
     if (projectButton) {
       event.preventDefault();
       event.stopPropagation();

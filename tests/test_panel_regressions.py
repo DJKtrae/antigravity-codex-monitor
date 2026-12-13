@@ -1,8 +1,11 @@
 import json
+import os
 import threading
 import unittest
 from contextlib import contextmanager
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -138,3 +141,54 @@ class PanelRegressions(unittest.TestCase):
             self.assertEqual(len(page['history_session_ids']), 25)
             self.assertTrue(all(s['conversation_id'] == 'current'
                                 for s in page['sessions'] if s['session_id'] in page['history_session_ids']))
+
+    def test_verification_read_only_rejects_every_registered_post(self):
+        actions = {
+            "/api/language": "language", "/api/conversation/delete": "delete",
+            "/api/dispatch/stop": "stop", "/api/projects": "projects",
+            "/api/dispatch/confirm": "confirm", "/api/dispatch/settings": "settings",
+            "/api/dispatch/continue": "continue", "/api/dispatch/steer": "steer",
+            "/api/dispatch/question/reply": "question_reply", "/api/dispatch/compact": "compact",
+            "/api/update/install": "update", "/api/update/cli": "update",
+            "/api/update/dismiss": "update",
+        }
+        dashboard = self.host.dashboard
+
+        class Quiet(dashboard.DashboardHandler):
+            def log_message(self, *args):
+                pass
+
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY="1"), \
+                patch.object(dashboard, "save_language") as language, \
+                patch.object(dashboard.conversation_delete, "monitor_only_result") as delete, \
+                patch.object(dashboard, "stop_dispatch") as stop, \
+                patch.object(dashboard, "project_action") as projects, \
+                patch.object(dashboard.monitor_actions, "confirm_request") as confirm, \
+                patch.object(dashboard.monitor_actions, "settings_request") as settings, \
+                patch.object(dashboard.monitor_actions, "invoke") as invoke, \
+                patch.object(dashboard.manual_compaction, "request") as compact, \
+                patch.object(dashboard.updates, "update_result") as updates:
+            callbacks = (language, delete, stop, projects, confirm, settings, invoke, compact, updates)
+            with ThreadingHTTPServer(("127.0.0.1", 0), Quiet) as http:
+                thread = threading.Thread(target=http.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    port = http.server_port
+                    conn = HTTPConnection("127.0.0.1", port, timeout=5)
+                    # Read routes still load the panel state.
+                    conn.request("GET", "/api/projects")
+                    self.assertEqual(conn.getresponse().status, 200)
+                    for path, action in actions.items():
+                        conn.request("POST", path, "{}", {
+                            "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json",
+                            "X-Monitor-Action": action,
+                        })
+                        response = conn.getresponse()
+                        result = json.load(response)
+                        self.assertEqual((response.status, result.get("code")), (403, "read_only"), path)
+                    conn.close()
+                finally:
+                    http.shutdown()
+                    thread.join()
+            for callback in callbacks:
+                callback.assert_not_called()

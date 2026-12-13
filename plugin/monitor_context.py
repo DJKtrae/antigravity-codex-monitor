@@ -3,7 +3,10 @@
 import os
 from pathlib import PureWindowsPath
 
-import codex_paths
+if __package__:
+    from . import codex_paths
+else:
+    import codex_paths
 
 
 LEDGER_NAME = "antigravity-monitor.sqlite"

@@ -70,6 +70,25 @@ print(json.dumps({'response':payload}))
         with closing(sqlite3.connect(self.host)) as db, db:
             db.execute("UPDATE conversation_summaries SET status=?", (status,))
 
+    def test_dsh_timer_receipt_uses_status_tool_and_preserves_antigravity_event(self):
+        with patch.dict(os.environ, DSH_PROFILE="desk", ANTIGRAVITY_MONITOR_HOST="dsh"):
+            timer = events.switch(self.owner, "first", "timer")
+            self.assertEqual(timer["followup_mode"], "timer")
+            self.assertNotIn("followup_artifact", timer)
+            self.assertEqual(timer["followup_tool"], "get_dispatch_status")
+            self.assertIn("get_dispatch_status", timer["followup_hint"])
+            self.assertNotIn("followup_fallback", timer)
+            fallback = events.switch(self.owner, "first", "event")
+            self.assertEqual(fallback["followup_mode"], "timer")
+            self.assertEqual(fallback["followup_fallback"],
+                             "Monitor event sidecar or App conversation status unavailable.")
+            self.assertNotIn("followup_artifact", fallback)
+        with patch.dict(os.environ, DSH_PROFILE="", ANTIGRAVITY_MONITOR_HOST="antigravity"):
+            antigravity = events.switch(self.owner, "first", "timer")
+        self.assertEqual(antigravity["followup_mode"], "timer")
+        self.assertIn("followup_artifact", antigravity)
+        self.assertNotIn("followup_tool", antigravity)
+
     def eventually(self, check, timeout=10):
         end = time.monotonic() + timeout
         while time.monotonic() < end:

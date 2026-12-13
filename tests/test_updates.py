@@ -38,7 +38,8 @@ class UpdateTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
-        env = patch.dict(os.environ, CODEX_HOME=str(self.base / "history"))
+        env = patch.dict(os.environ, CODEX_HOME=str(self.base / "history"),
+                         DSH_PROFILE="", ANTIGRAVITY_MONITOR_HOST="antigravity")
         env.start()
         self.addCleanup(env.stop)
         self.target = self.base / "installed"
@@ -251,6 +252,20 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("大版本更新", stream.getvalue())
         self.assertIn("DSH", stream.getvalue())
         self.assertEqual({p.name: p.read_bytes() for p in self.target.iterdir()}, before)
+
+    def test_dsh_package_install_never_invokes_antigravity_installer(self):
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_HOST="dsh", DSH_PROFILE="desk"), \
+                patch.object(updates, "latest_release") as release, \
+                patch.object(updates, "fetch_package") as download, \
+                patch.object(updates.subprocess, "run") as installer:
+            result = updates.update_result(self.manager.install, "2.0.0")
+        self.assertEqual(result.get("code"), "update_via_dsh_host")
+        self.assertEqual(result.get("profile"), "desk")
+        self.assertIn("dsh plugin add antigravity-codex-monitor --profile desk", result.get("instructions", ""))
+        release.assert_not_called()
+        download.assert_not_called()
+        installer.assert_not_called()
+        self.assertEqual(updates.installed_version(self.target), "1.1.2")
 
     def test_preview_check_is_read_only_and_install_requires_a_same_origin_post(self):
         class Quiet(dashboard_server.DashboardHandler):

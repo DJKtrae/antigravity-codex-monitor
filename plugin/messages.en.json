@@ -377,5 +377,10 @@
   "项目内容已变化，请重新确认删除": "The project changed. Reopen the delete confirmation.",
   "项目里还有未结束的任务，请等它们结束后再删除": "This project still has unfinished tasks. Wait for them to finish before deleting it.",
   "部分内容未能删除": "Some items could not be deleted.",
-  "缺少有效的删除确认": "The delete confirmation is missing or invalid."
+  "缺少有效的删除确认": "The delete confirmation is missing or invalid.",
+  "项目删除已停用，请改用隐藏项目；原生会话请在各自宿主中管理。": "Project deletion is disabled. Hide the project instead; manage native sessions in their own host.",
+  "请使用「隐藏项目」隐藏整组，或逐个删除 Monitor 记录。": "Use Hide project to hide the group, or delete Monitor records one task at a time.",
+  "Monitor 数据版本（{0}）高于当前程序支持的 {1}，请升级 Monitor 后再试。": "The Monitor data version ({0}) is newer than this program supports ({1}). Upgrade Monitor and try again.",
+  " 使用 get_dispatch_status 和派单 {0} 查询进度；不要读取反重力回执文件。": " Use get_dispatch_status with dispatch {0} to check progress; do not read an Antigravity receipt file.",
+  "DSH 宿主请通过 DSH 包管理器更新 Monitor，不要使用反重力更新器。请在 DSH 配置下运行：{0}": "A DSH host must update Monitor through its DSH package manager, not the Antigravity updater. Run under the DSH profile: {0}"
 }

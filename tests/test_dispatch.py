@@ -1298,6 +1298,42 @@ class DispatchTests(unittest.TestCase):
         turns = dashboard_server.parse_rollout(str(rollout))
         self.assertEqual([t.get("service_tier") for t in turns], [None, "priority", "default"])
 
+    def test_future_schema_rejected_before_any_write_or_journal_change(self):
+        path = routing.database()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        future = routing.SCHEMA_VERSION + 1
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE sentinel (value TEXT)")
+            db.execute("INSERT INTO sentinel VALUES ('keep')")
+            db.execute(f"PRAGMA user_version={future}")
+            db.execute("PRAGMA journal_mode=DELETE")
+        before = path.read_bytes()
+        with self.assertRaises(routing.SchemaTooNew) as rejected:
+            routing.set_speed("A", "fast")
+        self.assertEqual(rejected.exception.code, "schema_too_new")
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], future)
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+            self.assertEqual(db.execute("SELECT value FROM sentinel").fetchone()[0], "keep")
+        self.assertFalse(path.with_name(path.name + "-wal").exists())
+        self.assertFalse(path.with_name(path.name + "-shm").exists())
+        self.assertEqual(path.read_bytes(), before)
+        with self.assertRaises(routing.SchemaTooNew):
+            routing.migrate_existing_database()
+        with self.assertRaises(routing.SchemaTooNew):
+            with routing.worker_database():
+                self.fail("a future schema must not enter the worker fast path")
+        # Another writer may upgrade after our pre-check but before the write
+        # transaction. _ensure_schema re-checks inside BEGIN IMMEDIATE.
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(f"PRAGMA user_version={future + 1}")
+            with self.assertRaises(routing.SchemaTooNew):
+                routing._ensure_schema(db)
+            db.rollback()
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], future)
+
     def test_shared_sqlite_rejects_old_writer_and_preserves_pre_constraint_rows(self):
         routing.save_model_settings("A", policy="allow_override")
         routing.prepare("A", "explicit", "inspect", self.cwd, codex_model="A")

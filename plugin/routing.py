@@ -29,6 +29,16 @@ CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _UNSET = object()
 
 
+class SchemaTooNew(ValueError):
+    """The ledger was written by a newer Monitor than this process understands."""
+    code = "schema_too_new"
+
+    def __init__(self, version=None):
+        self.version = version
+        super().__init__(localize("Monitor 数据版本（{0}）高于当前程序支持的 {1}，请升级 Monitor 后再试。",
+                                  version if version is not None else "?", SCHEMA_VERSION))
+
+
 def now_ms():
     return time.time_ns() // 1_000_000
 
@@ -95,7 +105,10 @@ def worker_database():
     with closing(sqlite3.connect(path, timeout=12)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
-        ready = (db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION and
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise SchemaTooNew(version)
+        ready = (version == SCHEMA_VERSION and
                  db.execute("PRAGMA journal_mode").fetchone()[0] == "wal")
         token = _worker_db.set((path, db) if ready else None)
         try:
@@ -131,6 +144,11 @@ def connection(write=False):
         db.execute("PRAGMA foreign_keys=ON")
     try:
         if write:
+            if not reuse:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version > SCHEMA_VERSION:
+                    # Refuse before switching journal mode or opening a write transaction.
+                    raise SchemaTooNew(version)
             try:
                 if not reuse and db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                     # Concurrent first opens can both see DELETE. SQLite may report
@@ -173,7 +191,11 @@ def connection(write=False):
 
 
 def _ensure_schema(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        # Re-check after BEGIN IMMEDIATE in case another process upgraded first.
+        raise SchemaTooNew(version)
+    if version == SCHEMA_VERSION:
         return
     db.execute("CREATE TABLE IF NOT EXISTS routes (conversation TEXT PRIMARY KEY, executor TEXT NOT NULL)")
     db.execute("""CREATE TABLE IF NOT EXISTS jobs (
@@ -511,9 +533,17 @@ def migrate_existing_database():
     """Apply pending migrations before the first panel read, leaving verification read-only."""
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         return
-    with connection() as db:
-        needs_migration = (monitor_context.resolve()["data_mode"] != "shared" if db is None
-                           else db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION)
+    path = database()
+    if path.is_file():
+        with closing(sqlite3.connect(path, timeout=12)) as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise SchemaTooNew(version)
+            has_jobs = db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() is not None
+        needs_migration = (version < SCHEMA_VERSION if has_jobs
+                           else monitor_context.resolve()["data_mode"] != "shared")
+    else:
+        needs_migration = monitor_context.resolve()["data_mode"] != "shared"
     if needs_migration:
         with connection(write=True):
             pass

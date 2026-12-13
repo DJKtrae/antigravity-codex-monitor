@@ -44,6 +44,7 @@ class DshServer(BaseHTTPRequestHandler):
     state = {
         'delete': False, 'preview_reason': '', 'preview_scope': '', 'commit_reason': '',
         'requests': [], 'deletes': [], 'polls': 0, 'remove': set(),
+        'hidden': [], 'project_posts': [],
     }
 
     def log_message(self, *args):
@@ -66,8 +67,8 @@ class DshServer(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(self.panel)
             return
-        if url.path == '/index.html':
-            body = HOST_PAGE.encode('utf-8')
+        if url.path in ('/index.html', '/project.html'):
+            body = (HOST_PAGE if url.path == '/index.html' else PROJECT_HOST_PAGE).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
@@ -108,6 +109,8 @@ class DshServer(BaseHTTPRequestHandler):
             current = session('s1', 'conv-a', 'd1')
             rows = [current] if scope == 'current' else [current, session('s2', 'conv-b', 'd2', project='other')]
             rows = [row for row in rows if row['session_id'] not in self.state['remove']]
+            hidden_keys = {item['key'] for item in self.state['hidden']}
+            rows = [row for row in rows if row['project_key'] not in hidden_keys]
             self.send_json({
                 'language': 'zh-CN', 'changed': True, 'fingerprint': f'fp-{self.state["polls"]}',
                 'history_version': 3, 'conversation_id': 'conv-a', 'history_scope': scope,
@@ -116,15 +119,40 @@ class DshServer(BaseHTTPRequestHandler):
                 'codex_model_policy': 'inherit_only', 'dsh_model_policy': 'inherit_only',
                 'executors': {key: {'available': True} for key in ('codex', 'dsh', 'claude', 'agy')},
                 'capabilities': {'dispatch': True, 'models': True, 'delete': self.state['delete']},
+                **({'hidden_projects': self.state['hidden']} if self.state['hidden'] else {}),
+            })
+            return
+        if url.path == '/api/projects':
+            self.send_json({
+                'projects': [
+                    {'key': '/demo', 'name': 'demo', 'root': '/demo', 'tasks': 1, 'native_sessions': 0},
+                    {'key': '/other', 'name': 'other', 'root': '/other', 'tasks': 1, 'native_sessions': 0},
+                ],
+                'hidden': self.state['hidden'],
             })
             return
         self.send_error(404)
 
     def do_POST(self):
+        size = int(self.headers.get('Content-Length', '0'))
+        if self.path == '/api/projects':
+            body = json.loads(self.rfile.read(size) or b'{}')
+            self.state['project_posts'].append(body)
+            if body.get('action') == 'delete':
+                self.send_json({'error': 'Project deletion is disabled. Hide the project instead.',
+                                'code': 'project_delete_disabled',
+                                'hint': 'Use Hide project or delete Monitor records individually.'}, 409)
+                return
+            key = body.get('key')
+            hidden = [item for item in self.state['hidden'] if item.get('key') != key]
+            if body.get('action') == 'hide':
+                hidden.append({'key': key, 'name': body.get('name') or key, 'root': body.get('root') or key})
+            self.state['hidden'] = hidden
+            self.send_json({'projects': [], 'hidden': hidden})
+            return
         if self.path != '/api/conversation/delete':
             self.send_error(404)
             return
-        size = int(self.headers.get('Content-Length', '0'))
         body = json.loads(self.rfile.read(size) or b'{}')
         self.state['deletes'].append(body)
         if not body.get('confirmation'):
@@ -151,7 +179,8 @@ class DshServer(BaseHTTPRequestHandler):
 class DshMonitorUiTests(unittest.TestCase):
     def setUp(self):
         DshServer.state = {'delete': False, 'preview_reason': '', 'preview_scope': '', 'commit_reason': '',
-                           'requests': [], 'deletes': [], 'polls': 0, 'remove': set()}
+                           'requests': [], 'deletes': [], 'polls': 0, 'remove': set(),
+                           'hidden': [], 'project_posts': []}
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), DshServer)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -183,6 +212,25 @@ class DshMonitorUiTests(unittest.TestCase):
             self.assertTrue(body['all_history'])
         self.assertEqual(deletes[-2]['confirmation'], '')
         self.assertEqual(deletes[-1]['confirmation'], 'token-1')
+
+
+    @unittest.skipUnless(chromium(), 'Chromium browser is unavailable')
+    def test_project_menu_hides_and_restores_without_native_delete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proc = subprocess.run([
+                chromium(), '--headless', '--disable-gpu', '--disable-background-networking',
+                '--no-first-run', '--no-sandbox', '--no-proxy-server', '--force-prefers-reduced-motion',
+                '--user-data-dir=' + str(Path(directory) / 'profile'), '--virtual-time-budget=60000', '--dump-dom',
+                f'http://127.0.0.1:{self.server.server_port}/project.html',
+            ], capture_output=True, encoding='utf-8', errors='replace', timeout=90, check=True)
+        parser = ResultParser()
+        parser.feed(proc.stdout)
+        self.assertEqual(parser.result, 'passed', parser.result or proc.stderr[-3000:])
+        posts = DshServer.state['project_posts']
+        self.assertTrue(any(body.get('action') == 'hide' for body in posts), posts)
+        self.assertTrue(any(body.get('action') == 'restore' for body in posts), posts)
+        self.assertEqual([body for body in posts if body.get('action') == 'delete'],
+                         [{'action': 'delete', 'key': '/demo'} for _ in range(2)])
 
 
 class ResultParser(HTMLParser):
@@ -317,6 +365,74 @@ async function run(){
     q('[data-delete-confirm]').click();
     await until(()=>!q('#delete-dialog').open,'commit closes '+lang);
     if(lang==='zh-CN') await fetch('/control?reset=1');
+  }
+}
+run().then(()=>document.body.dataset.result='passed',error=>document.body.dataset.result=String(error.stack));
+</script>'''
+
+
+PROJECT_HOST_PAGE = r'''<!doctype html><meta charset="utf-8"><body data-result="starting">
+<iframe id="panel" style="width:1100px;height:720px;border:0"></iframe><script>
+const panel=document.querySelector('iframe');
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+function check(value,why){if(!value) throw Error(why)}
+async function until(condition,label){
+  for(let i=0;i<400;i++){if(await condition())return;await pause(25)}
+  throw Error('Waiting for '+label);
+}
+async function run(){
+  for(const lang of ['zh-CN','en']){
+    panel.src='/dsh?readonly=0&lang='+lang;
+    await until(()=>panel.contentDocument?.querySelector('#side-list'),'panel '+lang);
+    for(const width of [1100,360]){
+      panel.style.width=width+'px'; await pause(150);
+      const doc=()=>panel.contentDocument, q=s=>doc().querySelector(s), qa=s=>[...doc().querySelectorAll(s)];
+      const scope=width>=780?'.sidebar':'#task-picker';
+      if(width<780 && !q('#task-picker').open){ q('#task-trigger').click(); await pause(80); }
+      let ready=false;
+      for(let attempt=0;attempt<3&&!ready;attempt++){
+        if(q('#project-dialog').open){
+          q('[data-project-cancel]').click();
+          await until(()=>!q('#project-dialog').open,'close retry '+lang+' '+width);
+        }
+        await until(()=>q(scope+' [data-project-hide]'),'hide entry '+lang+' '+width);
+        const hide=q(scope+' [data-project-hide]');
+        check(hide.offsetWidth>0&&hide.offsetHeight>0,'visible hide '+lang+' '+width);
+        check(q('[data-project-delete]')===null,'no project delete '+lang+' '+width);
+        check(hide.getAttribute('aria-label')===(lang==='zh-CN'?'隐藏项目':'Hide project'),'hide label '+lang+' '+width);
+        hide.click();
+        await until(()=>q('#project-dialog').open,'hide dialog '+lang+' '+width);
+        check(q('#project-heading').textContent.includes(lang==='zh-CN'?'隐藏项目':'Hide project'),
+          'hide heading '+lang+' '+width);
+        check(!q('[data-project-delete]'),'dialog has no delete '+lang+' '+width);
+        try { await until(()=>!q('[data-project-confirm]').disabled,'confirm ready '+lang+' '+width); ready=true; }
+        catch(error) { await pause(200); }
+      }
+      check(ready,'confirm ready after retry '+lang+' '+width);
+      q('[data-project-confirm]').click();
+      await until(()=>!q('#project-dialog').open,'hide applied '+lang+' '+width);
+      await until(()=>q('#side-list [data-show-hidden]'),'show hidden '+lang+' '+width);
+      q('#side-list [data-show-hidden]').click(); await pause(120);
+      if(q('#side-list [data-show-hidden]').getAttribute('aria-pressed')!=='true'){
+        q('#side-list [data-show-hidden]').click(); await pause(120);
+      }
+      if(width<780 && !q('#task-picker').open){ q('#task-trigger').click(); await pause(80); }
+      await until(()=>q(scope+' [data-project-restore]'),'restore entry '+lang+' '+width);
+      const restore=q(scope+' [data-project-restore]');
+      check(restore.offsetWidth>0,'visible restore '+lang+' '+width);
+      restore.click();
+      await until(()=>q('#project-dialog').open,'restore dialog '+lang+' '+width);
+      q('[data-project-confirm]').click();
+      await until(()=>!q('#project-dialog').open,'restore applied '+lang+' '+width);
+      await until(()=>q(scope+' [data-project-hide]'),'hide after restore '+lang+' '+width);
+    }
+    // A page from before this release still posts action=delete; the server
+    // must reject it instead of cascading native deletion.
+    const legacy=await panel.contentWindow.fetch('/api/projects',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Monitor-Action':'projects'},
+      body:JSON.stringify({action:'delete',key:'/demo'})});
+    const body=await legacy.json();
+    check(legacy.status===409 && body.code==='project_delete_disabled','legacy delete rejected '+lang);
   }
 }
 run().then(()=>document.body.dataset.result='passed',error=>document.body.dataset.result=String(error.stack));

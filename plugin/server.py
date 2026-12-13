@@ -19,6 +19,7 @@ import event_followup
 from followup_hook import receipt_filename
 import model_catalog
 import monitor_actions
+import monitor_context
 from monitor_actions import panel_context as _panel_context
 import conversation_delete
 import manual_compaction
@@ -736,8 +737,12 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
             with routing.connection() as db:
                 watched = event_followup.watched(db, receipt["dispatch_id"])
             if receipt["status"] in ("pending", "running") or receipt.get("parent_dispatch_id") or followup_mode or watched:
-                context["followup_artifact"] = receipt_filename(receipt["dispatch_id"])
                 context["followup_mode"] = "event" if watched else "timer"
+                # A DSH-hosted caller has no Antigravity conversation directory to
+                # read a receipt from. Point it at the status tool instead.
+                context["followup_host"] = monitor_context.resolve()["host"]
+                if context["followup_host"] != "dsh":
+                    context["followup_artifact"] = receipt_filename(receipt["dispatch_id"])
                 if not watched and followup_mode in ("auto", "event") and not receipt.get("replayed"):
                     context["followup_fallback"] = "Monitor event sidecar or App conversation status unavailable."
         target = receipt["dispatch_id"] if receipt else focus_dispatch_id
@@ -760,6 +765,11 @@ def _route_result(action, conversation_id, focus_dispatch_id="", *, cwd="", foll
             if state.get("followup_fallback"):
                 message += " " + state["followup_fallback"]
             message += localize(" 定时跟进时读取本对话的回执文件 ") + state["followup_artifact"] + "。"
+        elif state.get("followup_mode") == "timer" and state.get("followup_host") == "dsh":
+            if state.get("followup_fallback"):
+                message += " " + state["followup_fallback"]
+            message += localize(" 使用 get_dispatch_status 和派单 {0} 查询进度；不要读取反重力回执文件。",
+                                receipt["dispatch_id"])
     elif state["pending_choice"]:
         message = localize("等待选择执行器")
     elif state["route_executor"]:

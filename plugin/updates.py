@@ -21,11 +21,12 @@ import zipfile
 
 if __package__:
     from .monitor_language import active_language, localize
-    from . import codex_context, dispatch_log
+    from . import codex_context, dispatch_log, monitor_context
 else:
     from monitor_language import active_language, localize
     import codex_context
     import dispatch_log
+    import monitor_context
 
 
 def install_lock(root):
@@ -262,6 +263,21 @@ class TasksRunning(RuntimeError):
     pass
 
 
+class UpdateViaDshHost(ValueError):
+    """A DSH-hosted Monitor must be upgraded by its DSH package manager."""
+    code = "update_via_dsh_host"
+
+    def __init__(self, profile=""):
+        self.profile = profile
+        command = "dsh plugin add antigravity-codex-monitor"
+        if profile:
+            command += f" --profile {profile}"
+        self.instructions = command
+        super().__init__(localize(
+            "DSH 宿主请通过 DSH 包管理器更新 Monitor，不要使用反重力更新器。请在 DSH 配置下运行：{0}",
+            command))
+
+
 @contextmanager
 def idle_dispatches(home):
     # Both gates already exist in older launchers. A routed worker must commit its
@@ -326,6 +342,11 @@ class MonitorUpdates:
         return self.local_state()
 
     def install(self, version):
+        context = monitor_context.resolve()
+        if context["host"] == "dsh":
+            # DSH packages own their install layout and lockfile; the
+            # Antigravity install.py expects mcp_config.json and would fail.
+            raise UpdateViaDshHost(context["profile"])
         if not version_number(version):
             raise ValueError(localize("无效的更新版本"))
         if not self.apply_lock.acquire(blocking=False):
@@ -390,4 +411,11 @@ def update_result(action, *args):
     except subprocess.TimeoutExpired:
         return {"error": localize("安装器响应超时，请核对本机版本后重试")}
     except (ValueError, OSError, RuntimeError, http.client.HTTPException, zipfile.BadZipFile) as exc:
-        return {"error": str(exc)[:400]}
+        result = {"error": str(exc)[:400]}
+        if getattr(exc, "code", None):
+            result["code"] = exc.code
+        if getattr(exc, "profile", None) is not None:
+            result["profile"] = exc.profile
+        if getattr(exc, "instructions", None):
+            result["instructions"] = exc.instructions
+        return result

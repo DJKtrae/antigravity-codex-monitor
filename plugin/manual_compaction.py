@@ -59,7 +59,7 @@ def request(conversation_id, dispatch_id, session_id, turn_id, action):
         if not running:
             # The child checks its ticket after the transaction commits. No CLI
             # call or network wait holds the dispatch ledger's write lock.
-            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), dispatch_id, ticket],
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), dispatch_id, ticket, str(routing.database())],
                              env=routing.codex_environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=os.name != "nt",
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -86,7 +86,12 @@ def take_queued(db, did, attempt, trace):
     return item["ticket"]
 
 
-def run(did, ticket):
+def run(did, ticket, ledger=""):
+    with routing.use_ledger(ledger):
+        return _run(did, ticket)
+
+
+def _run(did, ticket):
     # BEGIN IMMEDIATE synchronizes with request() even on a very fast child.
     with routing.connection(True) as db:
         row = db.execute("""SELECT native_session_id,native_turn_id,trace,context_action FROM jobs
@@ -171,7 +176,7 @@ def exchange(child, sid, tid, initial, timeout=180):
 
     send(1, "initialize", clientInfo=dict(name="dispatch_monitor", version="1"), capabilities={})
     home = reply(1).get("codexHome")
-    if not home or Path(home).resolve() != routing.database().parent.resolve():
+    if not home or Path(home).resolve() != routing.codex_home().resolve():
         raise ValueError(localize("Codex 会话目录与监控面板不一致"))
     send(None, "initialized")
     send(2, "thread/resume", threadId=sid, excludeTurns=True)

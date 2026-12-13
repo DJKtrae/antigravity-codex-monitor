@@ -1,4 +1,4 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -222,58 +222,132 @@ class ConversationDeletionTests(unittest.TestCase):
         # A turn recorded after the hide keeps the project visible as well.
         self.assertTrue(dashboard_server._visible_under_hide(dict(old, turns=[{"started_ms": 2_000}]), hidden_ms))
 
-    def test_project_sessions_split_into_dispatch_and_native_units(self):
-        import dashboard_server
-        key = "c:/temp/codex-probe-test"
-        codex_sid = "01a1d8e7-af50-7f73-9814-5388f6a57a04"
-        sessions = [
-            {"session_id": "native-dispatched", "project_key": key, "status": "completed",
-             "turns": [{"dispatch_id": "job-1", "executor": "dsh", "status": "completed"}]},
-            {"session_id": codex_sid, "project_key": key, "status": "completed",
-             "turns": [{"status": "completed"}]},
-            {"session_id": "session-standalone", "project_key": key, "status": "completed", "turns": []},
-            {"session_id": "other-project", "project_key": "d:/elsewhere", "status": "completed", "turns": []},
-            {"session_id": "pending", "project_key": key, "status": "running", "turns": []},
-        ]
-        entries = {entry["session_id"]: entry for entry in dashboard_server._project_session_entries(sessions, key)}
-        self.assertEqual(set(entries), {"native-dispatched", codex_sid, "session-standalone"})
-        self.assertEqual(entries["native-dispatched"]["kind"], "dispatch")
-        self.assertEqual(entries["native-dispatched"]["dispatch_id"], "job-1")
-        self.assertEqual(entries[codex_sid]["kind"], "codex")
-        self.assertEqual(entries["session-standalone"]["kind"], "dsh")
-
-    def test_project_delete_needs_a_matching_revision_and_deletes_native_sessions(self):
-        import dashboard_server
+    def project_fixture(self):
+        """A project with every native shape the old cascade used to remove."""
         key = "c:/temp/codex-probe-delete"
         codex_sid = "01a1d8e7-af50-7f73-9814-5388f6a57a04"
-        sessions = [{"session_id": codex_sid, "project_key": key, "status": "completed",
-                     "turns": [{"status": "completed"}]}]
-        calls = []
-        with patch.object(dashboard_server, "build_state", return_value={"sessions": sessions}), \
-                patch.object(deletion, "delete_codex", side_effect=calls.append):
-            preview = dashboard_server.project_action({"action": "delete", "key": key, "name": "probe"})
-            self.assertEqual(preview["count"], 1)
-            self.assertEqual(calls, [])
-            stale = dashboard_server.project_action({"action": "delete", "key": key, "revision": "stale"})
-            self.assertEqual(stale.get("code"), "reopen_required")
-            self.assertEqual(calls, [])
-            done = dashboard_server.project_action({"action": "delete", "key": key,
-                                                    "revision": preview["revision"]})
-            self.assertEqual(done["deleted"], 1)
-            self.assertEqual(calls, [codex_sid])
+        dsh_sid = "session-project-dsh"
+        self.job("codex-job", codex_sid, executor="codex", cwd=key)
+        self.job("dsh-job", dsh_sid, executor="dsh", cwd=key)
+        # A native family shared by two conversations must be preserved too.
+        self.job("shared-a", dsh_sid, executor="dsh", owner="owner", cwd=key)
+        self.job("shared-b", dsh_sid, executor="dsh", owner="other", cwd=key)
+        # A running task and a compaction reservation are both outside any delete snapshot.
+        self.job("running-job", "session-running", status="running", executor="dsh", cwd=key)
+        (self.root / "codex/sessions/2026/12/13").mkdir(parents=True, exist_ok=True)
+        rollout = self.root / "codex/sessions/2026/12/13" / f"rollout-{codex_sid}.jsonl"
+        rollout.write_bytes(b"native-codex-rollout")
+        _, dsh_file = self.dsh_session(dsh_sid)
+        with routing.connection(True) as db:
+            db.execute("UPDATE jobs SET context_action=? WHERE id='running-job'",
+                       (json.dumps({"state": "running", "ticket": "compact", "updated_ms": 1}),))
+        return key, codex_sid, dsh_sid, rollout, dsh_file
 
-    def test_project_delete_refuses_while_work_is_running(self):
+    def test_project_delete_rejects_legacy_revision_without_touching_native_sessions(self):
         import dashboard_server
-        key = "c:/temp/codex-probe-busy"
-        sessions = [{"session_id": "session-busy", "project_key": key, "status": "running",
-                     "turns": [{"status": "running"}]}]
-        with patch.object(dashboard_server, "build_state", return_value={"sessions": sessions}), \
-                patch.object(deletion, "delete_dsh") as delete_dsh:
-            preview = dashboard_server.project_action({"action": "delete", "key": key})
-            blocked = dashboard_server.project_action({"action": "delete", "key": key,
-                                                       "revision": preview["revision"]})
-            self.assertEqual(blocked.get("code"), "project_active")
+        key, codex_sid, dsh_sid, rollout, dsh_file = self.project_fixture()
+        before_jobs = None
+        with routing.connection() as db:
+            before_jobs = [tuple(row) for row in db.execute("SELECT id,status,native_session_id,conversation FROM jobs ORDER BY id")]
+
+        def unchanged():
+            with routing.connection() as db:
+                self.assertEqual([tuple(row) for row in db.execute(
+                    "SELECT id,status,native_session_id,conversation FROM jobs ORDER BY id")], before_jobs)
+            self.assertEqual(rollout.read_bytes(), b"native-codex-rollout")
+            self.assertEqual(dsh_file.read_bytes(), b"native-session")
+
+        with patch.object(deletion, "delete_codex") as delete_codex, \
+                patch.object(deletion, "delete_dsh") as delete_dsh, \
+                patch.object(deletion, "deletion") as cascade:
+            for body in ({"action": "delete", "key": key, "name": "probe"},
+                         {"action": "delete", "key": key, "revision": "legacy-revision"},
+                         {"action": "delete", "key": key, "revision": ""}):
+                rejected = dashboard_server.project_action(body)
+                self.assertEqual(rejected.get("code"), "project_delete_disabled")
+                self.assertIn("隐藏", rejected["error"])
+                self.assertIn("hint", rejected)
+            delete_codex.assert_not_called()
             delete_dsh.assert_not_called()
+            cascade.assert_not_called()
+            unchanged()
+
+    def test_project_hide_restore_preserves_ledger_and_native_sessions(self):
+        import dashboard_server
+        key, _, _, rollout, dsh_file = self.project_fixture()
+        with routing.connection() as db:
+            before = [tuple(row) for row in db.execute("SELECT id,status,native_session_id FROM jobs ORDER BY id")]
+        hidden = dashboard_server.project_action({"action": "hide", "key": key, "name": "probe", "root": key})
+        self.assertNotIn("error", hidden)
+        self.assertIn(key, {item["key"] for item in hidden["hidden"]})
+        self.assertIn(key, routing.hidden_project_keys())
+        with routing.connection() as db:
+            self.assertEqual([tuple(row) for row in db.execute(
+                "SELECT id,status,native_session_id FROM jobs ORDER BY id")], before)
+        self.assertEqual(rollout.read_bytes(), b"native-codex-rollout")
+        self.assertEqual(dsh_file.read_bytes(), b"native-session")
+        restored = dashboard_server.project_action({"action": "restore", "key": key})
+        self.assertNotIn("error", restored)
+        self.assertNotIn(key, routing.hidden_project_keys())
+        self.assertIn("running-job", {row[0] for row in before})
+        with routing.connection() as db:
+            self.assertEqual([tuple(row) for row in db.execute(
+                "SELECT id,status,native_session_id FROM jobs ORDER BY id")], before)
+
+    def test_profile_ledger_codex_delete_uses_native_home_and_thread_family(self):
+        import dashboard_server
+        from io import StringIO
+        codex_home = self.root / "codex"
+        sid = "00000000-0000-4000-8000-000000000011"
+        child = "00000000-0000-4000-8000-000000000012"
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_DATA_MODE="profile", DSH_PROFILE="desk"):
+            ledger = routing.database()
+            self.assertNotEqual(ledger.parent, codex_home)
+            self.job("profile-parent", sid, executor="codex")
+            self.job("profile-child", child, executor="codex")
+            state_db = codex_home / "state_5.sqlite"
+            state_db.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(state_db)) as db, db:
+                db.execute("CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id)")
+                db.execute("INSERT INTO thread_spawn_edges VALUES(?,?)", (sid, child))
+            with patch.object(dashboard_server, "state_database", return_value=state_db):
+                self.assertEqual(deletion.codex_family(sid), {sid, child})
+            # The family is registered and deleted together inside the profile ledger.
+            with patch.object(dashboard_server, "state_database", return_value=state_db), \
+                    patch.object(deletion, "delete_codex") as delete:
+                plan = deletion.result(dispatch_id="profile-parent", session_id="profile-parent",
+                                       conversation_id="owner")
+                self.assertEqual(plan["count"], 2)
+                done = deletion.result(dispatch_id="profile-parent", session_id="profile-parent",
+                                       conversation_id="owner", confirmation=plan["confirmation"])
+                self.assertTrue(done["deleted"])
+                self.assertEqual(set(done["dispatch_ids"]), {"profile-parent", "profile-child"})
+                delete.assert_called_once_with(sid)
+
+        @contextmanager
+        def peer(home, delete_error=None):
+            messages = [json.dumps({"id": 1, "result": {"codexHome": str(home)}}),
+                        json.dumps({"id": 2, **({"error": delete_error} if delete_error else {"result": {}})})]
+            with patch.object(deletion.subprocess, "Popen") as spawn:
+                proc = spawn.return_value.__enter__.return_value
+                proc.stdout = StringIO("\n".join(messages) + "\n")
+                yield spawn
+
+        with patch.object(routing, "executable", return_value=sys.executable), \
+                patch.object(deletion.dsh_control, "kill_posix_group"):
+            with peer(self.root / "elsewhere"):
+                with self.assertRaisesRegex(ValueError, "目录与监控面板不一致"):
+                    deletion.delete_codex(sid)
+            rollout = codex_home / "sessions/2026/12/13" / f"rollout-{sid}.jsonl"
+            rollout.parent.mkdir(parents=True, exist_ok=True)
+            rollout.write_bytes(b"zombie")
+            with peer(codex_home, {"code": -32000, "message": f"thread {sid} not found"}):
+                with self.assertRaisesRegex(ValueError, "删除失败"):
+                    deletion.delete_codex(sid)
+            rollout.unlink()
+            # No rollout under the native home: the native delete already finished.
+            with peer(codex_home, {"code": -32000, "message": f"thread {sid} not found"}):
+                deletion.delete_codex(sid)
 
     def test_codex_deletion_uses_expanded_profile(self):
         from io import StringIO

@@ -3,6 +3,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -83,7 +85,7 @@ class ManualCompactionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.action("start")
             launch.assert_called_once()
-            ticket = launch.call_args.args[0][-1]
+            ticket = launch.call_args.args[0][3]
         during = dashboard.conversation_fingerprint("chat")
         self.assertNotEqual(before, during)
         self.assertFalse(self.turn()["can_continue"])
@@ -141,7 +143,7 @@ class ManualCompactionTests(unittest.TestCase):
     def test_updates_wait_for_compaction_even_after_the_dispatch_ends(self):
         with patch.object(manual.subprocess, "Popen") as launch:
             self.action("start")
-            ticket = launch.call_args.args[0][-1]
+            ticket = launch.call_args.args[0][3]
         self.assertTrue(updates.active_jobs())
         with self.assertRaises(updates.TasksRunning), updates.idle_dispatches(self.root):
             self.fail("an update entered during compaction")
@@ -157,7 +159,7 @@ class ManualCompactionTests(unittest.TestCase):
     def test_failure_releases_session_and_keeps_previous_measurement(self):
         with patch.object(manual.subprocess, "Popen") as launch:
             self.action("start")
-            ticket = launch.call_args.args[0][-1]
+            ticket = launch.call_args.args[0][3]
         with patch.object(manual, "compact", side_effect=ValueError("unsupported")):
             manual.run("first", ticket)
         turn = self.turn()
@@ -165,6 +167,79 @@ class ManualCompactionTests(unittest.TestCase):
         self.assertEqual(turn["codex_context"]["used"], 87)
         self.assertTrue(turn["can_continue"])
         self.assertEqual(turn["status"], "completed")
+
+    def test_idle_compaction_child_uses_selected_ledger_and_native_home(self):
+        with routing.connection() as db:
+            shared_before = db.execute("SELECT context_action FROM jobs WHERE id='first'").fetchone()[0]
+        with patch.dict(os.environ, ANTIGRAVITY_MONITOR_DATA_MODE="profile", DSH_PROFILE="desk"):
+            ledger = routing.database()
+            self.assertNotEqual(ledger.parent, self.root)
+            # The same dispatch/session IDs also exist in the shared ledger.
+            with routing.connection(True) as db:
+                db.execute("""INSERT INTO jobs (id,conversation,prompt,cwd,mode,effort,resume,executor,status,
+                    created,started,updated,ended_ms,trace,native_session_id,native_turn_id)
+                    VALUES ('first','chat','profile task',?,'read-only','high','','codex','completed',10,10,20,20,
+                    ?,'native','turn')""", (str(self.root), json.dumps(self.trace)))
+            with patch.object(manual.subprocess, "Popen") as launch:
+                self.assertEqual(self.action("start"), {"state": "running"})
+                command = launch.call_args.args[0]
+            self.assertEqual(command[:3], [sys.executable, manual.__file__, "first"])
+            self.assertEqual(Path(command[4]).is_absolute(), True)
+            self.assertEqual(Path(command[4]), ledger)
+            with routing.connection() as db:
+                item = json.loads(db.execute("SELECT context_action FROM jobs WHERE id='first'").fetchone()[0])
+            ticket = item["ticket"]
+            self.assertEqual(command[3], ticket)
+            # An old ticket from another run must not touch the selected ledger.
+            manual.run("first", "stale-ticket", str(ledger))
+            with routing.connection() as db:
+                self.assertEqual(json.loads(db.execute(
+                    "SELECT context_action FROM jobs WHERE id='first'").fetchone()[0]), item)
+
+            # Run the real child process against a fake app-server. A copied
+            # interpreter named codex.exe receives "app-server" as its script.
+            fake_cli = self.root / ("codex.exe" if os.name == "nt" else "codex")
+            shutil.copyfile(sys.executable, fake_cli)
+            fake_cli.chmod(0o755)
+            (self.root / "fake-app-server.json").write_text(
+                json.dumps({"sid": "native", "tid": "turn"}), encoding="utf-8")
+            (self.root / "app-server").write_text(
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "cfg = json.loads(Path(__file__).with_name('fake-app-server.json').read_text())\n"
+                "sid, tid = cfg['sid'], cfg['tid']\n"
+                "def send(msg):\n"
+                "    sys.stdout.write(json.dumps(msg) + '\\n'); sys.stdout.flush()\n"
+                "for line in sys.stdin:\n"
+                "    message = json.loads(line)\n"
+                "    method, rid = message.get('method'), message.get('id')\n"
+                "    if method == 'initialize':\n"
+                "        send({'id': rid, 'result': {'codexHome': os.environ['CODEX_HOME']}})\n"
+                "    elif method == 'thread/resume':\n"
+                "        send({'id': rid, 'result': {'thread': {'id': sid, 'status': {'type': 'idle'}, 'turns': []}}})\n"
+                "    elif method == 'thread/turns/list':\n"
+                "        send({'id': rid, 'result': {'data': [{'id': tid, 'status': 'completed'}]}})\n"
+                "    elif method == 'thread/compact/start':\n"
+                "        send({'id': rid, 'result': {}})\n"
+                "        send({'method': 'turn/started', 'params': {'threadId': sid, 'turn': {'id': 'compact'}}})\n"
+                "        send({'method': 'item/completed', 'params': {'threadId': sid, 'turnId': 'compact',"
+                " 'item': {'type': 'contextCompaction'}}})\n"
+                "        send({'method': 'turn/completed', 'params': {'threadId': sid,"
+                " 'turn': {'id': 'compact', 'status': 'completed'}}})\n",
+                encoding="utf-8")
+            env = {**routing.codex_environment(), "ANTIGRAVITY_MONITOR_CODEX_PATH": str(fake_cli)}
+            result = subprocess.run([sys.executable, manual.__file__, "first", ticket, str(ledger)],
+                                    env=env, cwd=str(self.root), capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with routing.connection() as db:
+                completed = json.loads(db.execute(
+                    "SELECT context_action FROM jobs WHERE id='first'").fetchone()[0])
+                self.assertEqual(completed["state"], "completed")
+                self.assertEqual(completed["context"]["compactions"], 1)
+        # The shared ledger kept the same-ID job untouched.
+        with routing.connection() as db:
+            shared_after = db.execute("SELECT context_action FROM jobs WHERE id='first'").fetchone()[0]
+        self.assertEqual(shared_after, shared_before)
 
     def peer(self, events, tid="turn", status="idle"):
         replies = [dict(id=1, result=dict(codexHome=str(self.root))),
