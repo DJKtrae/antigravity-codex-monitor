@@ -14,6 +14,15 @@ dsh plugin --profile desktop add "D:\path\to\dsh-codex-monitor-0.1.0.tgz"
 
 桌面 workspace 注册由包内 `monitor/scripts/dsh-workspaces.mjs` 提供。升级反重力插件时，安装器会清理旧的 workspace 托管段。仅升级 DSH 且 profile 仍有旧托管段时，可在重启前在新包目录运行 `python monitor/dsh_groups.py --remove-legacy`。
 
+## DSH 默认派单规则
+
+包内 `monitor/rules/dsh-delegation-rule.md` 是 DSH 版「何时主动派单、何时自己做」的 always-on 规则模板（与反重力的 `examples/codex-delegation-rule.md` 同源，按 DSH 的子代理、事件通知和 `AGENTS.md` 机制改写）。两种用法：
+
+- **项目级**：把内容放进项目的 `AGENTS.md`，此后该项目里的 DSH 会话默认按这套分工工作。
+- **全局级**：粘贴进日常使用的 agent preset 系统指令。
+
+规则只约束「该不该派」；「能派给谁」由 Monitor 自动探测可用执行器决定。
+
 如果 DSH 命令尚未加入 PATH，在桌面应用菜单选择 **Manage dsh Command** 即可添加。Web 版可使用 `--profile web` 安装同一个包来浏览会话。
 
 ## Build

@@ -22,6 +22,7 @@ REQUIRED_FILES = {
     "monitor/dashboard_server.py", "monitor/server.py", "monitor/requirements.txt",
     "monitor/ui/app.html", "monitor/scripts/dsh-workspaces.mjs",
     "monitor/skills/monitor-dispatch/SKILL.md", "monitor/dsh-headless.yml",
+    "monitor/rules/dsh-delegation-rule.md",
 }
 
 
@@ -81,6 +82,11 @@ def stage_package(package):
     monitor = package / "monitor"
     shutil.copytree(ROOT / "plugin", monitor, ignore=shutil.ignore_patterns(*IGNORED_MONITOR))
     shutil.copy2(ROOT / "requirements.txt", monitor / "requirements.txt")
+    # The DSH-flavored always-on delegation rule ships with the package even
+    # though it is authored under examples/ next to the Antigravity template.
+    rules = monitor / "rules"
+    rules.mkdir(exist_ok=True)
+    shutil.copy2(ROOT / "examples" / "dsh-delegation-rule.md", rules / "dsh-delegation-rule.md")
     for key_file in sorted(REQUIRED_FILES):
         if not (package / key_file).is_file():
             raise FileNotFoundError(package / key_file)
