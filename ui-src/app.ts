@@ -637,9 +637,11 @@ async function openProjectDialog(mode: 'hide' | 'restore', key: string, name: st
   const title = dialog.querySelector<HTMLElement>('[data-project-title]')!;
   const detail = dialog.querySelector<HTMLElement>('[data-project-detail]')!;
   const error = dialog.querySelector<HTMLElement>('[data-project-error]')!;
+  const heading = dialog.querySelector<HTMLElement>('#project-heading');
   const cancel = dialog.querySelector<HTMLButtonElement>('[data-project-cancel]')!;
   const confirm = dialog.querySelector<HTMLButtonElement>('[data-project-confirm]')!;
   projectDialogTarget = {mode, key, name, root, opener};
+  if (heading) heading.textContent = mode === 'restore' ? tr("恢复项目？") : tr("隐藏项目？");
   title.textContent = name || key;
   error.hidden = true;
   error.textContent = '';
@@ -661,17 +663,16 @@ async function openProjectDialog(mode: 'hide' | 'restore', key: string, name: st
     const tasks = Number(item?.tasks || 0);
     const native = Number(item?.native_sessions || 0);
     detail.textContent = tr("Monitor 任务 {0} 个，原生会话 {1} 个。", tasks, native);
-    if (tasks || native) {
-      detail.textContent += ' ' + tr("仅可隐藏没有任务和原生会话的项目；请先逐项删除该项目的任务。");
-      confirm.disabled = true;
-    } else {
-      confirm.disabled = false;
-    }
+    detail.textContent += ' ' + tr("隐藏后这些任务与原生会话会从列表中移除，可随时用「显示已隐藏项目」恢复；该项目有新任务时会自动重新显示。");
+    confirm.disabled = false;
   } catch (e) {
     if (!dialog.open || projectDialogTarget?.key !== key) return;
-    detail.textContent = '';
+    // The count is only informational: hiding is always allowed, so a failed
+    // lookup must not strand the user with a disabled button.
+    detail.textContent = tr("隐藏后该项目会从列表中移除，可随时用「显示已隐藏项目」恢复。");
     error.textContent = e instanceof Error ? e.message : String(e);
     error.hidden = false;
+    confirm.disabled = false;
   }
 }
 

@@ -779,6 +779,24 @@ def _hidden_project_keys():
         return set()
 
 
+def _visible_under_hide(session, hidden_ms, include_session_id=""):
+    """Hiding a project only covers what already existed when it was hidden.
+
+    A running session, the session the panel is focused on, and any turn that
+    started after the hide stay visible. That keeps an active task reachable and
+    lets new work bring the project back without a manual restore.
+    """
+    hide_ms = hidden_ms.get(session.get("project_key") or "")
+    if hide_ms is None or session.get("session_id") == include_session_id:
+        return True
+    if session.get("status") == "running":
+        return True
+    latest = int(session.get("updated_ms") or 0)
+    for turn in session.get("turns") or ():
+        latest = max(latest, int(turn.get("started_ms") or 0))
+    return latest > hide_ms
+
+
 def project_snapshot():
     index = project_index(scan_sessions=True)
     hidden = routing.hidden_projects()
@@ -797,10 +815,6 @@ def project_action(data):
     if not isinstance(key, str) or not key.strip() or len(key) > 1024:
         raise ValueError(localize("缺少有效的项目标识"))
     if action == "hide":
-        item = project_index(scan_sessions=True).get(key.strip())
-        if item and (item.get("tasks") or item.get("native_sessions")):
-            return {"error": localize("项目仍有任务或原生会话，请先逐项处理后再隐藏"),
-                    "code": "project_not_empty", **project_snapshot()}
         routing.hide_project(key.strip(), data.get("name", ""), data.get("root", ""), source="user")
     elif action == "restore":
         routing.restore_project(key.strip())
@@ -1948,13 +1962,13 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
             fields.extend(t.get(k) for t in s["turns"] for k in ("prompt", "final_message", "dispatch_id", "model", "launch_codex_model", "launch_agy_model"))
             return any(query in str(v).casefold() for v in fields if v)
         sessions = [s for s in sessions if matches(s)]
-    hidden_keys = _hidden_project_keys()
-    if hidden_keys:
+    hidden = routing.hidden_projects()
+    if hidden:
         # Titles can rewrite DSH scratch project keys; resolve them before filtering
         # so a restored/hidden project maps to the same key on every rescan.
         workspace_names.apply_titles(sessions, sync=False)
-        sessions = [s for s in sessions
-                    if s.get("project_key") not in hidden_keys or s.get("session_id") == include_session_id]
+        hidden_ms = {row["key"]: int(row.get("hidden_ms") or 0) for row in hidden}
+        sessions = [s for s in sessions if _visible_under_hide(s, hidden_ms, include_session_id)]
     sessions.sort(key=lambda s: (s.get("status") == "running", int(s.get("updated_ms") or 0)), reverse=True)
     visible = sessions[:limit]
     for session in sessions[limit:]:
@@ -1983,7 +1997,6 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
         "sessions": visible,
         "pending_questions": pending_question_notices(visible, conversation),
     }
-    hidden = routing.hidden_projects()
     if hidden:
         # Omit the empty array so tight payload budgets are unaffected.
         state["hidden_projects"] = hidden

@@ -188,6 +188,40 @@ class ConversationDeletionTests(unittest.TestCase):
         routing.save_new_chat_models("codex", model="local/after")
         self.assertEqual(routing.context_state("next")["default_codex_model"], "local/after")
 
+    def test_hiding_a_project_with_tasks_is_allowed(self):
+        import dashboard_server
+        codex_home = self.root / "codex"
+        project = self.root / "codex-probe-5678"
+        project.mkdir()
+        key = dashboard_server._resolve_repo_identity(str(project))[0]
+        self.job("busy-job", "session-busy", cwd=str(project))
+        self.dsh_session("session-busy")
+        with patch.multiple(dashboard_server, CODEX_HOME=codex_home, SESSIONS_DIR=codex_home / "sessions",
+                            STATE_DB=codex_home / "state.sqlite",
+                            DISPATCH_LOG=codex_home / "codex-worker-dispatches.json"), \
+                patch.object(Path, "home", return_value=self.root):
+            reply = dashboard_server.project_action({"action": "hide", "key": key,
+                                                     "name": "codex-probe-5678", "root": str(project)})
+            self.assertNotIn("error", reply)
+            self.assertIn(key, {item["key"] for item in reply["hidden"]})
+        self.assertIn(key, routing.hidden_project_keys())
+        routing.restore_project(key)
+
+    def test_hiding_covers_only_work_that_existed_at_that_moment(self):
+        import dashboard_server
+        hidden_ms = {"d:/probe": 1_000}
+        old = {"session_id": "old", "project_key": "d:/probe", "status": "completed",
+               "updated_ms": 999, "turns": []}
+        self.assertFalse(dashboard_server._visible_under_hide(old, hidden_ms))
+        fresh = dict(old, session_id="fresh", updated_ms=1_001)
+        self.assertTrue(dashboard_server._visible_under_hide(fresh, hidden_ms))
+        running = dict(old, session_id="running", status="running", updated_ms=500)
+        self.assertTrue(dashboard_server._visible_under_hide(running, hidden_ms))
+        self.assertTrue(dashboard_server._visible_under_hide(dict(old, session_id="focus"), hidden_ms, "focus"))
+        self.assertTrue(dashboard_server._visible_under_hide({"project_key": "d:/other"}, hidden_ms))
+        # A turn recorded after the hide keeps the project visible as well.
+        self.assertTrue(dashboard_server._visible_under_hide(dict(old, turns=[{"started_ms": 2_000}]), hidden_ms))
+
     def test_codex_deletion_uses_expanded_profile(self):
         from io import StringIO
         home = self.root / ".codex"
