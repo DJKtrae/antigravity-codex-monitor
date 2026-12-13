@@ -222,6 +222,59 @@ class ConversationDeletionTests(unittest.TestCase):
         # A turn recorded after the hide keeps the project visible as well.
         self.assertTrue(dashboard_server._visible_under_hide(dict(old, turns=[{"started_ms": 2_000}]), hidden_ms))
 
+    def test_project_sessions_split_into_dispatch_and_native_units(self):
+        import dashboard_server
+        key = "c:/temp/codex-probe-test"
+        codex_sid = "01a1d8e7-af50-7f73-9814-5388f6a57a04"
+        sessions = [
+            {"session_id": "native-dispatched", "project_key": key, "status": "completed",
+             "turns": [{"dispatch_id": "job-1", "executor": "dsh", "status": "completed"}]},
+            {"session_id": codex_sid, "project_key": key, "status": "completed",
+             "turns": [{"status": "completed"}]},
+            {"session_id": "session-standalone", "project_key": key, "status": "completed", "turns": []},
+            {"session_id": "other-project", "project_key": "d:/elsewhere", "status": "completed", "turns": []},
+            {"session_id": "pending", "project_key": key, "status": "running", "turns": []},
+        ]
+        entries = {entry["session_id"]: entry for entry in dashboard_server._project_session_entries(sessions, key)}
+        self.assertEqual(set(entries), {"native-dispatched", codex_sid, "session-standalone"})
+        self.assertEqual(entries["native-dispatched"]["kind"], "dispatch")
+        self.assertEqual(entries["native-dispatched"]["dispatch_id"], "job-1")
+        self.assertEqual(entries[codex_sid]["kind"], "codex")
+        self.assertEqual(entries["session-standalone"]["kind"], "dsh")
+
+    def test_project_delete_needs_a_matching_revision_and_deletes_native_sessions(self):
+        import dashboard_server
+        key = "c:/temp/codex-probe-delete"
+        codex_sid = "01a1d8e7-af50-7f73-9814-5388f6a57a04"
+        sessions = [{"session_id": codex_sid, "project_key": key, "status": "completed",
+                     "turns": [{"status": "completed"}]}]
+        calls = []
+        with patch.object(dashboard_server, "build_state", return_value={"sessions": sessions}), \
+                patch.object(deletion, "delete_codex", side_effect=calls.append):
+            preview = dashboard_server.project_action({"action": "delete", "key": key, "name": "probe"})
+            self.assertEqual(preview["count"], 1)
+            self.assertEqual(calls, [])
+            stale = dashboard_server.project_action({"action": "delete", "key": key, "revision": "stale"})
+            self.assertEqual(stale.get("code"), "reopen_required")
+            self.assertEqual(calls, [])
+            done = dashboard_server.project_action({"action": "delete", "key": key,
+                                                    "revision": preview["revision"]})
+            self.assertEqual(done["deleted"], 1)
+            self.assertEqual(calls, [codex_sid])
+
+    def test_project_delete_refuses_while_work_is_running(self):
+        import dashboard_server
+        key = "c:/temp/codex-probe-busy"
+        sessions = [{"session_id": "session-busy", "project_key": key, "status": "running",
+                     "turns": [{"status": "running"}]}]
+        with patch.object(dashboard_server, "build_state", return_value={"sessions": sessions}), \
+                patch.object(deletion, "delete_dsh") as delete_dsh:
+            preview = dashboard_server.project_action({"action": "delete", "key": key})
+            blocked = dashboard_server.project_action({"action": "delete", "key": key,
+                                                       "revision": preview["revision"]})
+            self.assertEqual(blocked.get("code"), "project_active")
+            delete_dsh.assert_not_called()
+
     def test_codex_deletion_uses_expanded_profile(self):
         from io import StringIO
         home = self.root / ".codex"

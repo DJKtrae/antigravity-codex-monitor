@@ -807,6 +807,86 @@ def project_snapshot():
             "hidden": hidden}
 
 
+CODEX_SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def _project_session_entries(sessions, key):
+    """Split one project's sessions into the units a project delete removes."""
+    entries = []
+    for session in sessions:
+        if session.get("project_key") != key:
+            continue
+        sid = str(session.get("session_id") or "")
+        if not sid or sid == "pending":
+            continue
+        turns = session.get("turns") or []
+        active = session.get("status") == "running" or any(
+            turn.get("status") in ("running", "pending", "unverified") for turn in turns)
+        dispatch_id = next((turn.get("dispatch_id") for turn in reversed(turns) if turn.get("dispatch_id")), "")
+        if dispatch_id:
+            kind = "dispatch"
+            executor = next((turn.get("executor") for turn in reversed(turns)
+                             if turn.get("dispatch_id")), "") or ""
+        elif CODEX_SESSION_ID.fullmatch(sid):
+            kind, executor = "codex", "codex"
+        elif sid.startswith("session-"):
+            kind, executor = "dsh", "dsh"
+        else:
+            continue
+        entries.append({"kind": kind, "session_id": sid, "dispatch_id": dispatch_id,
+                        "executor": executor, "active": bool(active)})
+    entries.sort(key=lambda entry: (entry["dispatch_id"] or entry["session_id"], entry["session_id"]))
+    return entries
+
+
+def project_delete_plan(key):
+    """Every session the panel lists for a project, hidden ones included."""
+    state = build_state(limit=500, include_hidden=True)
+    entries = _project_session_entries(state.get("sessions") or [], key)
+    revision = hashlib.sha256(json.dumps({"key": key, "entries": entries}, sort_keys=True).encode()).hexdigest()
+    return entries, revision
+
+
+def _delete_project(key, revision=""):
+    path = dispatch_log.log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with dispatch_log.locked(path.with_suffix(".project-delete.lock")):
+        entries, current = project_delete_plan(key)
+        if not entries:
+            routing.restore_project(key)
+            return {"deleted": 0, "revision": current, **project_snapshot()}
+        if revision != current:
+            if revision:
+                return {"error": localize("项目内容已变化，请重新确认删除"), "code": "reopen_required",
+                        "revision": current, "sessions": entries, **project_snapshot()}
+            return {"revision": current, "sessions": entries, "count": len(entries), **project_snapshot()}
+        active = [entry for entry in entries if entry["active"]]
+        if active:
+            return {"error": localize("项目里还有未结束的任务，请等它们结束后再删除"),
+                    "code": "project_active", "sessions": active, **project_snapshot()}
+        deleted, failed = [], []
+        for entry in entries:
+            try:
+                if entry["kind"] == "dispatch":
+                    ticket = conversation_delete.deletion(entry["dispatch_id"], entry["session_id"], all_history=True)
+                    conversation_delete.deletion(entry["dispatch_id"], entry["session_id"],
+                                                 all_history=True, confirmation=ticket["confirmation"])
+                elif entry["kind"] == "codex":
+                    conversation_delete.delete_codex(entry["session_id"])
+                else:
+                    conversation_delete.delete_dsh(entry["session_id"])
+                deleted.append(entry["session_id"])
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                failed.append({"session_id": entry["session_id"], "error": str(exc)})
+        if deleted and not failed:
+            routing.restore_project(key)
+        snapshot = project_snapshot()
+        if failed:
+            return {"error": localize("部分内容未能删除"), "code": "project_delete_incomplete",
+                    "deleted": deleted, "failed": failed, **snapshot}
+        return {"deleted": len(deleted), "revision": current, **snapshot}
+
+
 def project_action(data):
     if os.environ.get("ANTIGRAVITY_MONITOR_VERIFY_READ_ONLY") == "1":
         raise ValueError(localize("当前面板处于只读验证模式"))
@@ -818,6 +898,11 @@ def project_action(data):
         routing.hide_project(key.strip(), data.get("name", ""), data.get("root", ""), source="user")
     elif action == "restore":
         routing.restore_project(key.strip())
+    elif action == "delete":
+        revision = data.get("revision")
+        if revision is not None and not isinstance(revision, str):
+            raise ValueError(localize("缺少有效的删除确认"))
+        return _delete_project(key.strip(), revision or "")
     else:
         raise ValueError(localize("无效的项目操作"))
     return project_snapshot()
@@ -1566,11 +1651,12 @@ def history_scope_request(opts):
     return scope, selected
 
 
-def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conversation="", query="", selection=None, preview_history=False):
+def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conversation="", query="", selection=None,
+                preview_history=False, include_hidden=False):
     if selection is not None:
         return _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection, preview_history)
     key = (routing.database(), CODEX_HOME, active_language(), limit, include_session_id, include_dispatch_id,
-           conversation, query, preview_history)
+           conversation, query, preview_history, include_hidden)
     with _state_reads_lock:
         owner = key not in _state_reads
         if owner:
@@ -1582,7 +1668,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     if not owner:
         return json.loads(future.result())
     try:
-        state = _build_state(limit, include_session_id, include_dispatch_id, conversation, query, preview_history=preview_history)
+        state = _build_state(limit, include_session_id, include_dispatch_id, conversation, query,
+                             preview_history=preview_history, include_hidden=include_hidden)
     except BaseException as exc:
         with _state_reads_lock:
             waiting = _state_reads.pop(key)
@@ -1601,7 +1688,8 @@ def build_state(limit=25, include_session_id="", include_dispatch_id="", *, conv
     return state
 
 
-def _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection=None, preview_history=False):
+def _build_state(limit, include_session_id, include_dispatch_id, conversation, query, selection=None,
+                 preview_history=False, include_hidden=False):
     routing.reap_interrupted(conversation)
     recover_launchers()
     maybe_auto_hide_empty_probe_projects()
@@ -1967,8 +2055,9 @@ def _build_state(limit, include_session_id, include_dispatch_id, conversation, q
         # Titles can rewrite DSH scratch project keys; resolve them before filtering
         # so a restored/hidden project maps to the same key on every rescan.
         workspace_names.apply_titles(sessions, sync=False)
-        hidden_ms = {row["key"]: int(row.get("hidden_ms") or 0) for row in hidden}
-        sessions = [s for s in sessions if _visible_under_hide(s, hidden_ms, include_session_id)]
+        if not include_hidden:
+            hidden_ms = {row["key"]: int(row.get("hidden_ms") or 0) for row in hidden}
+            sessions = [s for s in sessions if _visible_under_hide(s, hidden_ms, include_session_id)]
     sessions.sort(key=lambda s: (s.get("status") == "running", int(s.get("updated_ms") or 0)), reverse=True)
     visible = sessions[:limit]
     for session in sessions[limit:]:

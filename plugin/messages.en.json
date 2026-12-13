@@ -373,5 +373,9 @@
   "历史范围无效，请刷新面板后重试": "Invalid history scope. Refresh the panel and try again.",
   "缺少当前对话，无法筛选历史": "The current conversation is required to filter history.",
   "当前对话无效，请刷新面板后重试": "The current conversation is invalid. Refresh the panel and try again.",
-  "任务归属已变化，请刷新历史并重新选择": "The task's conversation changed. Refresh history and select it again."
+  "任务归属已变化，请刷新历史并重新选择": "The task's conversation changed. Refresh history and select it again.",
+  "项目内容已变化，请重新确认删除": "The project changed. Reopen the delete confirmation.",
+  "项目里还有未结束的任务，请等它们结束后再删除": "This project still has unfinished tasks. Wait for them to finish before deleting it.",
+  "部分内容未能删除": "Some items could not be deleted.",
+  "缺少有效的删除确认": "The delete confirmation is missing or invalid."
 }
