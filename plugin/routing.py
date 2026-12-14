@@ -285,6 +285,13 @@ def _ensure_schema(db):
     if version > SCHEMA_VERSION:
         # Re-check after BEGIN IMMEDIATE in case another process upgraded first.
         raise SchemaTooNew(version)
+    # 2.8.3: an explicit executor switch must survive the gap between MCP calls.
+    # A historical route, or an old panel preview, is not a launch request;
+    # confirmed=0 records a switch that failed and therefore paused new work.
+    # Deliberately unversioned: the table is additive, older builds ignore it,
+    # and this profile's host, daemon and MCP child cannot restart together.
+    db.execute("""CREATE TABLE IF NOT EXISTS executor_requests (
+        conversation TEXT PRIMARY KEY, executor TEXT NOT NULL, confirmed INTEGER NOT NULL)""")
     if version == SCHEMA_VERSION:
         return
     db.execute("CREATE TABLE IF NOT EXISTS routes (conversation TEXT PRIMARY KEY, executor TEXT NOT NULL)")
@@ -2038,6 +2045,18 @@ def prepare(conversation, job_id, prompt, cwd, mode="write", effort="medium", re
                 event_followup.register_in_transaction(db, conversation, job_id)
         if defer_start:
             return _dispatch_receipt(db, conversation, job_id, replayed=False)
+        request = executor_request(db, conversation)
+        if request:
+            target, confirmed = request[0], request[1]
+            if not confirmed:
+                # The switch was rejected. Do not quietly send this task to the
+                # previous or default executor; wait for a fresh selection.
+                raise ValueError(localize("切换到 {0} 失败，已暂停新派单。请重新选择执行器。", target))
+            if target not in available:
+                raise ValueError(localize("对话已选 {0}，该执行器暂时不可用，请重新检测或在面板切换执行器。", target))
+            start_selected(db, conversation, target, job_id)
+            clear_executor_request(db, conversation)
+            return _dispatch_receipt(db, conversation, job_id, replayed=False)
         route = saved_executor(db, conversation)
         if route in unhealthy:
             raise ValueError(localize("对话已选 {0}，该执行器暂时不可用，请重新检测或在面板切换执行器。", route))
@@ -2074,6 +2093,24 @@ def has_dispatched(db, conversation):
     return bool(legacy_dispatch.conversation_launches(conversation))
 
 
+def executor_request(db, conversation):
+    """The one pending executor switch for this chat, or None."""
+    if db is None:
+        return None
+    return db.execute("SELECT executor,confirmed FROM executor_requests WHERE conversation=?",
+                      (conversation,)).fetchone()
+
+
+def request_executor(db, conversation, executor, available):
+    """Record an explicit switch; confirmed only while the executor can launch."""
+    db.execute("INSERT OR REPLACE INTO executor_requests VALUES (?,?,?)",
+               (conversation, executor, int(bool(available))))
+
+
+def clear_executor_request(db, conversation):
+    db.execute("DELETE FROM executor_requests WHERE conversation=?", (conversation,))
+
+
 def saved_executor(db, conversation):
     route = db.execute("SELECT executor FROM routes WHERE conversation=?", (conversation,)).fetchone() if db is not None else None
     if route and has_dispatched(db, conversation):
@@ -2084,6 +2121,8 @@ def saved_executor(db, conversation):
 def start_selected(db, conversation, executor, job_id, *, effort_override=None):
     start_job(db, job_id, executor, effort_override=effort_override)
     db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
+    # A switch applies to one dispatch; the route above carries it forward.
+    clear_executor_request(db, conversation)
 
 
 def effective_executor(saved, available):
@@ -2137,9 +2176,9 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
             raise ValueError(localize("请在待派任务上选择执行器"))
         elif not has_dispatched(db, conversation):
             raise ValueError(localize("首次派单时，请在弹窗中选择执行器"))
-        if not available:
-            raise ValueError(localize("未找到 {0} 命令，请安装后重试检测", executor))
         if job_id:
+            if not available:
+                raise ValueError(localize("未找到 {0} 命令，请安装后重试检测", executor))
             if codex_speed is not None:
                 db.execute("UPDATE jobs SET requested_speed=? WHERE id=?", (codex_speed, job_id))
             if conversation_speed is not None:
@@ -2158,7 +2197,16 @@ def choose(conversation, executor, job_id="", *, codex_speed=None, conversation_
                 db.execute("UPDATE jobs SET requested_agy_model=? WHERE id=?", (agy_model, job_id))
             start_selected(db, conversation, executor, job_id, effort_override=effort)
             return _dispatch_receipt(db, conversation, job_id, replayed=False)
-        db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
+        # A switch is explicit state, not a route. Commit it inside the
+        # transaction even when it cannot launch, so the next dispatch pauses
+        # with the reason instead of falling back to the previous executor.
+        request_executor(db, conversation, executor, available)
+        if available:
+            db.execute("INSERT OR REPLACE INTO routes VALUES (?,?)", (conversation, executor))
+    # Outside the transaction: the failed switch above must stay committed so a
+    # caller that ignores this error cannot start work on the old executor.
+    if not available:
+        raise ValueError(localize("切换到 {0} 失败，已暂停新派单。请重新选择执行器。", executor))
 
 
 def set_speed(conversation, speed, job_id=""):

@@ -19,5 +19,8 @@
             })()
         env:
           ANTIGRAVITY_MONITOR_HOST: dsh
+          # Let a dispatched DSH child read keys from this profile's own
+          # credential store instead of requiring DEEPSEEK_API_KEY in the env.
+          ANTIGRAVITY_MONITOR_DSH_STORED_AUTH: '1'
           DSH_PROFILE: !!js ctx.get('profileContext')?.name || process.env.DSH_PROFILE || 'desktop'
           DSH_HOME: !!js ctx.get('profileContext')?.home || process.env.DSH_HOME || process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:os').homedir(), '.dsh')

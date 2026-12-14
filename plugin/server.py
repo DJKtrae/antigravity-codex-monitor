@@ -164,13 +164,43 @@ def _auth_error(exc):
 
 def _state_error(exc):
     message = f"Could not load Codex state ({type(exc).__name__})."
-    if isinstance(exc, ValueError) and "byte budget" in str(exc):
+    if isinstance(exc, _DispatchRejected) or (isinstance(exc, ValueError) and "byte budget" in str(exc)):
         message = str(exc)
     payload = {"error": message}
     if getattr(exc, "code", None):
         payload["code"] = exc.code
     return CallToolResult(content=[TextContent(type="text", text=message)],
                           structuredContent=payload, isError=True)
+
+
+class _DispatchRejected(ValueError):
+    """A dispatch the caller named cannot start; the message is the reason to show."""
+
+
+def _dispatch(conversation_id, dispatch_id, prompt, cwd, mode, effort, resume_session_id, codex_speed,
+              codex_model, followup_mode, executor, dsh_model, dsh_allow_subagents, extra):
+    """Prepare one dispatch and start it on the executor the caller named.
+
+    Monitor leaves the first task of a chat pending until the panel names an
+    executor. A caller that already knows the target — the DSH agent relaying
+    "this time dispatch to DSH" — must not round-trip through the panel, so the
+    prepared job is confirmed here. An unavailable executor raises instead of
+    silently falling back to another one, and the choice sticks for later tasks
+    because start_selected records it as the chat's route.
+    """
+    # defer_start keeps prepare from launching on the chat's saved route: the
+    # named executor must win over whatever the panel used last.
+    receipt = monitor_actions.invoke("prepare", conversation_id, dispatch_id, prompt, cwd, mode,
+                                     effort, resume_session_id, codex_speed, codex_model,
+                                     followup_mode=followup_mode, dsh_model=dsh_model,
+                                     dsh_allow_subagents=dsh_allow_subagents,
+                                     defer_start=bool(executor), **extra)
+    if not executor or receipt.get("status") != "pending":
+        return receipt
+    try:
+        return monitor_actions.invoke("executor", conversation_id, executor, dispatch_id, effort=effort)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise _DispatchRejected(str(exc)) from exc
 
 
 @mcp.tool(
@@ -180,8 +210,11 @@ def _state_error(exc):
         "Open or restore this conversation's Monitor, submit a new Codex, DSH, Claude Code or Antigravity dispatch, or switch its follow-up "
         "mode. "
         "Submit prompt with a fresh dispatch_id for each new run. Reuse that ID only to recover the original "
-        "receipt, which identifies the actual executor and status. When multiple executors are available, the first "
-        "dispatch waits for the user's choice in the panel. "
+        "receipt, which identifies the actual executor and status. Pass executor to start the task on that executor "
+        "without a panel round trip — that is how a caller relays \"this time dispatch to DSH\" before the first "
+        "task, and the choice becomes this chat's route. An unavailable executor fails the dispatch with its reason "
+        "instead of switching to another one. Omit executor when multiple executors are available and the user has "
+        "not chosen: the first dispatch then waits for their choice in the panel. "
         "Use continue_monitor_dispatch for a reply to a finished dispatch, steer_monitor_dispatch for a running "
         "turn, and reply_to_monitor_question for a pending question. "
         "Pass the current conversation_id and include cwd when available. Choose effort for the work: low for "
@@ -205,6 +238,9 @@ def open_codex_monitor(
         str, Field(description="Task instructions to dispatch. Leave empty to open the panel or switch follow-up mode.")
     ] = "",
     cwd: Annotated[str, Field(description="Absolute workspace path for the task. Empty uses the configured default.")] = "",
+    executor: Annotated[
+        str, Field(description="Executor for this dispatch: codex, dsh, claude or agy. Empty reuses this chat's saved choice, otherwise the panel confirms the first task. An unavailable executor fails the dispatch instead of switching to another one.")
+    ] = "",
     mode: Annotated[str, Field(description="Task access mode: write or read-only.")] = "write",
     effort: Annotated[str, Field(description="Executor reasoning effort for this task.")] = "medium",
     resume_session_id: Annotated[str, Field(description="Native session ID to resume in the selected executor.")] = "",
@@ -229,6 +265,9 @@ def open_codex_monitor(
 ) -> CallToolResult:
     if followup_mode not in ("", "auto", "timer", "event"):
         return _state_error(ValueError("followup_mode must be auto, timer or event"))
+    executor = (executor or "").strip()
+    if executor and executor not in routing.EXECUTORS:
+        return _state_error(_DispatchRejected("executor must be one of " + ", ".join(routing.EXECUTORS)))
     try:
         if prompt:
             conversation_id = _trusted("confirm", conversation_id)
@@ -238,10 +277,9 @@ def open_codex_monitor(
         return _state_error(exc)
     if prompt:
         extra = {"agy_model": agy_model} if agy_model is not None else {}
-        return _route_result(lambda: monitor_actions.invoke("prepare", conversation_id, dispatch_id, prompt, cwd, mode,
-                                                     effort, resume_session_id, codex_speed, codex_model,
-                                                     followup_mode=followup_mode, dsh_model=dsh_model,
-                                                     dsh_allow_subagents=dsh_allow_subagents, **extra),
+        return _route_result(lambda: _dispatch(conversation_id, dispatch_id, prompt, cwd, mode, effort,
+                                               resume_session_id, codex_speed, codex_model, followup_mode,
+                                               executor, dsh_model, dsh_allow_subagents, extra),
                              conversation_id, cwd=cwd, followup_mode=event_followup.requested_mode(followup_mode))
     if followup_mode:
         try:
@@ -1226,7 +1264,9 @@ def confirm_monitor_dispatch(
     description=(
         "Set the executor for future new dispatches after the first launch in this conversation. An active "
         "dispatch or continued native session keeps its executor. A pending first dispatch requires the user's "
-        "panel choice."
+        "panel choice. The switch is remembered for the next dispatch; when the executor is unavailable the "
+        "switch fails and new dispatches stay paused until an available executor is selected again — tasks are "
+        "never rerouted automatically."
     ),
     meta={"ui": {"visibility": ["model", "app"]}},
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},

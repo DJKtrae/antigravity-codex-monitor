@@ -7,7 +7,13 @@ window.__ModuleLoader__.load({
     const title = 'Codex Monitor';
     const fallbackPort = 18424;
 
-    function Monitor() {
+    function Monitor(props) {
+      // The pane is a session-scoped right-sidebar tab, so DSH hands it the
+      // chat it is rendered in. Monitor binds its ticket to that chat; without
+      // it the panel stays conversation-less and hides the executor picker.
+      const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : '';
+      const sessionRef = useRef(sessionId);
+      sessionRef.current = sessionId;
       const [state, setState] = useState({ status: 'starting' });
       const [revision, setRevision] = useState(0);
       const [retrying, setRetrying] = useState(false);
@@ -45,7 +51,7 @@ window.__ModuleLoader__.load({
           const response = await fetch(sessionPath, {
             method: 'POST', redirect: 'error', cache: 'no-store',
             headers: { 'Content-Type': 'application/json', 'X-Codex-Monitor-Action': 'panel-session' },
-            body: '{}',
+            body: JSON.stringify(sessionRef.current ? { conversation_id: sessionRef.current } : {}),
           });
           if (!response.ok) return;
           const data = await response.json();
@@ -141,6 +147,13 @@ window.__ModuleLoader__.load({
             { type: 'codex-monitor/revoke', version: 1, nonce: nonce.current, reason: 'host' }, origin);
         }
       }, [writable, origin]);
+
+      useLayoutEffect(() => {
+        // A chat switch keeps this tab mounted but changes its session. Re-claim
+        // so the panel and the ticket follow the chat in front of the user.
+        if (!writableRef.current || !nonce.current || !grant.current) return;
+        void claimGrant(nonce.current, ++claimSequence.current);
+      }, [sessionId]);
 
       async function retry() {
         setRetrying(true);

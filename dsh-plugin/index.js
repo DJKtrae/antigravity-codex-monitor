@@ -174,6 +174,7 @@ function startMonitor(port, profile) {
     env: {
       ...process.env,
       ANTIGRAVITY_MONITOR_HOST: 'dsh',
+      ANTIGRAVITY_MONITOR_DSH_STORED_AUTH: '1',
       DSH_PROFILE: profile?.name || process.env.DSH_PROFILE || 'desktop',
       DSH_HOME: profile?.home || process.env.DSH_HOME || join(homedir(), '.dsh'),
       PYTHONIOENCODING: 'utf-8',
@@ -1035,8 +1036,9 @@ export function apply(ctx, config = {}) {
           return;
         }
         claims.push(now);
+        let body;
         try {
-          await readJsonBody(request, 8192);
+          body = await readJsonBody(request, 8192);
         } catch {
           sendJson(response, 400, { error: 'invalid_request', code: 'invalid_request' });
           return;
@@ -1051,7 +1053,12 @@ export function apply(ctx, config = {}) {
           sendJson(response, 503, { error: 'panel_unavailable', code: 'panel_unavailable' });
           return;
         }
-        const conversation = currentConversation();
+        // The pane names its own chat: DSH's Web GUI holds the active Session in
+        // the browser, so the Host cannot infer it. Accept the reported identity
+        // and keep the Host-side probe as the fallback for older clients.
+        const reported = typeof body?.conversation_id === 'string' && validIdentity.test(body.conversation_id)
+          ? body.conversation_id : '';
+        const conversation = reported || currentConversation();
         refreshScope();
         let result;
         try {
